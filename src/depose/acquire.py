@@ -85,7 +85,7 @@ def _positive_seconds(value: Any) -> float | None:
 
 def _packet_duration(runner: Runner, path: Path, audio: dict[str, Any]) -> tuple[float, dict[str, Any]]:
     """Span of the audio stream's packets: the latest packet end minus the earliest packet start."""
-    argv = ["ffprobe", "-v", "error", "-select_streams", str(int(audio["index"])),
+    argv = ["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", str(int(audio["index"])),
             "-show_entries", "packet=pts,duration", "-of", "csv=p=0", str(path)]
     lines = run(runner, argv).stdout.decode("utf-8").split()
     starts, ends = [], []
@@ -102,8 +102,14 @@ def _packet_duration(runner: Runner, path: Path, audio: dict[str, Any]) -> tuple
                                                "first_pts": first, "end_pts": end}
 
 
+_DISALLOWED_FORMATS = frozenset({
+    "hls", "applehttp", "dash", "concat", "sdp", "rtsp", "rtp", "rtmp", "rtmps", "rtmpt", "rtmpte", "rtmpts",
+})
+
+
 def _probe(path, content, runner, *, program_version=False):
-    argv = ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)]
+    argv = ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+            "-show_format", "-show_streams", "-of", "json", str(path)]
     if program_version:
         argv.insert(3, "-show_program_version")
         try:
@@ -126,6 +132,8 @@ def _probe(path, content, runner, *, program_version=False):
         container = value["format"]["format_name"]
         if not container or not audio.get("codec_name"):
             raise ValueError("missing media facts")
+        if {part.strip().lower() for part in str(container).split(",") if part.strip()} & _DISALLOWED_FORMATS:
+            raise ValueError("disallowed external-reference format")
         packets = None
         for source, seconds in (("format", value["format"].get("duration")), ("stream", audio.get("duration"))):
             duration = _positive_seconds(seconds)
@@ -384,24 +392,22 @@ def acquire_url_stage(url: str, *, work_directory: Path,
 
 def acquire_hold_stage(root: Path | str, subject_text: str, *, expected_archive_id: str | None = None,
                        retain_source: bool = False, runner: Runner = subprocess_runner,
-                       custodian_runner=None, check_audio=None) -> AcquiredMedia:
-    from .mediahold import resolve_hold_subject
+                       custodian_runner=None, check_audio=None,
+                       work_directory: Path | None = None, hold_pin=None) -> AcquiredMedia:
+    from .mediahold import resolve_hold_subject, validate_probed_hold_media
 
     resolved = resolve_hold_subject(root, subject_text, expected_archive_id=expected_archive_id,
-                                    invoke=custodian_runner)
-    facts, probe = yield from probe_media_stage(resolved.path, runner=runner, check_audio=check_audio)
+                                    invoke=custodian_runner, runner=runner,
+                                    stage_dir=work_directory, pin=hold_pin)
+    media_path = resolved.media_path
+    facts, probe = yield from probe_media_stage(media_path, runner=runner, check_audio=check_audio)
     if facts.content != resolved.content:
         raise invalid("source.hold", "source.hold: held media changed during probing")
-    audio_streams = [stream for stream in facts.streams if stream.get("codec_type") == "audio"]
-    if len(audio_streams) != 1:
-        raise invalid("source.hold", f"source.hold: held media has {len(audio_streams)} audio streams; "
-                                     "audio stream identity is ambiguous")
-    if resolved.is_audio_only and any(stream.get("codec_type") == "video" for stream in facts.streams):
-        raise invalid("source.hold", "source.hold: held audio-only rendition contains a video stream")
+    validate_probed_hold_media(resolved, probe)
     source = None
     saved = None
     if retain_source:
-        saved = yield from publish_file(resolved.path, extension=_extension(resolved.path),
+        saved = yield from publish_file(media_path, extension=_extension(media_path),
                                         role="acquired-media", expected=facts.content)
         source = saved.reference
     info = None
@@ -452,7 +458,7 @@ def acquire_hold_stage(root: Path | str, subject_text: str, *, expected_archive_
          "provenance": supplied},
     )
     reference = yield from record_to(observation)
-    return AcquiredMedia(identifier, saved.path if saved else resolved.path, facts, reference, source, info,
+    return AcquiredMedia(identifier, saved.path if saved else media_path, facts, reference, source, info,
                          resolved.format_id, observation, metadata, probe)
 
 
@@ -462,8 +468,12 @@ def acquire_local(path, writer, **options):
 
 
 def acquire_hold(root, subject_text, writer, **options):
+    from .mediahold import hold_stage_directory
     from .pipeline.retention import retain
-    return retain(writer, acquire_hold_stage(root, subject_text, **options))
+    if options.get("work_directory") is not None:
+        return retain(writer, acquire_hold_stage(root, subject_text, **options))
+    with hold_stage_directory() as stage_dir:
+        return retain(writer, acquire_hold_stage(root, subject_text, work_directory=stage_dir, **options))
 
 
 def acquire_url(url, writer, **options):

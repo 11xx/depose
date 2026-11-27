@@ -44,6 +44,8 @@ def validate_settings(value):
 
 
 def _holdings(config, acquisition, expected, invoke):
+    from .mediahold import _run_bounded_command
+
     hold_source = acquisition.data.get("hold_source")
     lookup_subject = (hold_source["subject"] if isinstance(hold_source, dict)
                       and hold_source.get("archive_id") == config["archive_id"] and hold_source.get("subject")
@@ -52,14 +54,18 @@ def _holdings(config, acquisition, expected, invoke):
         "caller_id": "ai-transcribe", "operation_key": f"resolve:{expected.sha256}",
         "subjects": [lookup_subject],
         "profile": None, "requirements": ["media"], "bounds": {}}
-    result = invoke(["mediahold", "resolve", "--root", config["root"], "--request", "-", "--json"],
-                    input=json_bytes(request), capture_output=True, check=False, timeout=30)
+    result = _run_bounded_command(
+        ["mediahold", "resolve", "--root", config["root"], "--request", "-", "--json"],
+        input_bytes=json_bytes(request), timeout=30.0, invoke=invoke,
+    )
     envelope = json.loads(result.stdout)
     if result.returncode or envelope.get("schema") != "mediahold.result/1" or envelope.get("ok") is not True:
         raise ValueError(f"mediahold resolve failed (exit {result.returncode})")
     resolved = envelope["result"]
     if resolved["schema"] != "mediahold.resolve/1":
         raise ValueError("unsupported mediahold resolve schema")
+    if "archive_id" in resolved and resolved["archive_id"] != config["archive_id"]:
+        raise ValueError("mediahold resolve archive_id mismatch")
     paths = []
     root = Path(config["root"])
     for item in resolved["items"]:
@@ -130,6 +136,7 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
             found = candidate(path, "custody-bundle")
             if found:
                 return found
+    from .mediahold import verify_managed_holding_in_archive
     own_evidence = [EvidenceRecord.from_bytes(_artifact_bytes(Path(directory), manifest, a.path))
                     for a in manifest.records if a.role == "source-custody"]
     for evidence in reversed([*own_evidence, *(evidence for _, _, evidence in attachments)]):
@@ -140,28 +147,21 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
                         or data.get("acquisition_id") == str(acquisition.id))):
             continue
         root = (config["root"] if config.get("archive_id") == data["archive_id"] else data["root"])
-        locator = Path(data["holding"]["locator"])
-        if locator.is_absolute() or ".." in locator.parts or data["holding"]["kind"] != "managed":
-            tried.append({"origin": "custody-evidence", "error": "invalid managed locator"})
-            continue
-        path = Path(root) / locator
-        if not path.resolve().is_relative_to(Path(root).resolve()):
-            tried.append({"origin": "custody-evidence", "error": "managed locator escapes its root"})
-            continue
-        found = candidate(path, "custody-evidence")
-        if found:
-            return found
-    hold_source = acquisition.data.get("hold_source")
-    if isinstance(hold_source, dict) and hold_source.get("holding") and hold_source.get("root"):
-        from .mediahold import locate_managed_holding
-        from .settings import resolve_strict
-        root = (config["root"] if config.get("archive_id") == hold_source.get("archive_id") else hold_source["root"])
         try:
-            root_real = resolve_strict(Path(root))
-            path = locate_managed_holding(root_real, hold_source["holding"], strict_fields=False)
-            found = candidate(path, "hold-source")
-            if found:
-                return found
+            return verify_managed_holding_in_archive(
+                root, data["holding"], expected, expected_archive_id=data["archive_id"], strict_fields=False,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            tried.append({"origin": "custody-evidence", "error": str(exc)})
+            continue
+    hold_source = acquisition.data.get("hold_source")
+    if (isinstance(hold_source, dict) and hold_source.get("holding")
+            and hold_source.get("root") and hold_source.get("archive_id")):
+        root = (config["root"] if config.get("archive_id") == hold_source["archive_id"] else hold_source["root"])
+        try:
+            return verify_managed_holding_in_archive(
+                root, hold_source["holding"], expected, expected_archive_id=hold_source["archive_id"], strict_fields=False,
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             tried.append({"origin": "hold-source", "error": str(exc)})
     if config.get("custodian"):
@@ -169,7 +169,18 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
             paths = _holdings(config, acquisition, expected, custodian_runner)
             if not paths:
                 tried.append({"origin": "mediahold", "error": "no matching holding"})
+            config_root = Path(config["root"])
             for path in paths:
+                if path.is_relative_to(config_root):
+                    locator = path.relative_to(config_root).as_posix()
+                    try:
+                        return verify_managed_holding_in_archive(
+                            config_root, {"kind": "managed", "locator": locator}, expected,
+                            expected_archive_id=config["archive_id"], strict_fields=False,
+                        )
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        tried.append({"origin": "mediahold", "error": str(exc)})
+                        continue
                 found = candidate(path, "mediahold")
                 if found:
                     return found
@@ -328,12 +339,46 @@ def deposit_source(client, acquisition, path, *, captured_at=None):
         raise DepositFailure(exc, indeterminate=client.deposit_started) from exc
 
 
+def _verified_same_archive_holding(acquisition, client, *, holding=None):
+    """Verify an acquisition's existing holding when `client` targets the same archive UUID."""
+    if client is None:
+        return None
+    hold_source = acquisition.data.get("hold_source")
+    if (not isinstance(hold_source, dict) or hold_source.get("custodian") != "mediahold"
+            or hold_source.get("archive_id") != client.archive_id):
+        return None
+    expected = ByteObservation.from_dict(acquisition.data["observation"]["content"])
+    if hold_source.get("sha256") != str(expected.sha256) or hold_source.get("size") != expected.bytes:
+        raise ValueError("recorded hold_source identity disagrees with acquisition observation")
+    target_holding = holding if holding is not None else hold_source.get("holding")
+    from .mediahold import verify_managed_holding_in_archive
+    verify_managed_holding_in_archive(
+        client.root, target_holding, expected, expected_archive_id=client.archive_id, strict_fields=False,
+    )
+    return {
+        "disposition": "held",
+        "hold_state": "verified",
+        "custodian": "mediahold",
+        "archive_id": client.archive_id,
+        "root": str(client.root),
+        "subject": hold_source["subject"],
+        "hold_acquisition_id": hold_source["acquisition_id"],
+        "artifact_id": hold_source["artifact_id"],
+        "identity": expected.to_dict(),
+        "holding": dict(target_holding),
+        "shared_bytes": 0,
+    }
+
+
 def _deposit_source(client, acquisition, path, *, captured_at=None):
     import fcntl
     import os
     from . import _durability as disk
     from .acquire import _extension
 
+    same_archive = _verified_same_archive_holding(acquisition, client)
+    if same_archive is not None:
+        return same_archive
     captured_at = acquisition.data.get("captured_at") or captured_at
     if not captured_at:
         raise invalid("captured_at", "Deposit requires recorded acquisition time")
@@ -406,31 +451,20 @@ def keep_acquired_stage(acquired, *, client, keep, only_hold=False, reason=None)
     failed = False
     hold_state = "not-deposited"
     if client:
-        if isinstance(hold_source, dict) and client.archive_id == hold_source["archive_id"]:
-            data = {
-                "disposition": "held",
-                "hold_state": "verified",
-                "custodian": "mediahold",
-                "archive_id": hold_source["archive_id"],
-                "root": hold_source["root"],
-                "subject": hold_source["subject"],
-                "hold_acquisition_id": hold_source["acquisition_id"],
-                "artifact_id": hold_source["artifact_id"],
-                "identity": acquired.facts.content.to_dict(),
-                "holding": hold_source["holding"],
-                "shared_bytes": 0,
-            }
-        else:
-            try:
-                data = deposit_source(client, acquisition, acquired.path)
-            except Exception as exc:
-                reason = str(exc)
-                hold_state = "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited"
-                client = None
-                failed = only_hold
+        try:
+            same_archive = _verified_same_archive_holding(acquisition, client)
+            data = same_archive if same_archive is not None else deposit_source(client, acquisition, acquired.path)
+        except Exception as exc:
+            reason = str(exc)
+            hold_state = "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited"
+            client = None
+            failed = only_hold
     if failed:
+        recovery_source = (str(Path(hold_source["root"]) / hold_source["locator"])
+                           if isinstance(hold_source, dict) and hold_source.get("root") and hold_source.get("locator")
+                           else str(acquired.path))
         data = {"disposition": "not-kept", "identity": acquired.facts.content.to_dict(),
-                "reason": reason, "hold_state": hold_state, "recovery_source": str(acquired.path)}
+                "reason": reason, "hold_state": hold_state, "recovery_source": recovery_source}
     if keep and client is None and not only_hold:
         if acquired.source is None:
             saved = yield from publish_file(acquired.path, extension=_extension(acquired.path),
@@ -587,14 +621,58 @@ def satisfied_attachment(directory, manifest, acquisition, locations, *, client,
                 if data.get("disposition") != "held" or data.get("archive_id") != client.archive_id:
                     continue
                 try:
-                    artifact = client.validate_receipt(data["receipt"], data["request"])
-                    verification = client.verify(data["request"], artifact)
+                    if "receipt" in data and "request" in data:
+                        artifact = client.validate_receipt(data["receipt"], data["request"])
+                        verification = client.verify(data["request"], artifact)
+                    elif _verified_same_archive_holding(acquisition, client, holding=data.get("holding")) is None:
+                        continue
                 except (ProviderFailure, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                     continue
             elif data.get("disposition") != "retained-locally" or not _retained_identity(
                     thin, data.get("source"), data["identity"], "acquired-media"):
                 continue
         return location, evidence, verification
+    return None
+
+
+def _satisfied_in_bundle(manifest, records, acquisition, *, client, only_hold, keep_source, keep_pcm, preparation):
+    from .domain import Processing
+
+    if keep_pcm:
+        if preparation is None:
+            return None
+        expected_pcm = preparation.data["output"]
+        if not any(a.role == "reference-pcm" and str(a.sha256) == expected_pcm["sha256"]
+                   and a.bytes == expected_pcm["bytes"] for a in manifest.files):
+            return None
+    expected_identity = acquisition.data["observation"]["content"]
+    acq_ref = Reference(f"records/{acquisition.id}.json")
+    for evidence in reversed([r for r in records if r.kind == "source-custody"]):
+        data = evidence.data
+        if (evidence.status.processing is not Processing.SUCCEEDED
+                or data.get("identity") != expected_identity
+                or not (acq_ref in evidence.references or data.get("acquisition_id") == str(acquisition.id))):
+            continue
+        verification = None
+        if keep_source:
+            local = data.get("disposition") == "retained-locally" and _retained_identity(
+                manifest, data.get("source"), expected_identity, "acquired-media")
+            if local and not only_hold and client is None:
+                return evidence, None
+            if client:
+                if data.get("disposition") != "held" or data.get("archive_id") != client.archive_id:
+                    continue
+                try:
+                    if "receipt" in data and "request" in data:
+                        artifact = client.validate_receipt(data["receipt"], data["request"])
+                        verification = client.verify(data["request"], artifact)
+                    elif _verified_same_archive_holding(acquisition, client, holding=data.get("holding")) is None:
+                        continue
+                except (ProviderFailure, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    continue
+            elif not local:
+                continue
+        return evidence, verification
     return None
 
 
@@ -637,6 +715,16 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
             handles=(Reference("manifest.json"),), data={"bundle_dir": location.bundle_dir,
                 "source_custody": evidence.data, "custody_evidence": location.to_dict(),
                 "reused": True, "custody_verification": verification})
+    if bundle_dir is None:
+        in_bundle = _satisfied_in_bundle(manifest, records, acquisition, client=client,
+                                         only_hold=only_hold, keep_source=keep_source,
+                                         keep_pcm=keep_pcm, preparation=preparation)
+        if in_bundle:
+            evidence, verification = in_bundle
+            return ProviderEnvelope("custody deposit", manifest.job_id, status=Status(Processing.SUCCEEDED),
+                handles=(Reference("manifest.json"),), data={"bundle_dir": str(directory),
+                    "source_custody": evidence.data, "custody_evidence": None,
+                    "reused": True, "custody_verification": verification})
     destination = (Path(bundle_dir).expanduser().absolute() if bundle_dir else
                    directory.parent / "custody" / str(OpaqueId.mint(IdKind.BUNDLE)))
     if destination == directory or destination.is_relative_to(directory):

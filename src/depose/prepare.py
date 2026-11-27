@@ -171,7 +171,7 @@ def _wav_samples(path: Path) -> int:
 
 def _ffmpeg(source: Path, output: Path, filters: str, codec_args: list[str]) -> list[str]:
     return ["ffmpeg", "-hide_banner", "-loglevel", "debug", "-nostdin", "-n", "-copyts",
-            "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1",
+            "-protocol_whitelist", "file", "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1",
             "-af", filters, *codec_args, str(output)]
 
 
@@ -205,7 +205,7 @@ def prepare_audio_stage(acquired: AcquiredMedia, *, work_directory: Path,
         elif acquired.facts.codec == "opus":
             output = temporary / "retained.mka"
             argv = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-n", "-copyts",
-                    "-i", str(acquired.path), "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1",
+                    "-protocol_whitelist", "file", "-i", str(acquired.path), "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1",
                     "-bitexact", "-fflags", "+bitexact", "-c:a", "copy", "-avoid_negative_ts", "disabled", str(output)]
             result = run(runner, argv)
             log = (yield from publish_bytes(result.stderr, extension="txt", role="ffmpeg-remux-log", field="ffmpeg"))

@@ -741,6 +741,27 @@ def transcribe(request: Request, *, store=None, policy=None, runner=None, worker
                    provider_inference_seconds=call.provider_inference_seconds)
 
 
+def _verify_hold_pin(manifest, records, hold_pin):
+    acquisition = next((r for r in records if r.kind == "acquisition"), None)
+    hold_source = acquisition.data.get("hold_source") if acquisition else None
+    if not isinstance(hold_source, dict):
+        raise invalid("source.hold", "Executed hold bundle is missing hold_source metadata")
+    observed = (
+        hold_source.get("archive_id"),
+        hold_source.get("acquisition_id"),
+        hold_source.get("artifact_id"),
+        hold_source.get("sha256"),
+        hold_source.get("size"),
+    )
+    expected = (hold_pin.archive_id, hold_pin.acquisition_id, hold_pin.artifact_id, hold_pin.sha256, hold_pin.size)
+    if observed != expected:
+        raise invalid("source.hold", "Executed hold acquisition disagrees with the pinned hold artifact")
+    info_member = next((item for item in manifest.files if item.role == "supplier-info-json"), None)
+    actual_info_sha = str(info_member.sha256) if info_member is not None else None
+    if actual_info_sha != hold_pin.supplier_info_sha256:
+        raise invalid("source.hold", "Executed hold metadata disagrees with the pinned hold artifact")
+
+
 def _transcribe(request, call, store, policy, runner, worker, http_transport, *, custodian_runner=None):
     runner, worker = runner or subprocess_runner, worker or launch_worker
     request = admit(request)
@@ -752,10 +773,15 @@ def _transcribe(request, call, store, policy, runner, worker, http_transport, *,
         from .mediahold import resolve_hold_subject
         hold_root, hold_subject, hold_archive_id = request["source.hold"]
         resolved_hold = resolve_hold_subject(hold_root, hold_subject, expected_archive_id=hold_archive_id,
-                                             invoke=custodian_runner)
+                                             invoke=custodian_runner, runner=runner)
         directory = output_directory(Path(request["output.dir"] or transcripts_directory()),
                                      resolved_hold.directory_metadata).absolute()
-        hashes = {"source_sha256": str(resolved_hold.content.sha256)}
+        hashes = {
+            "source_sha256": str(resolved_hold.content.sha256),
+            "hold_archive_id": resolved_hold.archive_id,
+            "hold_acquisition_id": resolved_hold.acquisition_id,
+            "hold_artifact_id": resolved_hold.artifact_id,
+        }
         if resolved_hold.supplier_info_bytes is not None:
             hashes["info_sha256"] = str(Sha256.of(resolved_hold.supplier_info_bytes))
     else:
@@ -783,6 +809,7 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
          custodian_runner=None, resolved_hold=None):
     progress = reporting(call.timer)
     notes = []
+    hold_pin = resolved_hold.pin() if resolved_hold is not None else None
     signature = _signature(request, hashes)
     with _lock(directory):
         entry = _current(directory)
@@ -800,10 +827,14 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
                 raise invalid(CURRENT, "Job and bundle handles disagree")
             if result.problems and any(p.code is ErrorCode.BUNDLE_INVALID for p in result.problems):
                 raise ProviderFailure(next(p for p in result.problems if p.code is ErrorCode.BUNDLE_INVALID))
+            if hold_pin is not None and result.status.processing is not Processing.NOT_RUN:
+                verified_reuse = _result_records(bundle, result)
+                if verified_reuse is not None:
+                    _verify_hold_pin(verified_reuse[0], verified_reuse[1], hold_pin)
             if request["custody.retain_source"] or request["custody.hold_only"] or request["evidence.reference_pcm"]:
                 from .custody import deposit_bundle
                 location = request["source.location"]
-                source_path = (str(resolved_hold.path) if resolved_hold is not None
+                source_path = (None if resolved_hold is not None
                                else location if location and not location.startswith(("https://", "http://"))
                                else None)
                 kept = deposit_bundle(bundle, source_path=source_path,
@@ -839,12 +870,15 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
             result = run_job(entry["job_id"], store=store, policy=policy, runner=runner,
                              worker=worker, http_transport=http_transport,
                              **({"custodian_runner": custodian_runner} if custodian_runner is not None else {}),
+                             **({"hold_pin": hold_pin} if hold_pin is not None else {}),
                              _usage=call)
         transcript, evidence = None, ()
         verified = _result_records(bundle, result)
         if verified is not None:
-            progress("export")
             manifest, evidence = verified
+            if hold_pin is not None:
+                _verify_hold_pin(manifest, evidence, hold_pin)
+            progress("export")
             verified = (manifest, tuple(evidence))
             if reused:
                 call.reuse(evidence)

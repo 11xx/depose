@@ -22,6 +22,9 @@ from .stage_tools import invalid
 # What a call says beside the request's own fields.
 CALL_OPTIONS = ("--setup", "--request", "--set", "--json")
 _SOURCE_FIELDS = tuple(key for key in TABLE if key.startswith("source."))
+_SOURCE_FLAGS = frozenset(
+    TABLE[key].flag for key in _SOURCE_FIELDS if TABLE[key].flag and TABLE[key].flag.startswith("--")
+)
 SETUP_VERBS = (
     ("list [--json]", "Name every setup a call can use: the built-in ones, then the settings file's own."),
     ("show [NAME] [--json]", "Print a setup, or the effective settings when NAME is omitted."),
@@ -56,8 +59,43 @@ def request_parser(prog: str, description: str) -> Parser:
     return parser
 
 
+def _check_hold_operands(parser: Parser, argv) -> None:
+    """Prevent argparse `nargs=2` from swallowing a following flag when `--hold` is missing an operand."""
+    actions = parser._option_string_actions
+    index = 0
+    total = len(argv)
+    while index < total:
+        token = argv[index]
+        if token == "--":
+            break
+        if token == "--hold":
+            for offset in (1, 2):
+                if index + offset >= total:
+                    raise invalid("arguments", "argument --hold: expected 2 arguments")
+                operand = argv[index + offset]
+                if operand == "--" or operand.partition("=")[0] in actions or (operand.startswith("--") and "/" not in operand):
+                    raise invalid("arguments", "argument --hold: expected 2 arguments")
+            index += 3
+            continue
+        if token.startswith("--"):
+            opt, eq, _ = token.partition("=")
+            action = actions.get(opt)
+            index += 1
+            if action is None or eq or action.nargs == 0:
+                continue
+            if action.nargs == "?":
+                if index < total and not argv[index].startswith("-"):
+                    index += 1
+                continue
+            count = action.nargs if isinstance(action.nargs, int) else 1
+            index += count
+            continue
+        index += 1
+
+
 def parse(parser: Parser, argv) -> argparse.Namespace:
     """Parse a command line; a flag the parser lacks is refused by name."""
+    _check_hold_operands(parser, argv)
     arguments, unknown = parser.parse_known_args(argv)
     for word in unknown:
         if word.startswith("-"):
@@ -208,17 +246,181 @@ def run_command(argv, *, stdin=None, audio=None, prog="depose run", **seams) -> 
     return emit(result, as_json)
 
 
+def _plan_flag_values(arguments: argparse.Namespace) -> tuple[dict, ProviderFailure | None]:
+    values = {}
+    source_failure = None
+    for key, raw in vars(arguments).items():
+        if key not in TABLE:
+            continue
+        field = TABLE[key]
+        try:
+            if field.kind == "readings":
+                values[key] = field.parse(raw)
+            elif field.kind == "hold" and isinstance(raw, list) and len(raw) == 2:
+                values[key] = field.accept({"root": raw[0], "subject": raw[1]})
+            else:
+                values[key] = field.accept(raw)
+        except ProviderFailure as exc:
+            if key in _SOURCE_FIELDS:
+                if source_failure is None:
+                    source_failure = exc
+            else:
+                raise
+    return values, source_failure
+
+
+def _plan_assignments(items, where="--set") -> tuple[dict, ProviderFailure | None]:
+    from .request import _shown
+
+    values = {}
+    source_failure = None
+    for item in items:
+        key, equals, text = item.partition("=")
+        if not equals:
+            raise refusal(where, f"{where}: expected KEY=VALUE")
+        if key not in TABLE:
+            raise unknown_key(_shown(key), where)
+        try:
+            values[key] = TABLE[key].parse(text)
+        except ProviderFailure as exc:
+            if key in _SOURCE_FIELDS:
+                if source_failure is None:
+                    source_failure = exc
+            else:
+                raise
+    return values, source_failure
+
+
+def _plan_request_document(source: str | None, *, stdin=None, conflict: bool = False) -> tuple[dict, ProviderFailure | None]:
+    if source is None:
+        return {}, None
+    if source == "-":
+        if conflict:
+            raise _stdin_conflict()
+        text = (stdin or sys.stdin).read()
+    else:
+        try:
+            text = Path(source).expanduser().read_text("utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise refusal("--request", f"--request: {getattr(exc, 'strerror', None) or type(exc).__name__}") from None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        raise refusal("--request", "--request: the document does not parse as JSON") from None
+    if not isinstance(parsed, dict):
+        raise refusal("request document", "request document: expected a table of request keys")
+    non_source_doc = {key: value for key, value in parsed.items() if key != "source"}
+    values = flatten(non_source_doc, "request document")
+    source_failure = None
+    if "source" in parsed:
+        try:
+            values.update(flatten({"source": parsed["source"]}, "request document"))
+        except ProviderFailure as exc:
+            if exc.problem.field == "source" or exc.problem.field in _SOURCE_FIELDS:
+                source_failure = exc
+            else:
+                raise
+    return values, source_failure
+
+
+def _is_source_parse_failure(exc: ProviderFailure) -> bool:
+    if exc.problem.field != "arguments":
+        return False
+    message = exc.problem.message
+    if message == "the command line names more than one source":
+        return True
+    return any(f"argument {flag}:" in message for flag in _SOURCE_FLAGS)
+
+
+def _strip_source_argv(argv, parser: Parser) -> list[str]:
+    actions = parser._option_string_actions
+    kept: list[str] = []
+    index = 0
+    total = len(argv)
+    while index < total:
+        token = argv[index]
+        if token == "--":
+            break
+        if token.startswith("--"):
+            opt, eq, val = token.partition("=")
+            if opt in _SOURCE_FLAGS:
+                index += 1
+                if not eq:
+                    action = actions.get(opt)
+                    limit = action.nargs if isinstance(action.nargs, int) else 1 if action else 1
+                    consumed = 0
+                    while index < total and consumed < limit and not argv[index].startswith("--") and argv[index] != "-h":
+                        index += 1
+                        consumed += 1
+                continue
+            if opt == "--set":
+                if eq:
+                    key, has_eq, _ = val.partition("=")
+                    if not (has_eq and key in _SOURCE_FIELDS):
+                        kept.append(token)
+                    index += 1
+                else:
+                    if index + 1 < total:
+                        nxt = argv[index + 1]
+                        key, has_eq, _ = nxt.partition("=")
+                        if not (has_eq and key in _SOURCE_FIELDS):
+                            kept.extend((token, nxt))
+                        index += 2
+                    else:
+                        kept.append(token)
+                        index += 1
+                continue
+            action = actions.get(opt)
+            if action is None:
+                kept.append(token)
+                index += 1
+                continue
+            kept.append(token)
+            index += 1
+            if eq or action.nargs == 0:
+                continue
+            if action.nargs == "?":
+                if index < total and not argv[index].startswith("-"):
+                    kept.append(argv[index])
+                    index += 1
+                continue
+            count = action.nargs if isinstance(action.nargs, int) else 1
+            for _ in range(count):
+                if index < total:
+                    kept.append(argv[index])
+                    index += 1
+            continue
+        if token == "-h" or (token.startswith("-") and token != "-"):
+            kept.append(token)
+        index += 1
+    return kept
+
+
 def _resolve_plan_call(arguments: argparse.Namespace, *, default_setup: str, stdin=None):
     """Resolve a plan call, preserving a source-independent policy request when only source checks refuse."""
     from . import settings
 
-    flags = flag_values(arguments)
-    overrides = assignments(arguments.set)
-    document = _request_document(arguments.request, stdin=stdin,
-                                 conflict={**flags, **overrides}.get("source.location") == "-")
+    flags, flag_source_error = _plan_flag_values(arguments)
+    overrides, set_source_error = _plan_assignments(arguments.set)
+    document, doc_source_error = _plan_request_document(
+        arguments.request, stdin=stdin,
+        conflict={**flags, **overrides}.get("source.location") == "-",
+    )
     selected_setup = arguments.setup or default_setup
     call = _merged_call(document, flags, overrides)
     loaded = settings.read()
+    source_failure = flag_source_error or set_source_error or doc_source_error
+    if source_failure is not None:
+        try:
+            policy_request = setups.resolve(
+                setup=selected_setup,
+                call={**call, **{key: None for key in _SOURCE_FIELDS}},
+                settings=loaded,
+                resolve_dictionary=False,
+            )
+        except ProviderFailure:
+            raise source_failure from None
+        return None, policy_request, source_failure
     try:
         request = setups.resolve(setup=selected_setup, call=call, settings=loaded)
     except ProviderFailure as exc:
@@ -244,7 +446,19 @@ def plan_command(argv, *, stdin=None, audio=None, **seams) -> int:
     def action():
         from dataclasses import replace
 
-        arguments = parse(request_parser("depose plan", "Plan a request and dispatch nothing."), argv)
+        parser = request_parser("depose plan", "Plan a request and dispatch nothing.")
+        try:
+            arguments = parse(parser, argv)
+        except ProviderFailure as exc:
+            if _is_source_parse_failure(exc):
+                try:
+                    stripped = _strip_source_argv(argv, parser)
+                    policy_args = parse(parser, stripped)
+                    _, policy_request, _ = _resolve_plan_call(policy_args, default_setup=setups.DEFAULT, stdin=stdin)
+                except ProviderFailure:
+                    raise exc from None
+                return replace(call_failure("plan", exc), policy_sha256=setups.policy_digest(policy_request))
+            raise
         from . import engine
         request, policy_request, failure = _resolve_plan_call(arguments, default_setup=setups.DEFAULT, stdin=stdin)
         if failure is not None:

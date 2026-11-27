@@ -31,22 +31,20 @@ PLANNING_FIELDS = {"layers": (), "readings": None,
 
 def hold_spec(value):
     """Canonical immutable mediahold input `(root, subject, archive_id)`."""
+    from .mediahold import parse_subject
+
     if isinstance(value, Mapping):
         if not {"root", "subject"} <= value.keys() <= {"root", "subject", "archive_id"}:
             raise ValueError("expected an object with root and subject (and optional archive_id)")
         root, subject_text, archive_id = value["root"], value["subject"], value.get("archive_id")
-    elif isinstance(value, (tuple, list)) and len(value) in (2, 3):
+    elif isinstance(value, tuple) and len(value) in (2, 3):
         root, subject_text = value[0], value[1]
         archive_id = value[2] if len(value) == 3 else None
     else:
         raise ValueError("expected an object with root and subject (and optional archive_id)")
     if not isinstance(root, str) or not root.strip() or "\x00" in root:
         raise ValueError("hold root must be a nonempty path")
-    if not isinstance(subject_text, str) or any(ch in subject_text for ch in ("\x00", "\n", "\r")):
-        raise ValueError("hold subject must be platform/kind/native_id")
-    parts = subject_text.split("/", 2)
-    if len(parts) != 3 or any(not part or part in (".", "..") for part in parts):
-        raise ValueError("hold subject must be platform/kind/native_id")
+    parse_subject(subject_text)
     if archive_id is not None:
         if not isinstance(archive_id, str):
             raise ValueError("hold archive_id must be a canonical archive UUID")
@@ -710,8 +708,14 @@ def add_flags(parser: argparse.ArgumentParser, *, only=None):
 
 def flag_values(arguments: argparse.Namespace) -> dict:
     """The fields a parsed command line set through the table's flags."""
-    return {key: (TABLE[key].parse(value) if TABLE[key].kind == "readings" else TABLE[key].accept(value))
-            for key, value in vars(arguments).items() if key in TABLE}
+    def accept_flag(key, value):
+        field = TABLE[key]
+        if field.kind == "readings":
+            return field.parse(value)
+        if field.kind == "hold" and isinstance(value, list) and len(value) == 2:
+            return field.accept({"root": value[0], "subject": value[1]})
+        return field.accept(value)
+    return {key: accept_flag(key, value) for key, value in vars(arguments).items() if key in TABLE}
 
 
 def reference() -> str:

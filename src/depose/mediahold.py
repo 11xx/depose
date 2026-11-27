@@ -2,13 +2,20 @@
 from __future__ import annotations
 
 import base64
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
+import selectors
+import shutil
 import stat
 import subprocess
+import tempfile
+import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -17,11 +24,55 @@ from typing import Any
 from . import _durability as disk
 from .domain import Sha256, json_bytes
 from .settings import resolve_strict
-from .stage_tools import ByteObservation, invalid, observe
+from .stage_tools import ByteObservation, invalid, json_object, run as run_tool, subprocess_runner
 
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_REAL_SUBPROCESS_RUN = subprocess.run
 _ARCHIVE_MAX_BYTES = 1024 * 1024
 _SELECTION_MAX_BYTES = 64 * 1024 * 1024
+_SELECTION_TOTAL_MAX_BYTES = 64 * 1024 * 1024
+_RESOLVE_MAX_BYTES = 64 * 1024 * 1024
+_RESOLVE_MAX_STDERR = 1024 * 1024
+_SUBJECT_COMPONENT_MAX_BYTES = 149
+_FICLONE = 0x40049409
+_SAFE_SUFFIX = re.compile(r"\.[a-z0-9]{1,12}")
+_DUB_RE = re.compile(r"\b(?:dubbed|dub|auto-dubbed|audio description|descriptive)\b", re.I)
+_DISALLOWED_DEMUXERS = frozenset({
+    "hls", "applehttp", "dash", "concat", "sdp", "rtsp", "rtp", "rtmp", "rtmps", "rtmpt", "rtmpte", "rtmpts",
+})
+_UNDEFINED_LANGS = frozenset({"", "und", "unk", "unknown", "none", "zxx", "qaa"})
+_ISO639_TO_1 = {
+    "afr": "af", "alb": "sq", "sqi": "sq", "amh": "am", "ara": "ar", "arm": "hy", "hye": "hy",
+    "asm": "as", "aze": "az", "baq": "eu", "eus": "eu", "bel": "be", "ben": "bn", "bod": "bo",
+    "tib": "bo", "bos": "bs", "bul": "bg", "bur": "my", "mya": "my", "cat": "ca", "ces": "cs",
+    "cze": "cs", "chi": "zh", "zho": "zh", "cmn": "zh", "yue": "zh", "cym": "cy", "wel": "cy",
+    "dan": "da", "deu": "de", "ger": "de", "dut": "nl", "nld": "nl", "ell": "el", "gre": "el",
+    "eng": "en", "est": "et", "fas": "fa", "per": "fa", "fil": "tl", "fin": "fi", "fra": "fr",
+    "fre": "fr", "geo": "ka", "kat": "ka", "gle": "ga", "glg": "gl", "guj": "gu", "hau": "ha",
+    "heb": "he", "hin": "hi", "hrv": "hr", "hun": "hu", "ibo": "ig", "ice": "is", "isl": "is",
+    "in": "id", "ind": "id", "ita": "it", "iw": "he", "jav": "jv", "ji": "yi", "jpn": "ja",
+    "kan": "kn", "kaz": "kk", "khm": "km", "kor": "ko", "kur": "ku", "lao": "lo", "lat": "la",
+    "lav": "lv", "lit": "lt", "mac": "mk", "mkd": "mk", "mal": "ml", "mar": "mr", "may": "ms",
+    "msa": "ms", "mlt": "mt", "mon": "mn", "nep": "ne", "nob": "no", "nno": "no", "nor": "no",
+    "ori": "or", "pan": "pa", "pol": "pl", "por": "pt", "pus": "ps", "ron": "ro", "rum": "ro",
+    "rus": "ru", "sin": "si", "slk": "sk", "slo": "sk", "slv": "sl", "som": "so", "spa": "es",
+    "srp": "sr", "sun": "su", "swa": "sw", "swe": "sv", "tam": "ta", "tel": "te", "tgl": "tl",
+    "tha": "th", "tur": "tr", "ukr": "uk", "urd": "ur", "uzb": "uz", "vie": "vi", "xho": "xh",
+    "yid": "yi", "yor": "yo", "zul": "zu",
+}
+_AUDIO_CODEC_ALIASES = {
+    "opus": "opus", "libopus": "opus", "a_opus": "opus",
+    "aac": "aac", "mp4a": "aac", "a_aac": "aac",
+    "vorbis": "vorbis", "libvorbis": "vorbis", "a_vorbis": "vorbis",
+    "mp3": "mp3", "libmp3lame": "mp3", "a_mpeg/l3": "mp3", "mp4a.69": "mp3", "mp4a.6b": "mp3",
+    "flac": "flac", "a_flac": "flac",
+    "ac3": "ac3", "ac-3": "ac3", "a_ac3": "ac3",
+    "eac3": "eac3", "ec-3": "eac3", "e-ac-3": "eac3", "a_eac3": "eac3",
+    "alac": "alac", "a_alac": "alac",
+    "dts": "dts", "a_dts": "dts",
+    "amr_nb": "amr_nb", "samr": "amr_nb",
+    "amr_wb": "amr_wb", "sawb": "amr_wb",
+}
 _VIDEO_IDENTITY_FIELDS = (
     "id", "extractor", "extractor_key", "title", "fulltitle",
     "uploader", "uploader_id", "channel", "channel_id",
@@ -93,10 +144,14 @@ class Client:
 
     def execute(self, verb, request, *, statuses=(0,)):
         try:
-            result = self.invoke(["mediahold", verb, "--root", str(self.root), "--request", "-", "--json"],
-                                 input=json_bytes(request), capture_output=True, check=False, timeout=30)
+            result = _run_bounded_command(
+                ["mediahold", verb, "--root", str(self.root), "--request", "-", "--json"],
+                input_bytes=json_bytes(request), timeout=30.0, invoke=self.invoke,
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             raise HoldUnavailable(str(exc)) from exc
+        except ValueError as exc:
+            raise CustodyError(str(exc)) from exc
         if result.returncode not in statuses:
             if result.returncode in (4, 6):
                 raise HoldUnavailable(f"mediahold {verb} unavailable (exit {result.returncode})")
@@ -198,6 +253,17 @@ class Client:
 
 
 @dataclass(frozen=True)
+class HoldPin:
+    """Exact held artifact identity pinned between discovery and execution."""
+    archive_id: str
+    acquisition_id: str
+    artifact_id: str
+    sha256: str
+    size: int
+    supplier_info_sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class ResolvedHoldMedia:
     """Verified mediahold artifact selected for offline transcription."""
     root: Path
@@ -220,6 +286,27 @@ class ResolvedHoldMedia:
     directory_metadata: dict[str, Any]
     yt_dlp_version: str | None
     selection_artifact: dict[str, Any] | None
+    staged_path: Path | None = None
+    expected_audio_codec: str | None = None
+    expected_audio_language: tuple[str, ...] | None = None
+    original_languages: tuple[tuple[str, ...], ...] = ()
+    declared_language: tuple[str, ...] | None = None
+    multi_audio_languages: bool = False
+
+    @property
+    def media_path(self) -> Path:
+        return self.staged_path if self.staged_path is not None else self.path
+
+    def pin(self) -> HoldPin:
+        return HoldPin(
+            archive_id=self.archive_id,
+            acquisition_id=self.acquisition_id,
+            artifact_id=self.artifact_id,
+            sha256=str(self.content.sha256),
+            size=self.content.bytes,
+            supplier_info_sha256=(str(Sha256.of(self.supplier_info_bytes))
+                                  if self.supplier_info_bytes is not None else None),
+        )
 
 
 def parse_subject(text: str) -> dict[str, str]:
@@ -229,6 +316,11 @@ def parse_subject(text: str) -> dict[str, str]:
     parts = text.split("/", 2)
     if len(parts) != 3 or any(not part or part in (".", "..") for part in parts):
         raise ValueError("hold subject must be platform/kind/native_id")
+    for label, part in zip(("platform", "kind", "native_id"), parts):
+        if len(part.encode("utf-8")) > _SUBJECT_COMPONENT_MAX_BYTES:
+            raise ValueError(
+                f"hold subject {label} exceeds mediahold's {_SUBJECT_COMPONENT_MAX_BYTES}-byte component limit"
+            )
     platform, kind, native_id = parts
     return {"platform": platform, "kind": kind, "native_id": native_id}
 
@@ -249,22 +341,16 @@ def _canonical_uuid(value: Any) -> str:
     return canonical
 
 
-def read_archive(root: Path | str, *, expected_archive_id: str | None = None) -> tuple[Path, dict[str, Any]]:
-    """Resolve a mediahold root strictly and verify its archive.json identity."""
+def _stat_stamp(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_archive_from_fd(root_fd: int, *, expected_archive_id: str | None = None) -> dict[str, Any]:
     try:
-        root_real = resolve_strict(Path(root).expanduser())
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"hold root could not be resolved: {getattr(exc, 'strerror', None) or exc}") from exc
-    if not stat.S_ISDIR(os.stat(root_real).st_mode):
-        raise ValueError("hold root must be a directory")
-    dir_fd = disk.open_directory(root_real)
-    try:
-        with os.fdopen(disk.open_regular(dir_fd, "archive.json"), "rb") as stream:
+        with os.fdopen(disk.open_regular(root_fd, "archive.json"), "rb") as stream:
             body = stream.read(_ARCHIVE_MAX_BYTES + 1)
     except OSError as exc:
         raise ValueError("hold root is missing a readable regular archive.json") from exc
-    finally:
-        os.close(dir_fd)
     if len(body) > _ARCHIVE_MAX_BYTES:
         raise ValueError("archive.json exceeds maximum size")
     archive = _json(body)
@@ -274,88 +360,325 @@ def read_archive(root: Path | str, *, expected_archive_id: str | None = None) ->
     archive_id = _canonical_uuid(archive.get("archive_id"))
     if expected_archive_id is not None and archive_id != expected_archive_id:
         raise ValueError(f"mediahold archive UUID mismatch: expected {expected_archive_id}, got {archive_id}")
+    return archive
+
+
+def open_archive(root: Path | str, *, expected_archive_id: str | None = None) -> tuple[Path, int, dict[str, Any]]:
+    """Resolve a mediahold root strictly, anchor an open directory fd, and verify archive.json."""
+    try:
+        root_real = resolve_strict(Path(root).expanduser())
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"hold root could not be resolved: {getattr(exc, 'strerror', None) or exc}") from exc
+    try:
+        root_fd = disk.open_directory(root_real)
+    except OSError as exc:
+        raise ValueError("hold root must be a readable directory") from exc
+    try:
+        archive = _read_archive_from_fd(root_fd, expected_archive_id=expected_archive_id)
+    except BaseException:
+        os.close(root_fd)
+        raise
+    return root_real, root_fd, archive
+
+
+def read_archive(root: Path | str, *, expected_archive_id: str | None = None) -> tuple[Path, dict[str, Any]]:
+    """Resolve a mediahold root strictly and verify its archive.json identity."""
+    root_real, root_fd, archive = open_archive(root, expected_archive_id=expected_archive_id)
+    os.close(root_fd)
     return root_real, archive
 
 
-def locate_managed_holding(root_real: Path, holding: Any, *, strict_fields: bool = True) -> Path:
-    """Resolve a managed holding strictly inside `root_real` without traversing symlinks."""
+def validate_managed_holding(holding: Any, *, strict_fields: bool = True) -> str:
+    """Validate managed holding fields and relative POSIX locator syntax."""
     if strict_fields:
         _closed(holding, {"kind", "locator", "name", "verified_at"}, {"shared_with"})
     elif not isinstance(holding, dict) or {"kind", "locator"} - holding.keys() or holding.keys() - {
         "kind", "locator", "name", "verified_at", "shared_with"
     }:
-        raise ValueError("invalid mediahold holding fields")
+        raise ValueError("invalid managed locator")
     if holding["kind"] != "managed" or holding.get("name") is not None:
-        raise ValueError("held artifact must be a managed holding")
+        raise ValueError("invalid managed locator")
     locator = holding["locator"]
     if (not isinstance(locator, str) or not locator or "\x00" in locator or "\\" in locator
             or locator.startswith("/") or any(part in ("", ".", "..") for part in locator.split("/"))):
-        raise ValueError("invalid managed holding locator")
+        raise ValueError("invalid managed locator")
     shared = holding.get("shared_with")
     if shared is not None:
-        if (not isinstance(shared, str) or not shared or shared.startswith("/")
-                or any(part in ("", ".", "..") for part in shared.split("/"))):
+        if (not isinstance(shared, str) or not shared or "\x00" in shared or "\\" in shared
+                or shared.startswith("/") or any(part in ("", ".", "..") for part in shared.split("/"))):
             raise ValueError("invalid shared holding locator")
-    current = root_real
-    for part in locator.split("/"):
-        current = current / part
+    return locator
+
+
+def open_managed_holding(root_fd: int, holding: Any, *, strict_fields: bool = True) -> tuple[int, str]:
+    """Open a managed holding directly from `root_fd` with component-wise O_NOFOLLOW."""
+    locator = validate_managed_holding(holding, strict_fields=strict_fields)
+    parts = locator.split("/")
+    cur_fd = root_fd
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError("managed locator escapes its root") from exc
+                if exc.errno == errno.ENOTDIR:
+                    try:
+                        if stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode):
+                            raise ValueError("managed locator escapes its root") from exc
+                    except OSError:
+                        pass
+                raise ValueError(f"managed holding is missing or unreadable: {locator}") from exc
+            if cur_fd != root_fd:
+                os.close(cur_fd)
+            cur_fd = next_fd
         try:
-            st = os.lstat(current)
+            file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=cur_fd)
         except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError("managed locator escapes its root") from exc
             raise ValueError(f"managed holding is missing or unreadable: {locator}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            target = current.resolve(strict=False)
-            if not target.is_relative_to(root_real):
-                raise ValueError("holding symlink escapes hold root")
-            raise ValueError("managed holding must not traverse symlinks")
-    resolved = resolve_strict(current)
-    if not resolved.is_relative_to(root_real) or resolved == root_real:
-        raise ValueError("holding locator escapes hold root")
-    if not stat.S_ISREG(os.stat(resolved).st_mode):
+        if cur_fd != root_fd:
+            os.close(cur_fd)
+            cur_fd = root_fd
+        try:
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("managed holding must be a regular file")
+        except BaseException:
+            os.close(file_fd)
+            raise
+        return file_fd, locator
+    except BaseException:
+        if cur_fd != root_fd:
+            os.close(cur_fd)
+        raise
+
+
+def verify_managed_fd(file_fd: int, expected_size: int, expected_digest: Sha256) -> ByteObservation:
+    """Verify exact byte length and streaming SHA-256 directly on an open regular file descriptor."""
+    os.lseek(file_fd, 0, os.SEEK_SET)
+    before = os.fstat(file_fd)
+    if not stat.S_ISREG(before.st_mode):
         raise ValueError("managed holding must be a regular file")
-    return resolved
+    digest = hashlib.sha256()
+    length = 0
+    limit = expected_size + 1
+    while length < limit:
+        chunk = os.read(file_fd, min(1024 * 1024, limit - length))
+        if not chunk:
+            break
+        digest.update(chunk)
+        length += len(chunk)
+    after = os.fstat(file_fd)
+    if _stat_stamp(before) != _stat_stamp(after):
+        raise ValueError("held file changed during verification")
+    if length != expected_size or after.st_size != expected_size:
+        raise ValueError(f"held file size mismatch: expected {expected_size}, observed {after.st_size}")
+    actual_digest = Sha256.parse(digest.hexdigest())
+    if actual_digest != expected_digest:
+        raise ValueError("held file SHA-256 mismatch")
+    return ByteObservation(actual_digest, length)
 
 
-def verify_managed_file(root_real: Path, artifact: dict[str, Any]) -> tuple[Path, ByteObservation]:
-    """Verify containment, exact byte length, and streaming SHA-256 of a managed holding."""
+def locate_managed_holding(root_real: Path, holding: Any, *, strict_fields: bool = True) -> Path:
+    """Resolve a managed holding strictly inside `root_real` via component-wise O_NOFOLLOW."""
+    root_fd = disk.open_directory(root_real)
+    try:
+        file_fd, locator = open_managed_holding(root_fd, holding, strict_fields=strict_fields)
+        os.close(file_fd)
+    finally:
+        os.close(root_fd)
+    return root_real / locator
+
+
+def verify_managed_holding_in_archive(root: Path | str, holding: Any, expected: ByteObservation, *,
+                                      expected_archive_id: str, strict_fields: bool = False) -> Path:
+    """Verify archive UUID, symlink-free containment, exact size, and SHA-256 on one open fd."""
+    validate_managed_holding(holding, strict_fields=strict_fields)
+    root_real, root_fd, _ = open_archive(root, expected_archive_id=expected_archive_id)
+    try:
+        file_fd, locator = open_managed_holding(root_fd, holding, strict_fields=strict_fields)
+        try:
+            verify_managed_fd(file_fd, expected.bytes, expected.sha256)
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(root_fd)
+    return root_real / locator
+
+
+def _expected_artifact_identity(artifact: dict[str, Any]) -> tuple[int, Sha256]:
     expected_size = artifact.get("size")
     expected_sha = artifact.get("sha256")
     if type(expected_size) is not int or expected_size < 0:
         raise ValueError("invalid artifact byte size")
     if not isinstance(expected_sha, str):
         raise ValueError("invalid artifact SHA-256")
-    expected_digest = Sha256.parse(expected_sha)
-    path = locate_managed_holding(root_real, artifact.get("holding"))
-    actual = observe(path)
-    if actual.bytes != expected_size:
-        raise ValueError(f"held file size mismatch: expected {expected_size}, observed {actual.bytes}")
-    if actual.sha256 != expected_digest:
-        raise ValueError("held file SHA-256 mismatch")
-    return path, actual
+    return expected_size, Sha256.parse(expected_sha)
 
 
-def _read_verified_json(root_real: Path, artifact: dict[str, Any]) -> tuple[Any, Path, ByteObservation]:
-    expected_size = artifact.get("size")
-    if type(expected_size) is not int or expected_size < 0 or expected_size > _SELECTION_MAX_BYTES:
-        raise ValueError("JSON sidecar exceeds maximum size")
-    path, actual = verify_managed_file(root_real, artifact)
-    parent_fd = disk.open_directory(path.parent)
+def verify_managed_file(root_real: Path, artifact: dict[str, Any], *, root_fd: int | None = None) -> tuple[Path, ByteObservation]:
+    """Verify containment, exact byte length, and streaming SHA-256 of a managed holding."""
+    expected_size, expected_digest = _expected_artifact_identity(artifact)
+    owned_root = root_fd is None
+    if owned_root:
+        root_fd = disk.open_directory(root_real)
     try:
-        with os.fdopen(disk.open_regular(parent_fd, path.name), "rb") as stream:
-            body = stream.read(expected_size + 1)
+        file_fd, locator = open_managed_holding(root_fd, artifact.get("holding"))
+        try:
+            actual = verify_managed_fd(file_fd, expected_size, expected_digest)
+        finally:
+            os.close(file_fd)
     finally:
-        os.close(parent_fd)
-    if len(body) != actual.bytes or Sha256.of(body) != actual.sha256:
-        raise ValueError("JSON sidecar changed during verification")
-    return _json(body), path, actual
+        if owned_root:
+            os.close(root_fd)
+    return root_real / locator, actual
 
 
-def _load_selection(root_real: Path, capture: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Locate the capture's `mediahold.selection/1` sidecar strictly by schema."""
-    found: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    seen_digests: set[str] = set()
+@contextmanager
+def hold_stage_directory(parent: Path | None = None):
+    """Scoped private 0700 directory for verified held-media snapshots."""
+    if parent is None:
+        from .pipeline.scratch import current
+        from .xdg import root as xdg_root
+        parent = current() or (xdg_root("CACHE") / "hold-stage")
+    parent = Path(parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="hold-stage-", dir=parent) as directory:
+        path = Path(directory)
+        os.chmod(path, 0o700)
+        yield path
+
+
+def _safe_media_suffix(locator: str) -> str:
+    suffix = Path(locator).suffix.lower()
+    return suffix if _SAFE_SUFFIX.fullmatch(suffix) else ".bin"
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("write made no progress")
+        view = view[written:]
+
+
+def stage_verified_fd(file_fd: int, locator: str, expected_size: int, expected_digest: Sha256,
+                      stage_parent: Path) -> tuple[Path, ByteObservation]:
+    """Materialize a privately-owned read-only snapshot from `file_fd` and verify its exact bytes."""
+    stage_parent.mkdir(parents=True, exist_ok=True)
+    private_dir = Path(tempfile.mkdtemp(prefix="hold-", dir=stage_parent))
+    os.chmod(private_dir, 0o700)
+    dst_path = private_dir / f"held{_safe_media_suffix(locator)}"
+    dst_fd = None
+    try:
+        before = os.fstat(file_fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("managed holding must be a regular file")
+        dst_fd = os.open(dst_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        cloned = False
+        try:
+            fcntl.ioctl(dst_fd, _FICLONE, file_fd)
+            cloned = True
+        except OSError:
+            cloned = False
+        if cloned:
+            actual = verify_managed_fd(dst_fd, expected_size, expected_digest)
+        else:
+            os.lseek(file_fd, 0, os.SEEK_SET)
+            digest = hashlib.sha256()
+            length = 0
+            limit = expected_size + 1
+            while length < limit:
+                chunk = os.read(file_fd, min(1024 * 1024, limit - length))
+                if not chunk:
+                    break
+                length += len(chunk)
+                if length > expected_size:
+                    break
+                digest.update(chunk)
+                _write_all(dst_fd, chunk)
+            after = os.fstat(file_fd)
+            if _stat_stamp(before) != _stat_stamp(after):
+                raise ValueError("held file changed during verification")
+            if length != expected_size or after.st_size != expected_size:
+                raise ValueError(f"held file size mismatch: expected {expected_size}, observed {after.st_size}")
+            dst_stat = os.fstat(dst_fd)
+            if dst_stat.st_size != expected_size:
+                raise ValueError("staged held file size mismatch")
+            actual_digest = Sha256.parse(digest.hexdigest())
+            if actual_digest != expected_digest:
+                raise ValueError("held file SHA-256 mismatch")
+            actual = ByteObservation(actual_digest, length)
+        os.fchmod(dst_fd, 0o400)
+        os.close(dst_fd)
+        dst_fd = None
+        return dst_path, actual
+    except BaseException:
+        if dst_fd is not None:
+            os.close(dst_fd)
+        shutil.rmtree(private_dir, ignore_errors=True)
+        raise
+
+
+def _stage_or_verify_artifact(root_fd: int, root_real: Path, artifact: dict[str, Any],
+                              stage_parent: Path | None) -> tuple[Path, Path | None, ByteObservation]:
+    expected_size, expected_digest = _expected_artifact_identity(artifact)
+    file_fd, locator = open_managed_holding(root_fd, artifact.get("holding"))
+    try:
+        if stage_parent is not None:
+            staged_path, actual = stage_verified_fd(file_fd, locator, expected_size, expected_digest, stage_parent)
+            return root_real / locator, staged_path, actual
+        actual = verify_managed_fd(file_fd, expected_size, expected_digest)
+        return root_real / locator, None, actual
+    finally:
+        os.close(file_fd)
+
+
+def _read_verified_json_fd(root_fd: int, artifact: dict[str, Any], *, max_bytes: int) -> tuple[bytes, ByteObservation]:
+    expected_size, expected_digest = _expected_artifact_identity(artifact)
+    if expected_size > max_bytes:
+        raise ValueError("JSON sidecar exceeds maximum size")
+    file_fd, _ = open_managed_holding(root_fd, artifact.get("holding"))
+    try:
+        before = os.fstat(file_fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("managed holding must be a regular file")
+        chunks: list[bytes] = []
+        length = 0
+        limit = expected_size + 1
+        while length < limit:
+            chunk = os.read(file_fd, min(1024 * 1024, limit - length))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            length += len(chunk)
+        after = os.fstat(file_fd)
+        if _stat_stamp(before) != _stat_stamp(after):
+            raise ValueError("JSON sidecar changed during verification")
+        if length != expected_size or after.st_size != expected_size:
+            raise ValueError(f"held file size mismatch: expected {expected_size}, observed {after.st_size}")
+        body = b"".join(chunks)
+        actual_digest = Sha256.of(body)
+        if actual_digest != expected_digest:
+            raise ValueError("held file SHA-256 mismatch")
+        return body, ByteObservation(actual_digest, length)
+    finally:
+        os.close(file_fd)
+
+
+def _load_selection(root_fd: int, capture: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Locate the capture's `mediahold.selection/1` sidecar strictly by schema within aggregate byte bounds."""
+    chosen_doc: dict[str, Any] | None = None
+    chosen_summary: dict[str, Any] | None = None
+    chosen_digest: str | None = None
+    bytes_read = 0
     subject_obj = capture["object"]
     for artifact in capture["artifacts"]:
+        if not isinstance(artifact, dict):
+            continue
         role = artifact.get("role")
         if role not in ("extractor_output", "sidecar"):
             continue
@@ -366,8 +689,22 @@ def _load_selection(root_real: Path, capture: dict[str, Any]) -> tuple[dict[str,
                            or (isinstance(locator, str) and locator.endswith(".json")))
         if not is_json_sidecar:
             continue
-        doc, _, actual = _read_verified_json(root_real, artifact)
+        expected_size = artifact.get("size")
+        if type(expected_size) is not int or expected_size < 0 or expected_size > _SELECTION_MAX_BYTES:
+            raise ValueError("JSON sidecar exceeds maximum size")
+        remaining = _SELECTION_TOTAL_MAX_BYTES - bytes_read
+        if expected_size > remaining:
+            raise ValueError("capture JSON sidecars exceed aggregate size budget")
+        body, actual = _read_verified_json_fd(root_fd, artifact, max_bytes=remaining)
+        bytes_read += actual.bytes
+        digest = str(actual.sha256)
+        if chosen_digest is not None and digest == chosen_digest:
+            del body
+            continue
+        doc = _json(body)
+        del body
         if not isinstance(doc, dict) or doc.get("schema") != "mediahold.selection/1":
+            del doc
             continue
         extractor_output = doc.get("extractor_output")
         if not isinstance(extractor_output, dict):
@@ -381,30 +718,172 @@ def _load_selection(root_real: Path, capture: dict[str, Any]) -> tuple[dict[str,
         selected = doc.get("selected_formats")
         if selected is not None and (not isinstance(selected, list) or any(not isinstance(item, dict) for item in selected)):
             raise ValueError("selection selected_formats must be a list of objects")
-        digest = str(actual.sha256)
-        if digest not in seen_digests:
-            seen_digests.add(digest)
-            summary = {
-                "artifact_id": artifact.get("artifact_id"),
-                "sha256": digest,
-                "size": actual.bytes,
-                "locator": artifact["holding"]["locator"],
-            }
-            found.append((doc, summary))
-    if len(found) > 1:
-        raise ValueError("capture contains multiple distinct mediahold.selection/1 documents")
-    return found[0] if found else (None, None)
+        if chosen_digest is not None:
+            del doc
+            raise ValueError("capture contains multiple distinct mediahold.selection/1 documents")
+        chosen_digest = digest
+        chosen_doc = doc
+        chosen_summary = {
+            "artifact_id": artifact.get("artifact_id"),
+            "sha256": digest,
+            "size": actual.bytes,
+            "locator": artifact["holding"]["locator"],
+        }
+    return chosen_doc, chosen_summary
 
 
-def _norm_lang(value: Any) -> str | None:
-    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+def _run_bounded_command(argv: list[str], *, input_bytes: bytes, timeout: float = 30.0,
+                         max_stdout: int | None = None, max_stderr: int | None = None,
+                         invoke=None) -> subprocess.CompletedProcess[bytes]:
+    stdout_limit = _RESOLVE_MAX_BYTES if max_stdout is None else max_stdout
+    stderr_limit = _RESOLVE_MAX_STDERR if max_stderr is None else max_stderr
+    active_invoke = subprocess.run if invoke is None else invoke
+    if active_invoke is not _REAL_SUBPROCESS_RUN:
+        result = active_invoke(argv, input=input_bytes, capture_output=True, check=False, timeout=timeout)
+        if len(result.stdout) > stdout_limit:
+            raise ValueError("mediahold resolve output exceeds maximum size")
+        return result
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    selector = selectors.DefaultSelector()
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    in_view = memoryview(input_bytes)
+    in_offset = 0
+    deadline = time.monotonic() + timeout
+    try:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            os.set_blocking(pipe.fileno(), False)
+        if in_view:
+            selector.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+        else:
+            proc.stdin.close()
+        selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait()
+                raise subprocess.TimeoutExpired(argv, timeout, output=bytes(stdout_buf), stderr=bytes(stderr_buf))
+            for key, _ in selector.select(timeout=remaining):
+                tag = key.data
+                if tag == "stdin":
+                    try:
+                        written = os.write(key.fd, in_view[in_offset:])
+                    except BrokenPipeError:
+                        selector.unregister(proc.stdin)
+                        proc.stdin.close()
+                        continue
+                    except BlockingIOError:
+                        continue
+                    in_offset += written
+                    if in_offset >= len(in_view):
+                        selector.unregister(proc.stdin)
+                        proc.stdin.close()
+                elif tag == "stdout":
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(proc.stdout)
+                        proc.stdout.close()
+                        continue
+                    if len(stdout_buf) + len(chunk) > stdout_limit:
+                        proc.kill()
+                        proc.wait()
+                        raise ValueError("mediahold resolve output exceeds maximum size")
+                    stdout_buf.extend(chunk)
+                else:
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(proc.stderr)
+                        proc.stderr.close()
+                        continue
+                    if len(stderr_buf) < stderr_limit:
+                        stderr_buf.extend(chunk[:stderr_limit - len(stderr_buf)])
+        remaining = max(0.0, deadline - time.monotonic())
+        returncode = proc.wait(timeout=remaining)
+        return subprocess.CompletedProcess(argv, returncode, bytes(stdout_buf), bytes(stderr_buf))
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        selector.close()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+
+def canonical_lang(value: Any) -> tuple[str, ...] | None:
+    """Normalize a BCP-47 / ISO-639 language tag to canonical lowercase subtags."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower().replace("_", "-")
+    if cleaned in _UNDEFINED_LANGS:
+        return None
+    parts = [part for part in cleaned.split("-") if part]
+    if not parts or parts[0] in _UNDEFINED_LANGS:
+        return None
+    parts[0] = _ISO639_TO_1.get(parts[0], parts[0])
+    return tuple(parts)
+
+
+def langs_compatible(left: tuple[str, ...] | None, right: tuple[str, ...] | None) -> bool:
+    """True when two normalized language tags agree or either is unspecified."""
+    if left is None or right is None:
+        return True
+    if left[0] != right[0]:
+        return False
+    common = min(len(left), len(right))
+    return left[:common] == right[:common]
+
+
+def canonical_audio_codec(value: Any) -> str | None:
+    """Normalize equivalent container, yt-dlp, and ffprobe audio codec spellings."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned or cleaned == "none":
+        return None
+    if cleaned in _AUDIO_CODEC_ALIASES:
+        return _AUDIO_CODEC_ALIASES[cleaned]
+    if cleaned.startswith(("mp4a.40.", "a_aac")):
+        return "aac"
+    if cleaned.startswith(("pcm_", "a_pcm/")) or cleaned == "lpcm":
+        return "pcm"
+    if cleaned.startswith("opus"):
+        return "opus"
+    return cleaned
 
 
 def _is_dub(fmt: dict[str, Any]) -> bool:
     for key in ("format_note", "format"):
         text = fmt.get(key)
-        if isinstance(text, str) and re.search(r"\b(?:dubbed|dub|auto-dubbed|audio description|descriptive)\b", text, re.I):
+        if isinstance(text, str) and _DUB_RE.search(text):
             return True
+    return False
+
+
+def _is_dub_stream(stream: dict[str, Any]) -> bool:
+    disposition = stream.get("disposition")
+    if isinstance(disposition, dict):
+        if any(disposition.get(flag) == 1 for flag in ("dub", "descriptions", "visual_impaired")):
+            return True
+    tags = stream.get("tags")
+    if isinstance(tags, dict):
+        for key in ("title", "handler_name", "comment"):
+            text = tags.get(key)
+            if isinstance(text, str) and _DUB_RE.search(text):
+                return True
     return False
 
 
@@ -422,205 +901,327 @@ def _is_original(fmt: dict[str, Any]) -> bool:
 
 def _format_checker(selection_doc: dict[str, Any] | None):
     if selection_doc is None:
-        return [], [], None
+        return [], [], None, (), None, False
     extractor = selection_doc["extractor_output"]
     raw_formats = extractor.get("formats") or []
     if not isinstance(raw_formats, list) or any(not isinstance(item, dict) for item in raw_formats):
         raise ValueError("selection extractor_output.formats must be a list of objects")
     selected_formats = selection_doc.get("selected_formats") or []
     originals = [fmt for fmt in raw_formats if _is_original(fmt)]
-    orig_langs = {lang for fmt in originals if (lang := _norm_lang(fmt.get("language")))}
-    declared_lang = _norm_lang(extractor.get("original_language") or extractor.get("language"))
+    orig_langs = tuple(dict.fromkeys(lang for fmt in originals if (lang := canonical_lang(fmt.get("language")))))
+    declared_lang = canonical_lang(extractor.get("original_language") or extractor.get("language"))
     non_dub_audio = [fmt for fmt in raw_formats
                      if fmt.get("acodec") not in (None, "none") and not fmt.get("has_drm") and not _is_dub(fmt)]
-    all_audio_langs = {lang for fmt in non_dub_audio if (lang := _norm_lang(fmt.get("language")))}
+    all_audio_primaries = {lang[0] for fmt in non_dub_audio if (lang := canonical_lang(fmt.get("language")))}
+    multi_audio_langs = len(all_audio_primaries) > 1
 
-    def check(fmt: dict[str, Any]) -> tuple[bool, str | None]:
-        if fmt.get("has_drm"):
-            return False, "held audio format is DRM-protected"
-        if _is_dub(fmt):
-            return False, f"held audio format {fmt.get('format_id') or '(unknown)'} is dubbed or audio-described"
+    def check_language(lang: tuple[str, ...] | None, label: str) -> tuple[bool, str | None]:
         if originals:
-            if _is_original(fmt):
+            if orig_langs and lang is not None and any(langs_compatible(lang, orig) for orig in orig_langs):
                 return True, None
-            lang = _norm_lang(fmt.get("language"))
-            if orig_langs and lang in orig_langs:
+            if orig_langs and lang is not None:
+                return False, f"{label} language {'-'.join(lang)!r} disagrees with original language"
+            return False, f"{label} does not match the original language"
+        if declared_lang is not None:
+            if lang is None or langs_compatible(lang, declared_lang):
                 return True, None
-            return False, f"held audio format {fmt.get('format_id') or '(unknown)'} does not match the original language"
-        if declared_lang:
-            lang = _norm_lang(fmt.get("language"))
-            if lang is None or lang == declared_lang:
-                return True, None
-            return False, (f"held audio format {fmt.get('format_id') or '(unknown)'} language {lang!r} "
-                           f"differs from original language {declared_lang!r}")
-        if len(all_audio_langs) > 1:
+            return False, (f"{label} language {'-'.join(lang)!r} differs from original language "
+                           f"{'-'.join(declared_lang)!r}")
+        if multi_audio_langs:
             return False, "multiple audio languages in selection metadata without an original-language marker"
         return True, None
 
-    return raw_formats, selected_formats, check
+    def check(fmt: dict[str, Any]) -> tuple[bool, str | None]:
+        label = f"held audio format {fmt.get('format_id') or '(unknown)'}"
+        if fmt.get("has_drm"):
+            return False, "held audio format is DRM-protected"
+        if _is_dub(fmt):
+            return False, f"{label} is dubbed or audio-described"
+        if originals and _is_original(fmt):
+            lang = canonical_lang(fmt.get("language"))
+            if lang is not None and orig_langs and not any(langs_compatible(lang, orig) for orig in orig_langs):
+                return False, f"{label} language disagrees with original language"
+            return True, None
+        return check_language(canonical_lang(fmt.get("language")), label)
+
+    return raw_formats, selected_formats, (check, check_language), orig_langs, declared_lang, multi_audio_langs
 
 
-def _lookup_formats(format_id: str | None, formats: list[dict[str, Any]],
-                    selected_formats: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _lookup_format_rows(format_id: str | None, formats: list[dict[str, Any]],
+                        selected_formats: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not format_id:
-        return []
-    matches = [fmt for fmt in formats if fmt.get("format_id") == format_id]
-    if not matches:
-        matches = [fmt for fmt in selected_formats if fmt.get("format_id") == format_id]
-    return matches
+        return [], []
+    inv = [fmt for fmt in formats if fmt.get("format_id") == format_id]
+    sel = [fmt for fmt in selected_formats if fmt.get("format_id") == format_id]
+    return inv, sel
 
 
-def _audio_format_for_artifact(artifact: dict[str, Any], capture: dict[str, Any],
-                               formats: list[dict[str, Any]], selected_formats: list[dict[str, Any]],
-                               *, is_audio_only: bool) -> list[dict[str, Any]]:
+def _audio_format_rows_for_artifact(
+    artifact: dict[str, Any], capture: dict[str, Any],
+    formats: list[dict[str, Any]], selected_formats: list[dict[str, Any]],
+    *, is_audio_only: bool, streams_by_id: dict[int, list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     format_id = artifact.get("format_id")
     if isinstance(format_id, str) and format_id:
-        direct = _lookup_formats(format_id, formats, selected_formats)
-        if direct:
-            audio = [fmt for fmt in direct if fmt.get("acodec") not in (None, "none")]
-            return audio or direct
+        inv, sel = _lookup_format_rows(format_id, formats, selected_formats)
+        if inv or sel:
+            inv_audio = [fmt for fmt in inv if fmt.get("acodec") not in (None, "none")]
+            sel_audio = [fmt for fmt in sel if fmt.get("acodec") not in (None, "none")]
+            if inv_audio or sel_audio:
+                return inv_audio or inv, sel_audio or sel
+            return inv, sel
         if "+" in format_id:
-            audio = []
+            inv_audio, sel_audio = [], []
             for part in format_id.split("+"):
-                for fmt in _lookup_formats(part, formats, selected_formats):
-                    if fmt.get("acodec") not in (None, "none"):
-                        audio.append(fmt)
-            if audio:
-                return audio
+                p_inv, p_sel = _lookup_format_rows(part, formats, selected_formats)
+                p_inv_a = [fmt for fmt in p_inv if fmt.get("acodec") not in (None, "none")]
+                p_sel_a = [fmt for fmt in p_sel if fmt.get("acodec") not in (None, "none")]
+                if p_inv_a or p_sel_a:
+                    inv_audio.extend(p_inv_a or p_inv)
+                    sel_audio.extend(p_sel_a or p_sel)
+            if inv_audio or sel_audio:
+                return inv_audio, sel_audio
     if not is_audio_only:
         derived = set(artifact.get("derived_from") or ())
         if derived:
-            audio = []
+            inv_audio, sel_audio = [], []
             for sibling in capture["artifacts"]:
-                if sibling.get("sha256") in derived:
-                    if any(s.get("kind") == "audio" for s in (sibling.get("streams") or ())):
-                        audio.extend(_lookup_formats(sibling.get("format_id"), formats, selected_formats))
-            if audio:
-                return audio
+                if isinstance(sibling, dict) and sibling.get("sha256") in derived:
+                    sib_streams = streams_by_id.get(id(sibling), sibling.get("streams") or [])
+                    if any(s.get("kind") == "audio" for s in sib_streams):
+                        s_inv, s_sel = _lookup_format_rows(sibling.get("format_id"), formats, selected_formats)
+                        inv_audio.extend(s_inv)
+                        sel_audio.extend(s_sel)
+            if inv_audio or sel_audio:
+                return inv_audio, sel_audio
         if selected_formats:
-            audio = []
-            for sel in selected_formats:
-                if sel.get("acodec") in (None, "none"):
+            inv_audio, sel_audio = [], []
+            for sel_row in selected_formats:
+                if sel_row.get("acodec") in (None, "none"):
                     continue
-                matched = _lookup_formats(sel.get("format_id"), formats, [])
-                audio.extend(matched or [sel])
-            if audio:
-                return audio
-    return []
+                sel_audio.append(sel_row)
+                p_inv, _ = _lookup_format_rows(sel_row.get("format_id"), formats, [])
+                inv_audio.extend(p_inv)
+            if inv_audio or sel_audio:
+                return inv_audio, sel_audio
+    return [], []
 
 
-def _select_from_tier(candidates: list[dict[str, Any]], capture: dict[str, Any],
-                      selection_doc: dict[str, Any] | None, *, is_audio_only: bool) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+def _reconcile_matched_rows(
+    inv_rows: list[dict[str, Any]], sel_rows: list[dict[str, Any]],
+    *, check, check_language, is_audio_only: bool,
+) -> tuple[dict[str, Any] | None, str | None, str | None, tuple[str, ...] | None]:
+    all_rows = [*inv_rows, *sel_rows]
+    if not all_rows:
+        return None, None, None, None
+    for row in all_rows:
+        if row.get("has_drm"):
+            return None, "held audio format is DRM-protected", None, None
+        if _is_dub(row):
+            return None, f"held audio format {row.get('format_id') or '(unknown)'} is dubbed or audio-described", None, None
+        if row.get("acodec") == "none":
+            return None, "selection row contradicts audio presence", None, None
+        if is_audio_only and row.get("vcodec") not in (None, "none"):
+            return None, "audio-only format metadata contradicts video codec", None, None
+    codecs = [codec for row in all_rows if (codec := canonical_audio_codec(row.get("acodec")))]
+    if len(set(codecs)) > 1:
+        return None, f"contradictory audio codecs in selection metadata ({', '.join(sorted(set(codecs)))})", None, None
+    langs = [lang for row in all_rows if (lang := canonical_lang(row.get("language")))]
+    for i, left in enumerate(langs):
+        for right in langs[i + 1:]:
+            if not langs_compatible(left, right):
+                return None, "contradictory audio languages in selection metadata", None, None
+        if check_language is not None:
+            ok, reason = check_language(left, f"held audio format {all_rows[0].get('format_id') or '(unknown)'}")
+            if not ok:
+                return None, reason, None, None
+    if not is_audio_only:
+        distinct_ids = {row.get("format_id") for row in all_rows if row.get("format_id")}
+        if len(distinct_ids) > 1:
+            return None, "muxed rendition maps to multiple audio formats", None, None
+    # Merge non-conflicting fields (inventory supplements selected_formats' stripped attributes).
+    merged: dict[str, Any] = {}
+    ordered_rows = [*sel_rows, *inv_rows]
+    audio_only_rows = [row for row in ordered_rows if row.get("vcodec") in (None, "none")]
+    for row in (audio_only_rows or ordered_rows):
+        for key, value in row.items():
+            if value is not None:
+                merged[key] = value
+    if check is not None:
+        ok, reason = check(merged)
+        if not ok:
+            return None, reason, None, None
+    expected_codec = codecs[0] if codecs else None
+    # Prefer the most specific compatible language tag.
+    expected_lang = max(langs, key=len) if langs else None
+    return merged, None, expected_codec, expected_lang
+
+
+def _select_from_tier(
+    candidates: list[dict[str, Any]], capture: dict[str, Any],
+    selection_doc: dict[str, Any] | None, *, is_audio_only: bool,
+    streams_by_id: dict[int, list[dict[str, Any]]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, str | None, tuple[str, ...] | None]:
     if not candidates:
-        return None, None, None
-    formats, selected_formats, checker = _format_checker(selection_doc)
-    eligible: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        return None, None, None, None, None
+    formats, selected_formats, checkers, _, _, _ = _format_checker(selection_doc)
+    check, check_language = checkers if checkers is not None else (None, None)
+    eligible: list[tuple[dict[str, Any], dict[str, Any] | None, str | None, tuple[str, ...] | None]] = []
     reasons: list[str] = []
     for artifact in candidates:
-        matched = _audio_format_for_artifact(artifact, capture, formats, selected_formats, is_audio_only=is_audio_only)
-        if checker is not None and matched:
-            bad = [reason for fmt in matched if not (ok_reason := checker(fmt))[0] and (reason := ok_reason[1])]
-            if bad:
-                reasons.append(bad[0])
+        eff_streams = streams_by_id.get(id(artifact), artifact.get("streams") or [])
+        audio_streams = [s for s in eff_streams if s.get("kind") == "audio"]
+        if len(audio_streams) > 1:
+            reasons.append(f"held media {artifact.get('artifact_id')} has {len(audio_streams)} audio streams; "
+                           "audio stream identity is ambiguous")
+            continue
+        audio_stream = audio_streams[0] if audio_streams else {}
+        if _is_dub_stream(audio_stream):
+            reasons.append(f"held audio stream in {artifact.get('artifact_id') or '(unknown)'} is dubbed or audio-described")
+            continue
+        stream_codec = canonical_audio_codec(audio_stream.get("codec"))
+        stream_lang = canonical_lang(audio_stream.get("language"))
+
+        inv_rows, sel_rows = _audio_format_rows_for_artifact(
+            artifact, capture, formats, selected_formats, is_audio_only=is_audio_only, streams_by_id=streams_by_id,
+        )
+        chosen_fmt = None
+        exp_codec = stream_codec
+        exp_lang = stream_lang
+        if inv_rows or sel_rows:
+            chosen_fmt, reason, fmt_codec, fmt_lang = _reconcile_matched_rows(
+                inv_rows, sel_rows, check=check, check_language=check_language, is_audio_only=is_audio_only,
+            )
+            if reason is not None:
+                reasons.append(reason)
                 continue
-            langs = {lang for fmt in matched if (lang := _norm_lang(fmt.get("language")))}
-            if len(langs) > 1:
-                reasons.append("conflicting languages matched the same format_id")
+            if fmt_codec is not None and stream_codec is not None and fmt_codec != stream_codec:
+                reasons.append(f"artifact audio codec {stream_codec!r} contradicts selection codec {fmt_codec!r}")
                 continue
-            if not is_audio_only:
-                distinct_ids = {fmt.get("format_id") for fmt in matched if fmt.get("format_id")}
-                if len(distinct_ids) > 1:
-                    reasons.append("muxed rendition maps to multiple audio formats")
-                    continue
-            chosen_fmt = next((fmt for fmt in matched if fmt.get("vcodec") in (None, "none")), matched[0])
-            eligible.append((artifact, chosen_fmt))
-        elif checker is not None and formats:
-            audio_streams = [s for s in artifact["streams"] if s.get("kind") == "audio"]
-            stream_langs = {lang for s in audio_streams if (lang := _norm_lang(s.get("language")))}
+            if not langs_compatible(fmt_lang, stream_lang):
+                reasons.append("artifact audio language contradicts selection metadata")
+                continue
+            exp_codec = fmt_codec or stream_codec
+            if fmt_lang is not None and stream_lang is not None:
+                exp_lang = fmt_lang if len(fmt_lang) >= len(stream_lang) else stream_lang
+            else:
+                exp_lang = fmt_lang or stream_lang
+        elif check is not None and formats:
             probe_fmt = {
                 "format_id": artifact.get("format_id"),
-                "language": next(iter(stream_langs)) if len(stream_langs) == 1 else None,
+                "language": "-".join(stream_lang) if stream_lang else None,
             }
-            ok, reason = checker(probe_fmt)
+            ok, reason = check(probe_fmt)
             if not ok:
                 reasons.append(reason or "held audio does not match original-language selection rules")
                 continue
-            eligible.append((artifact, None))
-        else:
-            eligible.append((artifact, matched[0] if matched else None))
+        if check_language is not None and stream_lang is not None:
+            ok, reason = check_language(stream_lang, f"artifact {artifact.get('artifact_id') or '(unknown)'} audio stream")
+            if not ok:
+                reasons.append(reason or "artifact audio language contradicts original-language selection rules")
+                continue
+        eligible.append((artifact, chosen_fmt, exp_codec, exp_lang))
     if not eligible:
-        return None, None, reasons[0] if reasons else "no eligible audio rendition"
+        return None, None, reasons[0] if reasons else "no eligible audio rendition", None, None
     # Deduplicate identical verified identities (sha256, size).
-    unique: dict[tuple[Any, Any], tuple[dict[str, Any], dict[str, Any] | None]] = {}
-    for artifact, fmt in eligible:
+    unique: dict[tuple[Any, Any], tuple[dict[str, Any], dict[str, Any] | None, str | None, tuple[str, ...] | None]] = {}
+    for item in eligible:
+        artifact = item[0]
         key = (artifact.get("sha256"), artifact.get("size"))
         if key not in unique:
-            unique[key] = (artifact, fmt)
+            unique[key] = item
     if len(unique) > 1 and not is_audio_only:
         # Prefer an original muxed `media` rendition over a `derivative` derived from it.
-        media_items = [(a, f) for a, f in unique.values() if a.get("role") == "media"]
-        deriv_items = [(a, f) for a, f in unique.values() if a.get("role") == "derivative"]
+        media_items = [item for item in unique.values() if item[0].get("role") == "media"]
+        deriv_items = [item for item in unique.values() if item[0].get("role") == "derivative"]
         if len(media_items) == 1 and deriv_items:
             media_sha = media_items[0][0].get("sha256")
-            if all(media_sha in (d.get("derived_from") or ()) for d, _ in deriv_items):
+            if all(media_sha in (item[0].get("derived_from") or ()) for item in deriv_items):
                 unique = {(media_items[0][0].get("sha256"), media_items[0][0].get("size")): media_items[0]}
     if len(unique) > 1:
-        names = ", ".join(sorted(str(a.get("artifact_id") or a.get("format_id") or "?") for a, _ in unique.values()))
+        names = ", ".join(sorted(str(item[0].get("artifact_id") or item[0].get("format_id") or "?") for item in unique.values()))
         raise ValueError(f"ambiguous held audio renditions ({names}); cannot choose without an unambiguous original track")
-    chosen, chosen_fmt = next(iter(unique.values()))
-    audio_streams = [s for s in chosen["streams"] if s.get("kind") == "audio"]
-    if chosen["streams"] and len(audio_streams) != 1:
+    chosen, chosen_fmt, exp_codec, exp_lang = next(iter(unique.values()))
+    eff_streams = streams_by_id.get(id(chosen), chosen.get("streams") or [])
+    audio_streams = [s for s in eff_streams if s.get("kind") == "audio"]
+    if eff_streams and len(audio_streams) != 1:
         raise ValueError(f"held media {chosen.get('artifact_id')} has {len(audio_streams)} audio streams; "
                          "audio stream identity is ambiguous")
-    return chosen, chosen_fmt, None
+    return chosen, chosen_fmt, None, exp_codec, exp_lang
 
 
-def _select_capture_artifact(capture: dict[str, Any], selection_doc: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
-    audio_media: list[dict[str, Any]] = []
-    audio_deriv: list[dict[str, Any]] = []
-    muxed_video: list[dict[str, Any]] = []
-    unprobed_media: list[dict[str, Any]] = []
-    unprobed_deriv: list[dict[str, Any]] = []
-    for artifact in capture["artifacts"]:
-        if not isinstance(artifact, dict):
+def probe_hold_snapshot(path: Path, runner=None) -> dict[str, Any]:
+    """Run local-only ffprobe on a verified held-media snapshot."""
+    probe_runner = runner or subprocess_runner
+    argv = ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+            "-show_format", "-show_streams", "-of", "json", str(path)]
+    probe = json_object(run_tool(probe_runner, argv).stdout, "ffprobe")
+    fmt = probe.get("format")
+    if isinstance(fmt, dict) and isinstance(fmt.get("format_name"), str):
+        names = {part.strip().lower() for part in fmt["format_name"].split(",") if part.strip()}
+        if names & _DISALLOWED_DEMUXERS:
+            raise ValueError(f"disallowed external-reference media format: {fmt['format_name']}")
+    streams = probe.get("streams")
+    if not isinstance(streams, list) or any(not isinstance(s, dict) for s in streams):
+        raise ValueError("ffprobe returned invalid stream entries")
+    return probe
+
+
+def _streams_from_probe(probe: dict[str, Any]) -> list[dict[str, Any]]:
+    normalized = []
+    for stream in probe.get("streams", ()):
+        if not isinstance(stream, dict):
             continue
-        role = artifact.get("role")
-        if role not in ("media", "derivative"):
-            continue
-        streams = artifact.get("streams")
-        if not isinstance(streams, list) or any(not isinstance(s, dict) for s in streams):
-            continue
-        if not streams:
-            (unprobed_media if role == "media" else unprobed_deriv).append(artifact)
-            continue
-        audio_streams = [s for s in streams if s.get("kind") == "audio"]
-        if not audio_streams:
-            continue
-        has_video = any(s.get("kind") == "video" for s in streams)
-        if not has_video and role == "media":
-            audio_media.append(artifact)
-        elif not has_video and role == "derivative":
-            audio_deriv.append(artifact)
-        else:
-            muxed_video.append(artifact)
-    rejection: str | None = None
-    for candidates, is_audio_only in (
-        (audio_media, True),
-        (audio_deriv, True),
-        (muxed_video, False),
-        (unprobed_media, False),
-        (unprobed_deriv, False),
-    ):
-        if not candidates:
-            continue
-        chosen, fmt, reason = _select_from_tier(candidates, capture, selection_doc, is_audio_only=is_audio_only)
-        if chosen is not None:
-            return chosen, fmt, is_audio_only
-        if reason and rejection is None:
-            rejection = reason
-    if rejection:
-        raise ValueError(rejection)
-    raise ValueError("hold subject has no playable media rendition with an audio stream")
+        tags = stream.get("tags") if isinstance(stream.get("tags"), dict) else {}
+        disposition = stream.get("disposition") if isinstance(stream.get("disposition"), dict) else {}
+        normalized.append({
+            "index": stream.get("index"),
+            "kind": stream.get("codec_type"),
+            "codec": stream.get("codec_name"),
+            "language": tags.get("language"),
+            "disposition": disposition,
+            "tags": tags,
+        })
+    return normalized
+
+
+def validate_probed_hold_media(resolved: ResolvedHoldMedia, probe: dict[str, Any]) -> None:
+    """Reject material contradictions between verified ffprobe streams and selected hold metadata."""
+    fmt = probe.get("format")
+    if isinstance(fmt, dict) and isinstance(fmt.get("format_name"), str):
+        names = {part.strip().lower() for part in fmt["format_name"].split(",") if part.strip()}
+        if names & _DISALLOWED_DEMUXERS:
+            raise invalid("source.hold", f"source.hold: disallowed external-reference format {fmt['format_name']!r}")
+    streams = probe.get("streams")
+    if not isinstance(streams, list) or any(not isinstance(s, dict) for s in streams):
+        raise invalid("source.hold", "source.hold: ffprobe returned invalid streams")
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    if len(audio_streams) != 1:
+        raise invalid("source.hold", f"source.hold: held media has {len(audio_streams)} audio streams; "
+                                     "audio stream identity is ambiguous")
+    if resolved.is_audio_only and any(s.get("codec_type") == "video" for s in streams):
+        raise invalid("source.hold", "source.hold: held audio-only rendition contains a video stream")
+    audio = audio_streams[0]
+    if _is_dub_stream(audio):
+        raise invalid("source.hold", "source.hold: probed audio stream is dubbed or audio-described")
+    probed_codec = canonical_audio_codec(audio.get("codec_name"))
+    if resolved.expected_audio_codec is not None and probed_codec is not None and probed_codec != resolved.expected_audio_codec:
+        raise invalid("source.hold",
+                      f"source.hold: probed audio codec {probed_codec!r} contradicts selected codec {resolved.expected_audio_codec!r}")
+    tags = audio.get("tags") if isinstance(audio.get("tags"), dict) else {}
+    probed_lang = canonical_lang(tags.get("language"))
+    if probed_lang is not None:
+        if not langs_compatible(probed_lang, resolved.expected_audio_language):
+            raise invalid("source.hold",
+                          f"source.hold: probed audio language {'-'.join(probed_lang)!r} contradicts selected language "
+                          f"{'-'.join(resolved.expected_audio_language)!r}")
+        if resolved.original_languages and not any(langs_compatible(probed_lang, orig) for orig in resolved.original_languages):
+            raise invalid("source.hold",
+                          f"source.hold: probed audio language {'-'.join(probed_lang)!r} contradicts original language")
+        if resolved.declared_language is not None and not langs_compatible(probed_lang, resolved.declared_language):
+            raise invalid("source.hold",
+                          f"source.hold: probed audio language {'-'.join(probed_lang)!r} differs from original language "
+                          f"{'-'.join(resolved.declared_language)!r}")
 
 
 def _presentation_map(capture: dict[str, Any], artifact: dict[str, Any]) -> dict[str, str]:
@@ -649,11 +1250,12 @@ def _yt_dlp_version(capture: dict[str, Any], selection_doc: dict[str, Any] | Non
 
 def _synthesize_metadata(capture: dict[str, Any], artifact: dict[str, Any],
                          selection_doc: dict[str, Any] | None, resolved_format: dict[str, Any] | None,
-                         *, is_audio_only: bool) -> tuple[bytes | None, dict[str, Any], dict[str, Any]]:
+                         *, is_audio_only: bool, effective_streams: list[dict[str, Any]] | None = None
+                         ) -> tuple[bytes | None, dict[str, Any], dict[str, Any]]:
     presentation = _presentation_map(capture, artifact)
     subject_obj = capture["object"]
     canonical_url = capture.get("canonical_url") if isinstance(capture.get("canonical_url"), str) else None
-    streams = artifact.get("streams") or []
+    streams = effective_streams if effective_streams is not None else (artifact.get("streams") or [])
     audio_stream = next((s for s in streams if s.get("kind") == "audio"), {})
     video_stream = next((s for s in streams if s.get("kind") == "video"), None)
 
@@ -722,7 +1324,7 @@ def _synthesize_metadata(capture: dict[str, Any], artifact: dict[str, Any],
     return encoded, doc, dict(doc)
 
 
-def _has_playable_media(capture: dict[str, Any]) -> bool:
+def _has_candidate_media(capture: dict[str, Any]) -> bool:
     artifacts = capture.get("artifacts")
     if not isinstance(artifacts, list):
         return False
@@ -735,13 +1337,106 @@ def _has_playable_media(capture: dict[str, Any]) -> bool:
     return False
 
 
+def _cleanup_snapshot(path: Path | None) -> None:
+    if path is not None:
+        shutil.rmtree(path.parent, ignore_errors=True)
+
+
+def _classify_capture_artifacts(
+    root_fd: int, root_real: Path, capture: dict[str, Any], *,
+    probe_runner, stage_parent_factory,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]],
+           dict[int, list[dict[str, Any]]], dict[int, tuple[Path, Path | None, ByteObservation, dict[str, Any]]]]:
+    audio_media: list[dict[str, Any]] = []
+    audio_deriv: list[dict[str, Any]] = []
+    muxed_video: list[dict[str, Any]] = []
+    streams_by_id: dict[int, list[dict[str, Any]]] = {}
+    verified_unprobed: dict[int, tuple[Path, Path | None, ByteObservation, dict[str, Any]]] = {}
+    try:
+        for artifact in capture["artifacts"]:
+            if not isinstance(artifact, dict):
+                continue
+            role = artifact.get("role")
+            if role not in ("media", "derivative"):
+                continue
+            streams = artifact.get("streams")
+            if not isinstance(streams, list) or any(not isinstance(s, dict) for s in streams):
+                continue
+            if not streams:
+                # Verify bytes from the anchored archive fd before probing an unprobed artifact.
+                stage_parent = stage_parent_factory()
+                orig_path, staged_path, content = _stage_or_verify_artifact(root_fd, root_real, artifact, stage_parent)
+                assert staged_path is not None
+                try:
+                    probe = probe_hold_snapshot(staged_path, probe_runner)
+                except BaseException:
+                    _cleanup_snapshot(staged_path)
+                    raise
+                probed_streams = _streams_from_probe(probe)
+                audio_streams = [s for s in probed_streams if s.get("kind") == "audio"]
+                if not audio_streams:
+                    _cleanup_snapshot(staged_path)
+                    continue
+                streams_by_id[id(artifact)] = probed_streams
+                verified_unprobed[id(artifact)] = (orig_path, staged_path, content, probe)
+                has_video = any(s.get("kind") == "video" for s in probed_streams)
+            else:
+                streams_by_id[id(artifact)] = streams
+                audio_streams = [s for s in streams if s.get("kind") == "audio"]
+                if not audio_streams:
+                    continue
+                has_video = any(s.get("kind") == "video" for s in streams)
+            if not has_video and role == "media":
+                audio_media.append(artifact)
+            elif not has_video and role == "derivative":
+                audio_deriv.append(artifact)
+            else:
+                muxed_video.append(artifact)
+        return audio_media, audio_deriv, muxed_video, streams_by_id, verified_unprobed
+    except BaseException:
+        for _, staged, _, _ in verified_unprobed.values():
+            _cleanup_snapshot(staged)
+        raise
+
+
+def _select_from_classified(
+    audio_media: list[dict[str, Any]], audio_deriv: list[dict[str, Any]], muxed_video: list[dict[str, Any]],
+    capture: dict[str, Any], selection_doc: dict[str, Any] | None,
+    streams_by_id: dict[int, list[dict[str, Any]]],
+) -> tuple[dict[str, Any], dict[str, Any] | None, bool, str | None, tuple[str, ...] | None]:
+    rejection: str | None = None
+    for candidates, is_audio_only in (
+        (audio_media, True),
+        (audio_deriv, True),
+        (muxed_video, False),
+    ):
+        if not candidates:
+            continue
+        chosen, fmt, reason, exp_codec, exp_lang = _select_from_tier(
+            candidates, capture, selection_doc, is_audio_only=is_audio_only, streams_by_id=streams_by_id,
+        )
+        if chosen is not None:
+            return chosen, fmt, is_audio_only, exp_codec, exp_lang
+        if reason and rejection is None:
+            rejection = reason
+    if rejection:
+        raise ValueError(rejection)
+    raise ValueError("hold subject has no playable media rendition with an audio stream")
+
+
 def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archive_id: str | None = None,
-                         invoke=None) -> ResolvedHoldMedia:
+                         invoke=None, runner=None, stage_dir: Path | None = None,
+                         pin: HoldPin | None = None) -> ResolvedHoldMedia:
     """Resolve and verify a mediahold subject offline for transcription."""
-    runner = invoke or subprocess.run
+    probe_runner = runner or subprocess_runner
+    root_fd: int | None = None
+    kept_staged_path: Path | None = None
     try:
         subject_obj = parse_subject(subject_text)
-        root_real, archive = read_archive(root, expected_archive_id=expected_archive_id)
+        pinned_archive = pin.archive_id if pin is not None else expected_archive_id
+        if pin is not None and expected_archive_id is not None and expected_archive_id != pin.archive_id:
+            raise ValueError(f"mediahold archive UUID mismatch: expected {expected_archive_id}, got {pin.archive_id}")
+        root_real, root_fd, archive = open_archive(root, expected_archive_id=pinned_archive)
         archive_id = archive["archive_id"]
         request = {
             "schema": "mediahold.request/1",
@@ -754,9 +1449,9 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
             "bounds": {},
         }
         try:
-            result = runner(
+            result = _run_bounded_command(
                 ["mediahold", "resolve", "--root", str(root_real), "--request", "-", "--json"],
-                input=json_bytes(request), capture_output=True, check=False, timeout=30,
+                input_bytes=json_bytes(request), timeout=30.0, invoke=invoke,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise ValueError(f"mediahold resolve could not run: {exc}") from exc
@@ -772,6 +1467,7 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
             raise ValueError("unsupported mediahold resolve schema")
         if "archive_id" in resolved and resolved["archive_id"] != archive_id:
             raise ValueError(f"mediahold resolve archive_id mismatch: expected {archive_id}, got {resolved['archive_id']}")
+        _read_archive_from_fd(root_fd, expected_archive_id=archive_id)
         _, post_archive = read_archive(root_real, expected_archive_id=archive_id)
         if post_archive["archive_id"] != archive_id:
             raise ValueError("mediahold archive UUID changed during resolution")
@@ -786,7 +1482,7 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
         if item["found"] is not True or not isinstance(captures, list) or not captures:
             raise ValueError(f"hold subject not found: {subject_text}")
 
-        valid_captures = []
+        validated_captures = []
         for capture in captures:
             if not isinstance(capture, dict):
                 raise ValueError("invalid mediahold capture document")
@@ -797,27 +1493,146 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
                 raise ValueError("capture requires a valid acquisition_id")
             if not isinstance(capture.get("artifacts"), list):
                 raise ValueError("capture requires an artifacts list")
-            if _has_playable_media(capture):
-                valid_captures.append(capture)
-        if not valid_captures:
-            raise ValueError(f"hold subject has no playable media rendition: {subject_text}")
+            validated_captures.append(capture)
 
-        # Prefer the newest capture with playable media (tie-breaking on satisfied status and acquisition_id).
         def capture_rank(cap: dict[str, Any]):
             outcome = cap.get("outcome")
             satisfied = isinstance(outcome, dict) and outcome.get("status") == "satisfied"
             return (str(cap.get("captured_at") or ""), satisfied, cap["acquisition_id"])
 
-        selected_capture = max(valid_captures, key=capture_rank)
-        selection_doc, selection_artifact = _load_selection(root_real, selected_capture)
-        artifact, resolved_format, is_audio_only = _select_capture_artifact(selected_capture, selection_doc)
+        with ExitStack() as scratch_stack:
+            ephemeral_stage: Path | None = None
+
+            def stage_parent_factory() -> Path:
+                nonlocal ephemeral_stage
+                if stage_dir is not None:
+                    return stage_dir
+                if ephemeral_stage is None:
+                    ephemeral_stage = scratch_stack.enter_context(hold_stage_directory())
+                return ephemeral_stage
+
+            selected_capture = None
+            selection_doc = None
+            selection_artifact = None
+            artifact = None
+            resolved_format = None
+            is_audio_only = False
+            exp_codec: str | None = None
+            exp_lang: tuple[str, ...] | None = None
+            effective_streams: list[dict[str, Any]] = []
+            path: Path | None = None
+            staged_path: Path | None = None
+            content: ByteObservation | None = None
+            probed_doc: dict[str, Any] | None = None
+
+            if pin is not None:
+                selected_capture = next((c for c in validated_captures if c["acquisition_id"] == pin.acquisition_id), None)
+                if selected_capture is None:
+                    raise ValueError(f"pinned capture {pin.acquisition_id} is no longer present")
+                selection_doc, selection_artifact = _load_selection(root_fd, selected_capture)
+                artifact = next(
+                    (a for a in selected_capture["artifacts"]
+                     if isinstance(a, dict) and a.get("artifact_id") == pin.artifact_id
+                     and a.get("role") in ("media", "derivative")),
+                    None,
+                )
+                if artifact is None:
+                    raise ValueError(f"pinned artifact {pin.artifact_id} is no longer present")
+                raw_streams = artifact.get("streams")
+                if not isinstance(raw_streams, list) or any(not isinstance(s, dict) for s in raw_streams):
+                    raise ValueError("pinned artifact has invalid streams")
+                if not raw_streams:
+                    path, staged_path, content = _stage_or_verify_artifact(
+                        root_fd, root_real, artifact, stage_parent_factory(),
+                    )
+                    assert staged_path is not None
+                    try:
+                        probed_doc = probe_hold_snapshot(staged_path, probe_runner)
+                    except BaseException:
+                        _cleanup_snapshot(staged_path)
+                        raise
+                    effective_streams = _streams_from_probe(probed_doc)
+                    if stage_dir is None:
+                        _cleanup_snapshot(staged_path)
+                        staged_path = None
+                else:
+                    effective_streams = raw_streams
+                    path, staged_path, content = _stage_or_verify_artifact(root_fd, root_real, artifact, stage_dir)
+                kept_staged_path = staged_path
+                audio_streams = [s for s in effective_streams if s.get("kind") == "audio"]
+                if not audio_streams:
+                    raise ValueError("pinned artifact has no audio stream")
+                is_audio_only = not any(s.get("kind") == "video" for s in effective_streams)
+                streams_by_id = {id(artifact): effective_streams}
+                chosen, resolved_format, reason, exp_codec, exp_lang = _select_from_tier(
+                    [artifact], selected_capture, selection_doc, is_audio_only=is_audio_only, streams_by_id=streams_by_id,
+                )
+                if chosen is None:
+                    raise ValueError(reason or "pinned artifact is no longer eligible")
+                assert content is not None
+                if str(content.sha256) != pin.sha256 or content.bytes != pin.size:
+                    raise ValueError("pinned artifact bytes disagree with recorded pin")
+            else:
+                candidate_captures = [c for c in validated_captures if _has_candidate_media(c)]
+                if not candidate_captures:
+                    raise ValueError(f"hold subject has no playable media rendition: {subject_text}")
+                ranked_captures = sorted(candidate_captures, key=capture_rank, reverse=True)
+                for capture in ranked_captures:
+                    cap_selection, cap_sel_artifact = _load_selection(root_fd, capture)
+                    audio_media, audio_deriv, muxed_video, streams_by_id, verified_unprobed = _classify_capture_artifacts(
+                        root_fd, root_real, capture, probe_runner=probe_runner,
+                        stage_parent_factory=stage_parent_factory,
+                    )
+                    if not (audio_media or audio_deriv or muxed_video):
+                        for _, staged, _, _ in verified_unprobed.values():
+                            _cleanup_snapshot(staged)
+                        continue
+                    try:
+                        chosen, fmt, audio_only, codec_exp, lang_exp = _select_from_classified(
+                            audio_media, audio_deriv, muxed_video, capture, cap_selection, streams_by_id,
+                        )
+                    except BaseException:
+                        for _, staged, _, _ in verified_unprobed.values():
+                            _cleanup_snapshot(staged)
+                        raise
+                    # Discard snapshots for non-winning unprobed artifacts in this capture.
+                    for art_obj_id, (_, staged, _, _) in verified_unprobed.items():
+                        if art_obj_id != id(chosen):
+                            _cleanup_snapshot(staged)
+                    selected_capture = capture
+                    selection_doc = cap_selection
+                    selection_artifact = cap_sel_artifact
+                    artifact = chosen
+                    resolved_format = fmt
+                    is_audio_only = audio_only
+                    exp_codec = codec_exp
+                    exp_lang = lang_exp
+                    effective_streams = streams_by_id.get(id(chosen), chosen.get("streams") or [])
+                    if id(chosen) in verified_unprobed:
+                        path, staged_path, content, probed_doc = verified_unprobed[id(chosen)]
+                        if stage_dir is None:
+                            _cleanup_snapshot(staged_path)
+                            staged_path = None
+                        kept_staged_path = staged_path
+                    else:
+                        path, staged_path, content = _stage_or_verify_artifact(root_fd, root_real, chosen, stage_dir)
+                        kept_staged_path = staged_path
+                    break
+                if selected_capture is None or artifact is None:
+                    raise ValueError(f"hold subject has no playable media rendition with an audio stream: {subject_text}")
+
         art_id = artifact.get("artifact_id")
         if not isinstance(art_id, str) or not _TOKEN.fullmatch(art_id):
             raise ValueError("selected artifact requires a valid artifact_id")
-        path, content = verify_managed_file(root_real, artifact)
+        _, _, _, orig_langs, declared_lang, multi_audio_langs = _format_checker(selection_doc)
         supplier_bytes, supplier_meta, directory_meta = _synthesize_metadata(
-            selected_capture, artifact, selection_doc, resolved_format, is_audio_only=is_audio_only,
+            selected_capture, artifact, selection_doc, resolved_format,
+            is_audio_only=is_audio_only, effective_streams=effective_streams,
         )
+        if pin is not None:
+            actual_info_sha = str(Sha256.of(supplier_bytes)) if supplier_bytes is not None else None
+            if actual_info_sha != pin.supplier_info_sha256:
+                raise ValueError("pinned selection metadata disagrees with recorded pin")
         canonical_url = selected_capture.get("canonical_url")
         if not isinstance(canonical_url, str) or not canonical_url:
             canonical_url = supplier_meta.get("webpage_url") if isinstance(supplier_meta.get("webpage_url"), str) else None
@@ -825,7 +1640,8 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
                                else artifact.get("format_id") or (resolved_format.get("format_id") if resolved_format else None))
         if not isinstance(effective_format_id, str) or not effective_format_id:
             effective_format_id = None
-        return ResolvedHoldMedia(
+        assert path is not None and content is not None
+        media = ResolvedHoldMedia(
             root=root_real,
             archive_id=archive_id,
             subject=subject_obj,
@@ -846,6 +1662,21 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
             directory_metadata=directory_meta,
             yt_dlp_version=_yt_dlp_version(selected_capture, selection_doc),
             selection_artifact=selection_artifact,
+            staged_path=staged_path,
+            expected_audio_codec=exp_codec,
+            expected_audio_language=exp_lang,
+            original_languages=orig_langs,
+            declared_language=declared_lang,
+            multi_audio_languages=multi_audio_langs,
         )
-    except (OSError, ValueError, KeyError, TypeError, UnicodeError) as exc:
-        raise invalid("source.hold", f"source.hold: {exc}") from exc
+        if probed_doc is not None:
+            validate_probed_hold_media(media, probed_doc)
+        return media
+    except BaseException as exc:
+        _cleanup_snapshot(kept_staged_path)
+        if isinstance(exc, (OSError, ValueError, KeyError, TypeError, UnicodeError)):
+            raise invalid("source.hold", f"source.hold: {exc}") from exc
+        raise
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)

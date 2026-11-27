@@ -62,6 +62,14 @@ def _make_muxed_mkv(path: Path, *, audio_codec: str = "libopus", dual_audio: boo
     return path
 
 
+def _make_video_only_mkv(path: Path) -> Path:
+    _run_ffmpeg(
+        "-f", "lavfi", "-i", "color=c=black:s=16x16:r=5:d=0.25",
+        "-an", "-c:v", "mpeg4", str(path),
+    )
+    return path
+
+
 class _LazyMediaSamples:
     def __init__(self, directory: Path):
         self._dir = directory
@@ -74,6 +82,7 @@ class _LazyMediaSamples:
                 "muxed_opus_mkv": lambda p: _make_muxed_mkv(p, audio_codec="libopus"),
                 "muxed_aac_mkv": lambda p: _make_muxed_mkv(p, audio_codec="aac"),
                 "dual_audio_mkv": lambda p: _make_muxed_mkv(p, audio_codec="libopus", dual_audio=True),
+                "video_only_mkv": lambda p: _make_video_only_mkv(p),
             }
             ext = ".webm" if "webm" in key else ".mkv"
             self._cache[key] = builders[key](self._dir / f"{key}{ext}")
@@ -420,7 +429,7 @@ def test_hold_audio_only_opus_offline_cites_and_synthesizes_metadata(
     meta_doc = json.loads((export_path.parent / "meta.json").read_text("utf-8"))
     assert meta_doc == info_doc
 
-    # `evidence view` verifies the bundle and exposes source + bound supplier info JSON.
+    # `evidence view` verifies the bundle and exposes source, bound supplier info JSON, and hold coordinates.
     viewed = view_bundle(bundle_dir)
     assert viewed["source"]["video_id"] == "example0001"
     assert viewed["source"]["title"] == "Example Title"
@@ -429,6 +438,12 @@ def test_hold_audio_only_opus_offline_cites_and_synthesizes_metadata(
     assert viewed["acquisition"]["info_json"]["member"]["path"] == info_member.path
     assert viewed["acquisition"]["media"]["member"] is None
     assert viewed["acquisition"]["media"]["sha256"] == audio_art["sha256"]
+    assert viewed["acquisition"]["hold"]["custodian"] == "mediahold"
+    assert viewed["acquisition"]["hold"]["archive_id"] == ARCHIVE_ID
+    assert viewed["acquisition"]["hold"]["subject"] == {"platform": "youtube", "kind": "videos", "native_id": "example0001"}
+    assert viewed["acquisition"]["hold"]["acquisition_id"] == "acq_opus_1"
+    assert viewed["acquisition"]["hold"]["artifact_id"] == "art-audio"
+    assert viewed["acquisition"]["hold"]["disposition"] == "cited"
 
     # Cited held file is directly resolvable offline via custody.resolve_source.
     work = tmp_path / "resolve-work"
@@ -955,3 +970,569 @@ def test_hold_unprobed_deposited_media_and_probed_dual_audio_refusal(
     assert dual_res["status"] == "refused" and dual_res["problems"][0]["field"] == "source.hold"
     assert "audio streams" in dual_res["problems"][0]["message"]
 
+
+def test_hold_child_processes_consume_private_verified_snapshot_with_local_protocol_boundary(
+        tmp_path, policy):
+    """Child ffprobe/ffmpeg calls receive a privately verified read-only snapshot and `-protocol_whitelist file`."""
+    hold = ScratchHold(tmp_path / "hold")
+    subject = "youtube/videos/example0009"
+    art = hold.artifact(
+        artifact_id="art-audio", role="media", format_id="251", container="webm",
+        locator="youtube/videos/example0009/renditions/self/251/audio.webm",
+        data=b"verified-opus-payload-0123",
+        streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
+    )
+    hold.add_capture(subject, _capture(subject, "acq_snap", [art]))
+    original_held = (hold.root / art["holding"]["locator"]).resolve()
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    install_assets(policy, assets, profile="cpu")
+
+    seen_probe_paths: list[Path] = []
+    seen_whitelists: list[tuple[str, str]] = []
+    base_tools = FakeTools(duration=1)
+
+    def inspecting_runner(argv):
+        if argv[0] in ("ffprobe", "ffmpeg") and argv[1] != "-version":
+            assert "-protocol_whitelist" in argv
+            wl = argv[argv.index("-protocol_whitelist") + 1]
+            seen_whitelists.append((argv[0], wl))
+            assert wl == "file"
+            media_arg = Path(argv[argv.index("-i") + 1] if argv[0] == "ffmpeg" else argv[-1])
+            if argv[0] == "ffprobe" and "-show_streams" in argv:
+                seen_probe_paths.append(media_arg)
+                assert media_arg.resolve() != original_held
+                assert (media_arg.stat().st_mode & 0o777) == 0o400
+                # Even if the original file inside the archive is mutated now, the private snapshot is untouched.
+                original_held.write_bytes(b"MUTATED-IN-ARCHIVE-XXXXXXX")
+                assert media_arg.read_bytes() == b"verified-opus-payload-0123"
+        return base_tools(argv)
+
+    req = setups.resolve(call={
+        "source.hold": (str(hold.root), subject),
+        "regions.mode": "off",
+        "routing.offline": True,
+    })
+    planned = engine.plan(req, policy=policy, runner=inspecting_runner, custodian_runner=hold)
+    assert planned.status == "planned"
+    assert seen_probe_paths and seen_whitelists
+    # Private staging directory is removed immediately after plan completes.
+    assert all(not path.exists() for path in seen_probe_paths)
+
+    # Restore file and verify internal symlinks inside the hold root are also refused by O_NOFOLLOW walk.
+    original_held.write_bytes(b"verified-opus-payload-0123")
+    real_sub = hold.root / "youtube/videos/example0009/renditions/self/real"
+    real_sub.mkdir(parents=True)
+    (real_sub / "audio.webm").write_bytes(b"verified-opus-payload-0123")
+    link_sub = hold.root / "youtube/videos/example0009/renditions/self/link"
+    link_sub.symlink_to(real_sub, target_is_directory=True)
+    internal_link_art = {
+        **art,
+        "artifact_id": "art-link",
+        "holding": {**art["holding"], "locator": "youtube/videos/example0009/renditions/self/link/audio.webm"},
+    }
+    hold.subjects[subject] = [_capture(subject, "acq_link", [internal_link_art])]
+    with pytest.raises(ProviderFailure) as caught:
+        mediahold.resolve_hold_subject(hold.root, subject, invoke=hold)
+    assert caught.value.problem.field == "source.hold"
+    assert "escapes" in caught.value.problem.message
+
+    # Crafted HLS playlist pointing to an HTTP URL fails closed under `-protocol_whitelist file`.
+    playlist = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nhttp://127.0.0.1:9/seg.ts\n#EXT-X-ENDLIST\n"
+    hold_m3u8 = ScratchHold(tmp_path / "hold-m3u8")
+    m3u8_subj = "example/recordings/playlist0001"
+    m3u8_art = hold_m3u8.artifact(
+        artifact_id="art-m3u8", role="media", format_id=None, container="m3u8",
+        locator="example/recordings/playlist0001/renditions/self/media/list.m3u8",
+        data=playlist, streams=[],
+    )
+    hold_m3u8.add_capture(m3u8_subj, _capture(m3u8_subj, "acq_m3u8", [m3u8_art], canonical_url=None))
+    with pytest.raises(ProviderFailure):
+        mediahold.resolve_hold_subject(hold_m3u8.root, m3u8_subj, invoke=hold_m3u8)
+
+
+def test_hold_unprobed_artifacts_and_captures_rank_actual_audio_eligibility(tmp_path, media_samples):
+    """Unprobed video-only artifacts/captures are probed and discarded rather than causing ambiguity or masking audio."""
+    hold = ScratchHold(tmp_path / "hold")
+    subject = "example/recordings/unprobed_rank"
+
+    # Case 1: Single capture with unprobed Opus + unprobed video-only MKV -> selects Opus unambiguously.
+    vid_art = hold.artifact(
+        artifact_id="art-vid", role="media", format_id=None, container="mkv",
+        locator="example/recordings/unprobed_rank/renditions/self/media/video.mkv",
+        data=media_samples["video_only_mkv"], streams=[],
+    )
+    opus_art = hold.artifact(
+        artifact_id="art-opus", role="media", format_id=None, container="webm",
+        locator="example/recordings/unprobed_rank/renditions/self/media/audio.webm",
+        data=media_samples["opus_webm"], streams=[],
+    )
+    hold.add_capture(subject, _capture(subject, "acq_older", [vid_art, opus_art],
+                                       captured_at="2026-01-01T10:00:00Z", canonical_url=None))
+    resolved = mediahold.resolve_hold_subject(hold.root, subject, invoke=hold)
+    assert resolved.acquisition_id == "acq_older"
+    assert resolved.artifact_id == "art-opus"
+    assert resolved.is_audio_only is True
+
+    # Case 2: Adding a newer unprobed video-only capture does NOT mask the older Opus capture.
+    newer_vid = hold.artifact(
+        artifact_id="art-vid-new", role="media", format_id=None, container="mkv",
+        locator="example/recordings/unprobed_rank/renditions/self/media/video_new.mkv",
+        data=media_samples["video_only_mkv"], streams=[],
+    )
+    hold.add_capture(subject, _capture(subject, "acq_newer_vidonly", [newer_vid],
+                                       captured_at="2026-01-02T10:00:00Z", canonical_url=None))
+    resolved_still = mediahold.resolve_hold_subject(hold.root, subject, invoke=hold)
+    assert resolved_still.acquisition_id == "acq_older"
+    assert resolved_still.artifact_id == "art-opus"
+
+    # Case 3: Tampered unprobed video-only capture still fails closed with integrity refusal.
+    (hold.root / newer_vid["holding"]["locator"]).write_bytes(b"tampered" + b"0" * (newer_vid["size"] - 8))
+    with pytest.raises(ProviderFailure) as tampered:
+        mediahold.resolve_hold_subject(hold.root, subject, invoke=hold)
+    assert tampered.value.problem.field == "source.hold"
+    assert "SHA-256" in tampered.value.problem.message
+
+    # Case 4: Two distinct unprobed Opus files in one capture STILL refuse as ambiguous.
+    hold_ambig = ScratchHold(tmp_path / "hold-ambig")
+    ambig_subj = "example/recordings/unprobed_ambig"
+    o1 = hold_ambig.artifact(
+        artifact_id="art-o1", role="media", format_id=None, container="webm",
+        locator="example/recordings/unprobed_ambig/renditions/self/media/a1.webm",
+        data=media_samples["opus_webm"], streams=[],
+    )
+    o2 = hold_ambig.artifact(
+        artifact_id="art-o2", role="media", format_id=None, container="mkv",
+        locator="example/recordings/unprobed_ambig/renditions/self/media/a2.mkv",
+        data=media_samples["muxed_opus_mkv"], streams=[],
+    )
+    # Two audio-only distinct unprobed Opus files: generate a second distinct opus via fake probe.
+    o2_audio = hold_ambig.artifact(
+        artifact_id="art-o2-audio", role="media", format_id=None, container="webm",
+        locator="example/recordings/unprobed_ambig/renditions/self/media/a2.webm",
+        data=media_samples["opus_webm"].read_bytes() + b"\x00", streams=[],
+    )
+    hold_ambig.add_capture(ambig_subj, _capture(ambig_subj, "acq_two_audio", [o1, o2_audio], canonical_url=None))
+    with pytest.raises(ProviderFailure) as ambig_err:
+        mediahold.resolve_hold_subject(hold_ambig.root, ambig_subj, invoke=hold_ambig, runner=FakeTools(duration=1))
+    assert ambig_err.value.problem.field == "source.hold"
+    assert "ambiguous" in ambig_err.value.problem.message
+    _ = o2
+
+
+def test_hold_rejects_contradictory_selected_and_probed_stream_evidence_and_normalizes_equivalents(
+        tmp_path, policy):
+    """Contradictory selected_formats rows or ffprobe stream metadata refuse; equivalent tags/codecs pass."""
+    subject = "youtube/videos/example0010"
+    inv_en = {"format_id": "251", "vcodec": "none", "acodec": "opus", "ext": "webm",
+              "language": "en", "language_preference": 10, "format_note": "original"}
+
+    # 1. Contradictory selected_formats rows (dubbed, wrong language, wrong codec, DRM) must refuse.
+    for label, bad_selected in (
+        ("dubbed", {"format_id": "251", "vcodec": "none", "acodec": "opus", "format_note": "dubbed"}),
+        ("language", {"format_id": "251", "vcodec": "none", "acodec": "opus", "language": "es"}),
+        ("codec", {"format_id": "251", "vcodec": "none", "acodec": "aac", "language": "en"}),
+        ("drm", {"format_id": "251", "vcodec": "none", "acodec": "opus", "has_drm": True}),
+    ):
+        hold = ScratchHold(tmp_path / f"hold-sel-{label}")
+        sel = hold.artifact(
+            artifact_id="art-sel", role="extractor_output", container="json",
+            locator="youtube/videos/example0010/captures/acq/sel.json",
+            data=_selection_document("example0010", formats=[inv_en], selected_formats=[bad_selected]),
+        )
+        art = hold.artifact(
+            artifact_id="art-audio", role="media", format_id="251", container="webm",
+            locator="youtube/videos/example0010/renditions/self/251/audio.webm",
+            data=b"opus-bytes",
+            streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
+        )
+        hold.add_capture(subject, _capture(subject, "acq_bad_sel", [sel, art]))
+        with pytest.raises(ProviderFailure) as caught:
+            mediahold.resolve_hold_subject(hold.root, subject, invoke=hold)
+        assert caught.value.problem.field == "source.hold", label
+
+    # 2. Agreeing English selection rows + Spanish-tagged ffprobe stream refuses BEFORE metadata/inference.
+    hold_es = ScratchHold(tmp_path / "hold-probe-es")
+    sel_ok = hold_es.artifact(
+        artifact_id="art-sel", role="extractor_output", container="json",
+        locator="youtube/videos/example0010/captures/acq/sel.json",
+        data=_selection_document("example0010", formats=[inv_en],
+                                 selected_formats=[{"format_id": "251", "vcodec": "none", "acodec": "opus", "language": "en"}]),
+    )
+    art_untagged = hold_es.artifact(
+        artifact_id="art-audio", role="media", format_id="251", container="webm",
+        locator="youtube/videos/example0010/renditions/self/251/audio.webm",
+        data=b"opus-bytes",
+        streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": None, "width": None, "height": None, "duration": 1.0}],
+    )
+    hold_es.add_capture(subject, _capture(subject, "acq_probe_es", [sel_ok, art_untagged]))
+
+    def probe_runner_with(codec_name="opus", lang="spa", disposition=None):
+        base = FakeTools(duration=1, codec=codec_name)
+        def run_fn(argv):
+            if argv[0] == "ffprobe" and "-show_streams" in argv:
+                stream = {"index": 0, "codec_type": "audio", "codec_name": codec_name,
+                          "sample_rate": "48000", "channels": 2, "time_base": "1/1000",
+                          "tags": {"language": lang} if lang else {},
+                          "disposition": disposition or {}}
+                body = json.dumps({"format": {"format_name": "matroska,webm", "duration": "1.0"}, "streams": [stream]}).encode()
+                return subprocess.CompletedProcess(argv, 0, body, b"")
+            return base(argv)
+        return run_fn
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    install_assets(policy, assets, profile="cpu")
+    req_es = setups.resolve(call={"source.hold": (str(hold_es.root), subject), "regions.mode": "off", "routing.offline": True})
+    for bad_runner in (
+        probe_runner_with(codec_name="opus", lang="spa"),
+        probe_runner_with(codec_name="aac", lang="eng"),
+        probe_runner_with(codec_name="opus", lang="eng", disposition={"dub": 1}),
+    ):
+        with pytest.raises(ProviderFailure) as caught:
+            engine.plan(req_es, policy=policy, runner=bad_runner, custodian_runner=hold_es)
+        assert caught.value.problem.field == "source.hold"
+
+    # 3. Equivalent normalized spellings (`mp4a.40.2` == `aac`, `en-US` == `en` == `eng`) succeed cleanly.
+    hold_eq = ScratchHold(tmp_path / "hold-equiv")
+    inv_aac = {"format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a",
+               "language": "en-US", "language_preference": 10, "format_note": "original"}
+    sel_aac = hold_eq.artifact(
+        artifact_id="art-sel", role="extractor_output", container="json",
+        locator="youtube/videos/example0010/captures/acq/sel.json",
+        data=_selection_document("example0010", formats=[inv_aac],
+                                 selected_formats=[{"format_id": "140", "vcodec": "none", "acodec": "aac", "language": "en"}]),
+    )
+    art_aac = hold_eq.artifact(
+        artifact_id="art-aac", role="media", format_id="140", container="m4a",
+        locator="youtube/videos/example0010/renditions/self/140/audio.m4a",
+        data=b"aac-bytes",
+        streams=[{"index": 0, "kind": "audio", "codec": "aac", "language": "eng", "width": None, "height": None, "duration": 1.0}],
+    )
+    hold_eq.add_capture(subject, _capture(subject, "acq_equiv", [sel_aac, art_aac]))
+    req_eq = setups.resolve(call={"source.hold": (str(hold_eq.root), subject), "regions.mode": "off", "routing.offline": True})
+    planned_eq = engine.plan(req_eq, policy=policy, runner=probe_runner_with(codec_name="aac", lang="eng"), custodian_runner=hold_eq)
+    assert planned_eq.status == "planned"
+
+
+def test_hold_bounds_selection_and_resolve_document_allocations(tmp_path, monkeypatch):
+    """Selection scan stops at the 2nd distinct match, enforces aggregate budget, and resolve bounds stdout."""
+    hold = ScratchHold(tmp_path / "hold-bounds")
+    subject = "youtube/videos/example0011"
+    art = hold.artifact(
+        artifact_id="art-audio", role="media", format_id="251", container="webm",
+        locator="youtube/videos/example0011/renditions/self/251/audio.webm",
+        data=b"opus-bytes",
+        streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
+    )
+    # 1. Put 2 valid distinct selection docs followed by a missing 3rd sidecar: stopping at #2 never opens #3!
+    s1 = hold.artifact(
+        artifact_id="art-s1", role="extractor_output", container="json",
+        locator="youtube/videos/example0011/captures/acq/s1.json",
+        data=_selection_document("example0011", formats=[], selected_formats=[], title="First"),
+    )
+    s2 = hold.artifact(
+        artifact_id="art-s2", role="extractor_output", container="json",
+        locator="youtube/videos/example0011/captures/acq/s2.json",
+        data=_selection_document("example0011", formats=[], selected_formats=[], title="Second"),
+    )
+    s3_unopened = {
+        "artifact_id": "art-s3", "child_id": None, "role": "extractor_output", "format_id": None,
+        "container": "json", "streams": [], "size": 100, "sha256": "0" * 64,
+        "holding": {"kind": "managed", "locator": "youtube/videos/example0011/captures/acq/does-not-exist.json",
+                    "name": None, "verified_at": "2026-01-02T00:00:00Z"},
+        "derived_from": [],
+    }
+    hold.add_capture(subject, _capture(subject, "acq_dup", [s1, s2, s3_unopened, art]))
+    with pytest.raises(ProviderFailure) as dup_err:
+        mediahold.resolve_hold_subject(hold.root, subject, invoke=hold)
+    assert "multiple distinct" in dup_err.value.problem.message
+
+    # 2. Aggregate sidecar byte budget is enforced across multiple small non-selection JSON sidecars.
+    hold_budget = ScratchHold(tmp_path / "hold-budget")
+    small_json = b'{"schema": "other/1", "pad": "' + (b"x" * 600) + b'"}'
+    sidecars = [
+        hold_budget.artifact(
+            artifact_id=f"art-sc-{i}", role="sidecar", container="json",
+            locator=f"youtube/videos/example0011/captures/acq/sc-{i}.json", data=small_json,
+        )
+        for i in range(3)
+    ]
+    art_b = hold_budget.artifact(
+        artifact_id="art-audio", role="media", format_id="251", container="webm",
+        locator="youtube/videos/example0011/renditions/self/251/audio.webm",
+        data=b"opus-bytes",
+        streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
+    )
+    hold_budget.add_capture(subject, _capture(subject, "acq_budget", [*sidecars, art_b]))
+    monkeypatch.setattr(mediahold, "_SELECTION_TOTAL_MAX_BYTES", 1500)
+    with pytest.raises(ProviderFailure) as budget_err:
+        mediahold.resolve_hold_subject(hold_budget.root, subject, invoke=hold_budget)
+    assert "aggregate size budget" in budget_err.value.problem.message
+
+    # 3. Real subprocess resolve output exceeding `_RESOLVE_MAX_BYTES` kills child and refuses closed.
+    bin_dir = tmp_path / "big-bin"
+    bin_dir.mkdir()
+    script = bin_dir / "mediahold"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "sys.stdout.write(' ' * 16384)\n"
+        "sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(mediahold, "_RESOLVE_MAX_BYTES", 4096)
+    with pytest.raises(ProviderFailure) as stdout_err:
+        mediahold.resolve_hold_subject(hold_budget.root, subject)
+    assert "maximum size" in stdout_err.value.problem.message
+
+
+def test_hold_same_archive_custody_reuse_on_repeated_everyday_and_explicit_deposit(
+        isolated_process, tmp_path, policy):
+    """Repeated everyday --keep-source and explicit custody deposit skip redeposit for the same archive."""
+    from depose import custody as custody_mod, everyday
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    install_assets(policy, assets, profile="cpu")
+    hold = ScratchHold(tmp_path / "hold")
+    subject = "youtube/videos/example0012"
+    art = hold.artifact(
+        artifact_id="art-audio", role="media", format_id="251", container="webm",
+        locator="youtube/videos/example0012/renditions/self/251/audio.webm",
+        data=b"same-archive-opus-bytes",
+        streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
+    )
+    hold.add_capture(subject, _capture(subject, "acq_reuse", [art]))
+
+    out_dir = tmp_path / "transcripts"
+    jobs_dir = tmp_path / "jobs"
+    req_keep = setups.resolve(call={
+        "source.hold": (str(hold.root), subject),
+        "output.dir": str(out_dir),
+        "state.jobs_dir": str(jobs_dir),
+        "regions.mode": "off",
+        "routing.offline": True,
+        "custody.retain_source": True,
+        "custody.custodian": "mediahold",
+        "custody.root": str(hold.root),
+        "custody.archive_id": ARCHIVE_ID,
+    })
+    first = everyday.transcribe(req_keep, policy=policy, runner=FakeTools(duration=1),
+                                worker=fake_worker, custodian_runner=hold)
+    assert first.envelope.status.processing is Processing.SUCCEEDED and first.reused is False
+    assert all(verb == "resolve" for verb, _ in hold.calls)
+
+    # Evidence view exposes held disposition for same-archive kept run.
+    viewed_first = view_bundle(first.bundle)
+    assert viewed_first["acquisition"]["hold"]["disposition"] == "held"
+    assert viewed_first["acquisition"]["hold"]["archive_id"] == ARCHIVE_ID
+
+    # Second identical everyday --keep-source run reuses job and in-bundle holding with ZERO deposit/verify!
+    hold.calls.clear()
+    second = everyday.transcribe(req_keep, policy=policy, runner=FakeTools(duration=1),
+                                 worker=fake_worker, custodian_runner=hold)
+    assert second.envelope.status.processing is Processing.SUCCEEDED and second.reused is True
+    assert all(verb == "resolve" for verb, _ in hold.calls)
+
+    # Explicit deposit_bundle on a cited (non-keep-source) bundle targeting the SAME archive issues ZERO deposit!
+    cited_bundle = tmp_path / "cited-bundle"
+    req_cited = setups.resolve(call={
+        "source.hold": (str(hold.root), subject),
+        "output.bundle_dir": str(cited_bundle),
+        "state.jobs_dir": str(jobs_dir),
+        "regions.mode": "off",
+        "routing.offline": True,
+    })
+    env_cited = provide(req_cited, policy=policy, runner=FakeTools(duration=1),
+                        worker=fake_worker, custodian_runner=hold)
+    assert env_cited.status.processing is Processing.SUCCEEDED
+    hold.calls.clear()
+    same_cfg = {"custodian": "mediahold", "root": str(hold.root), "archive_id": ARCHIVE_ID}
+    dep1 = custody_mod.deposit_bundle(cited_bundle, custody=same_cfg, runner=FakeTools(duration=1),
+                                      custodian_runner=hold, jobs_dir=jobs_dir, only_hold=True, keep_source=True)
+    assert dep1.status.processing is Processing.SUCCEEDED
+    assert dep1.data["source_custody"]["disposition"] == "held"
+    assert all(verb == "resolve" for verb, _ in hold.calls)
+
+    # Repeating explicit deposit_bundle reuses the registered same-archive attachment with ZERO deposit/verify.
+    hold.calls.clear()
+    dep2 = custody_mod.deposit_bundle(cited_bundle, custody=same_cfg, runner=FakeTools(duration=1),
+                                      custodian_runner=hold, jobs_dir=jobs_dir, only_hold=True, keep_source=True)
+    assert dep2.status.processing is Processing.SUCCEEDED and dep2.data["reused"] is True
+    assert all(verb == "resolve" for verb, _ in hold.calls)
+
+
+def test_hold_resolve_source_pins_cited_archive_uuid(tmp_path, policy):
+    """Replacing archive.json UUID refuses direct recovery even when managed file bytes are unchanged."""
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    install_assets(policy, assets, profile="cpu")
+    hold = ScratchHold(tmp_path / "hold")
+    subject = "youtube/videos/example0013"
+    art = hold.artifact(
+        artifact_id="art-audio", role="media", format_id="251", container="webm",
+        locator="youtube/videos/example0013/renditions/self/251/audio.webm",
+        data=b"uuid-pinned-opus-bytes",
+        streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
+    )
+    hold.add_capture(subject, _capture(subject, "acq_uuid", [art]))
+    bundle_dir = tmp_path / "bundle"
+    req = setups.resolve(call={
+        "source.hold": (str(hold.root), subject),
+        "output.bundle_dir": str(bundle_dir),
+        "state.jobs_dir": str(tmp_path / "jobs"),
+        "regions.mode": "off",
+        "routing.offline": True,
+    })
+    env = provide(req, policy=policy, runner=FakeTools(duration=1), worker=fake_worker, custodian_runner=hold)
+    assert env.status.processing is Processing.SUCCEEDED
+    manifest, records = _records(bundle_dir)
+    acquisition = next(r for r in records if r.kind == "acquisition")
+
+    # Replace archive.json with a different UUID while keeping exact managed bytes intact.
+    (hold.root / "archive.json").write_text(json.dumps({
+        "schema": "mediahold.archive/2",
+        "archive_id": OTHER_ARCHIVE_ID,
+        "case_sensitive": True,
+        "created_at": "2026-01-01T00:00:00Z",
+    }), encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(ProviderFailure) as caught:
+        resolve_source(bundle_dir, manifest, acquisition, work, custody={})
+    assert caught.value.problem.field == "source"
+    payload = json.loads(caught.value.problem.message.removeprefix("Source resolution refused: "))
+    origins = {item["origin"]: item["error"] for item in payload["tried"]}
+    assert "UUID mismatch" in origins["custody-evidence"]
+    assert "UUID mismatch" in origins["hold-source"]
+
+
+def test_hold_everyday_pins_single_artifact_identity_across_mid_run_capture(
+        isolated_process, tmp_path, policy):
+    """A new capture committed between everyday discovery and job execution cannot split current.json from the bundle."""
+    from depose import everyday
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    install_assets(policy, assets, profile="cpu")
+    hold = ScratchHold(tmp_path / "hold")
+    subject = "youtube/videos/example0014"
+    art_v1 = hold.artifact(
+        artifact_id="art-v1", role="media", format_id="251", container="webm",
+        locator="youtube/videos/example0014/renditions/self/251/v1.webm",
+        data=b"first-capture-opus-bytes",
+        streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
+    )
+    hold.add_capture(subject, _capture(subject, "acq_v1", [art_v1], captured_at="2026-01-01T10:00:00Z"))
+    art_v2 = hold.artifact(
+        artifact_id="art-v2", role="derivative", format_id="assembled", container="mkv",
+        locator="youtube/videos/example0014/renditions/self/assembled/v2.mkv",
+        data=b"second-capture-mkv-bytes-newer",
+        streams=[
+            {"index": 0, "kind": "video", "codec": "mpeg4", "language": None, "width": 16, "height": 16, "duration": 1.0},
+            {"index": 1, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0},
+        ],
+    )
+
+    resolve_count = 0
+
+    def racing_hold(argv, **options):
+        nonlocal resolve_count
+        resolve_count += 1
+        if resolve_count == 2:
+            # Legitimate newer capture commits between everyday's first resolve and run_job's resolve.
+            hold.add_capture(subject, _capture(subject, "acq_v2", [art_v2], captured_at="2026-01-02T10:00:00Z"))
+        return hold(argv, **options)
+
+    out_dir = tmp_path / "transcripts"
+    jobs_dir = tmp_path / "jobs"
+    req = setups.resolve(call={
+        "source.hold": (str(hold.root), subject),
+        "output.dir": str(out_dir),
+        "state.jobs_dir": str(jobs_dir),
+        "regions.mode": "off",
+        "routing.offline": True,
+    })
+    first = everyday.transcribe(req, policy=policy, runner=FakeTools(duration=1),
+                                worker=fake_worker, custodian_runner=racing_hold)
+    assert first.envelope.status.processing is Processing.SUCCEEDED and resolve_count >= 2
+    _, records1 = _records(first.bundle)
+    acq1 = next(r for r in records1 if r.kind == "acquisition")
+    # Executed bundle MUST match the pinned first capture (`acq_v1` / `art-v1`) that signed current.json!
+    assert acq1.data["hold_source"]["acquisition_id"] == "acq_v1"
+    assert acq1.data["hold_source"]["artifact_id"] == "art-v1"
+    assert acq1.data["hold_source"]["sha256"] == art_v1["sha256"]
+
+    # Next everyday call sees `acq_v2` with a distinct signature and transcribes `acq_v2` cleanly.
+    second = everyday.transcribe(req, policy=policy, runner=FakeTools(duration=1),
+                                 worker=fake_worker, custodian_runner=hold)
+    assert second.envelope.status.processing is Processing.SUCCEEDED and second.reused is False
+    _, records2 = _records(second.bundle)
+    acq2 = next(r for r in records2 if r.kind == "acquisition")
+    assert acq2.data["hold_source"]["acquisition_id"] == "acq_v2"
+    assert acq2.data["hold_source"]["artifact_id"] == "art-v2"
+
+
+def test_hold_plan_source_syntax_refusals_preserve_policy_sha256_and_admission_rules(
+        isolated_process, tmp_path, policy, monkeypatch, capsys):
+    """Source-only parse/syntax refusals preserve exact policy_sha256 with one dictionary read; admission rejects arrays and >149B."""
+    from depose import dictionary
+
+    assert commands.setup_command(["policy", "evidence", "--offline", "--regions", "off", "--json"]) == 0
+    expected_policy = json.loads(capsys.readouterr().out)["policy_sha256"]
+
+    for argv, stdin_text in (
+        (["--setup", "evidence", "--set", "source.hold=bad", "--offline", "--regions", "off", "--json"], None),
+        (["--setup", "evidence", "--set", 'source.hold=["/r","youtube/videos/a"]', "--offline", "--regions", "off", "--json"], None),
+        (["--setup", "evidence", "--hold", str(tmp_path), "--offline", "--regions", "off", "--json"], None),
+        (["--setup", "evidence", "--hold", "--offline", "--regions", "off", "--json"], None),
+        (["--setup", "evidence", "--hold", str(tmp_path), "bad-subject", "--offline", "--regions", "off", "--json"], None),
+        (["--setup", "evidence", "--hold", str(tmp_path), f"youtube/videos/{'a' * 150}", "--offline", "--regions", "off", "--json"], None),
+        (["--setup", "evidence", "--request", "-", "--json"],
+         json.dumps({"source": {"hold": [str(tmp_path), "youtube/videos/a"]},
+                     "routing": {"offline": True}, "regions": {"mode": "off"}})),
+    ):
+        real_read = dictionary.read
+        reads = 0
+
+        def counting_read():
+            nonlocal reads
+            reads += 1
+            return real_read()
+
+        monkeypatch.setattr(dictionary, "read", counting_read)
+        code = commands.plan_command(argv, policy=policy, runner=FakeTools(duration=1),
+                                     stdin=io.StringIO(stdin_text) if stdin_text is not None else None)
+        monkeypatch.setattr(dictionary, "read", real_read)
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 2 and payload["status"] == "refused", argv
+        assert payload["policy_sha256"] == expected_policy, argv
+        assert reads == 1, argv
+
+    # Invalid policy or unknown flag alongside source syntax error must NOT emit policy_sha256.
+    for bad_argv in (
+        ["--hold", str(tmp_path), "--speakers", "require", "--timestamps", "word", "--json"],
+        ["--hold", str(tmp_path), "--unknown-flag", "--json"],
+        ["--set", "source.hold=bad", "--set", "features.speakers=bogus", "--json"],
+    ):
+        assert commands.plan_command(bad_argv, policy=policy, runner=FakeTools(duration=1)) == 2
+        payload = json.loads(capsys.readouterr().out)
+        assert "policy_sha256" not in payload, bad_argv
+
+    # Admission enforces 149-byte UTF-8 bound while preserving mediahold's supported identity characters.
+    ok_149 = f"example/videos/{'a' * 149}"
+    ok_chars = "example/videos/a.b é@1:2~x"
+    for valid_subj in (ok_149, ok_chars):
+        req = commands.parse_run_request(["--hold", str(tmp_path), valid_subj])
+        assert req["source.hold"] == (str(tmp_path), valid_subj, None)
+        assert mediahold.parse_subject(valid_subj)["native_id"] == valid_subj.split("/", 2)[2]
+    # 75 two-byte UTF-8 characters = 150 bytes -> refused before invoking mediahold!
+    over_utf8 = f"example/videos/{'é' * 75}"
+    with pytest.raises(ProviderFailure) as caught:
+        commands.parse_run_request(["--hold", str(tmp_path), over_utf8])
+    assert caught.value.problem.field == "source.hold" and "149" in caught.value.problem.message

@@ -71,11 +71,39 @@ def _source_identity(summary, records, manifest):
     paths = _group_paths(acquisition, summary)
     captures = {str(records[path].id) for path in paths if isinstance(path, str) and path in records
                 and records[path].kind == "acquisition"}
-    acquired.update(id=next(iter(captures)) if len(captures) == 1 else None,
+    capture_id = next(iter(captures)) if len(captures) == 1 else None
+    acquired.update(id=capture_id,
                     evidence=_ref(summary),
                     info_json=_bound_media(acquisition.get("info_json"), files, paths, fields="sha256"),
                     media=_bound_media(acquisition.get("media"), files, paths,
                                        fields="sha256 bytes codec bitrate_kbps duration_ms"))
+    if capture_id is not None:
+        acq_path = f"records/{capture_id}.json"
+        acq_record = records.get(acq_path)
+        hold_source = _object(acq_record.data).get("hold_source") if acq_record else None
+        media = acquired["media"]
+        if (isinstance(hold_source, dict) and isinstance(hold_source.get("archive_id"), str)
+                and isinstance(hold_source.get("subject"), dict)
+                and isinstance(media, dict)
+                and hold_source.get("sha256") == media.get("sha256")
+                and hold_source.get("size") == media.get("bytes")):
+            custody_record = next(
+                (record for record in reversed(tuple(records.values()))
+                 if record.kind == "source-custody"
+                 and (Reference(acq_path) in record.references
+                      or _object(record.data).get("acquisition_id") == capture_id)),
+                None,
+            )
+            acquired["hold"] = {
+                "custodian": hold_source.get("custodian"),
+                "archive_id": hold_source.get("archive_id"),
+                "subject": hold_source.get("subject"),
+                "acquisition_id": hold_source.get("acquisition_id"),
+                "artifact_id": hold_source.get("artifact_id"),
+                "disposition": _object(custody_record.data).get("disposition") if custody_record else None,
+                "evidence": _ref(acq_record),
+                **({"custody_evidence": _ref(custody_record)} if custody_record else {}),
+            }
     audio = _object(data.get("retained_audio"))
     retained = _bound_media(data.get("retained_audio"), files, _group_paths(audio, summary),
                             fields="sha256 bytes codec bitrate_kbps derivation derived_from_sha256")

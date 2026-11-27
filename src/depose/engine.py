@@ -211,6 +211,9 @@ def plan(request: Request, *, policy: ProviderPolicy | None = None, runner=None,
 
 
 def _plan(request, policy, runner, custodian_runner=None):
+    from contextlib import ExitStack
+    from . import mediahold
+
     request = admit(request)
     policy_hash = setups.policy_digest(request)
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
@@ -218,31 +221,30 @@ def _plan(request, policy, runner, custodian_runner=None):
     facts = None
     hold_input = request["source.hold"]
     resolved_hold = None
-    if hold_input is not None:
-        from .mediahold import resolve_hold_subject
-        hold_root, hold_subject, hold_archive_id = hold_input
-        resolved_hold = resolve_hold_subject(hold_root, hold_subject, expected_archive_id=hold_archive_id,
-                                             invoke=custodian_runner)
-        local = True
-    else:
-        local = urlparse(request["source.location"]).scheme not in ("http", "https")
-    if local and (request[RETENTION] != "evidence" or request["source.observations"]):
-        if resolved_hold is not None:
-            path = str(resolved_hold.path)
+    with ExitStack() as stack:
+        if hold_input is not None:
+            stage_dir = stack.enter_context(mediahold.hold_stage_directory())
+            hold_root, hold_subject, hold_archive_id = hold_input
+            resolved_hold = mediahold.resolve_hold_subject(
+                hold_root, hold_subject, expected_archive_id=hold_archive_id,
+                invoke=custodian_runner, runner=runner, stage_dir=stage_dir,
+            )
+            local = True
         else:
-            path, _, _ = everyday.inspect_source(request["source.location"], request["source.info_json"], runner)
-        facts, _ = Runner(MemorySink()).run(probe_media_stage(Path(path), runner=runner))
-        if resolved_hold is not None:
-            if facts.content != resolved_hold.content:
-                raise invalid("source.hold", "source.hold: held media changed during probing")
-            audio_streams = [s for s in facts.streams if s.get("codec_type") == "audio"]
-            if len(audio_streams) != 1:
-                raise invalid("source.hold", f"source.hold: held media has {len(audio_streams)} audio streams; "
-                                             "audio stream identity is ambiguous")
-            if resolved_hold.is_audio_only and any(s.get("codec_type") == "video" for s in facts.streams):
-                raise invalid("source.hold", "source.hold: held audio-only rendition contains a video stream")
-    duration = (raw.quote_duration(request, policy, facts) if facts
-                else source_duration(request, runner, custodian_runner=custodian_runner, resolved_hold=resolved_hold))
+            local = urlparse(request["source.location"]).scheme not in ("http", "https")
+        if local and (request[RETENTION] != "evidence" or request["source.observations"]):
+            if resolved_hold is not None:
+                media_path = resolved_hold.media_path
+            else:
+                path, _, _ = everyday.inspect_source(request["source.location"], request["source.info_json"], runner)
+                media_path = Path(path)
+            facts, probe = Runner(MemorySink()).run(probe_media_stage(media_path, runner=runner))
+            if resolved_hold is not None:
+                if facts.content != resolved_hold.content:
+                    raise invalid("source.hold", "source.hold: held media changed during probing")
+                mediahold.validate_probed_hold_media(resolved_hold, probe)
+        duration = (raw.quote_duration(request, policy, facts) if facts
+                    else source_duration(request, runner, custodian_runner=custodian_runner, resolved_hold=resolved_hold))
     decision = requested_plan(policy, duration, facts)
     if decision is not None:
         plans = tuple(c.plan.to_dict() for c in decision.passes)
@@ -321,27 +323,37 @@ def source_duration(request: Request, runner, *, custodian_runner=None, resolved
     """The length of the request's audio in seconds, read without decoding or fetching it."""
     hold_input = request["source.hold"]
     if hold_input is not None:
-        if resolved_hold is None:
-            from .mediahold import resolve_hold_subject
-            hold_root, hold_subject, hold_archive_id = hold_input
-            resolved_hold = resolve_hold_subject(hold_root, hold_subject, expected_archive_id=hold_archive_id,
-                                                 invoke=custodian_runner)
-        probe = json_object(run_tool(runner, ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json",
-                                              str(resolved_hold.path)]).stdout, "ffprobe")
-        streams = probe.get("streams", ())
-        audio_streams = [stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "audio"]
-        if len(audio_streams) != 1:
-            raise invalid("source.hold", f"source.hold: held media has {len(audio_streams)} audio streams; "
-                                         "audio stream identity is ambiguous")
-        if resolved_hold.is_audio_only and any(isinstance(s, dict) and s.get("codec_type") == "video" for s in streams):
-            raise invalid("source.hold", "source.hold: held audio-only rendition contains a video stream")
-        seconds = probe.get("format", {}).get("duration") or audio_streams[0].get("duration")
-        if seconds is None:
-            from .acquire import _packet_duration
-            try:
-                seconds, _ = _packet_duration(runner, resolved_hold.path, audio_streams[0])
-            except (KeyError, TypeError, ValueError, ZeroDivisionError):
-                seconds = None
+        from contextlib import ExitStack
+        from . import mediahold
+        from .stage_tools import observe
+
+        with ExitStack() as stack:
+            if resolved_hold is None or resolved_hold.staged_path is None:
+                stage_dir = stack.enter_context(mediahold.hold_stage_directory())
+                hold_root, hold_subject, hold_archive_id = hold_input
+                resolved_hold = mediahold.resolve_hold_subject(
+                    hold_root, hold_subject, expected_archive_id=hold_archive_id,
+                    invoke=custodian_runner, runner=runner, stage_dir=stage_dir,
+                    pin=resolved_hold.pin() if resolved_hold is not None else None,
+                )
+            media_path = resolved_hold.media_path
+            if observe(media_path) != resolved_hold.content:
+                raise invalid("source.hold", "source.hold: held media changed before probing")
+            probe = mediahold.probe_hold_snapshot(media_path, runner)
+            if observe(media_path) != resolved_hold.content:
+                raise invalid("source.hold", "source.hold: held media changed during probing")
+            mediahold.validate_probed_hold_media(resolved_hold, probe)
+            audio_streams = [stream for stream in probe.get("streams", ())
+                             if isinstance(stream, dict) and stream.get("codec_type") == "audio"]
+            seconds = probe.get("format", {}).get("duration") or audio_streams[0].get("duration")
+            if seconds is None:
+                from .acquire import _packet_duration
+                try:
+                    seconds, _ = _packet_duration(runner, media_path, audio_streams[0])
+                except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                    seconds = None
+                if observe(media_path) != resolved_hold.content:
+                    raise invalid("source.hold", "source.hold: held media changed during probing")
         field = "source.hold"
     else:
         location = request["source.location"]
@@ -351,7 +363,8 @@ def source_duration(request: Request, runner, *, custodian_runner=None, resolved
             seconds = metadata.get("duration")
         else:
             path, _, _ = everyday.inspect_source(location, request["source.info_json"], runner)
-            probe = json_object(run_tool(runner, ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json",
+            probe = json_object(run_tool(runner, ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                                                  "-show_format", "-show_streams", "-of", "json",
                                                   path]).stdout, "ffprobe")
             seconds = probe.get("format", {}).get("duration") or next(
                 (stream.get("duration") for stream in probe.get("streams", ()) if stream.get("codec_type") == "audio"), None)
