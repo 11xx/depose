@@ -61,7 +61,9 @@ def corrupt_receipt(receipt, kind):
         if kind == "absolute":
             holding["locator"] = "/srv/media/escape.webm"
         elif kind == "namespace":
-            holding["locator"] = holding["locator"].replace("ai-transcribe/sources", "other/sources")
+            holding["locator"] = holding["locator"].replace("depose/sources", "other/sources").replace(
+                "ai-transcribe/sources", "other/sources",
+            )
         elif kind == "traversal":
             holding["locator"] = "../escape.webm"
         elif kind == "rendition":
@@ -95,8 +97,8 @@ def test_explicit_deposit_binds_source_and_verifies_before_reporting_held(contex
     assert [c[0] for c in cli.calls] == ["resolve", "resolve", "deposit", "verify"]
     _, request = cli.calls[2]
     [capture] = request["deposit"]
-    assert request["caller_id"] == "ai-transcribe"
-    assert capture["subject"]["platform"] == "ai-transcribe"
+    assert request["caller_id"] == "depose"
+    assert capture["subject"]["platform"] == "depose"
     assert capture["subject"]["kind"] == "sources"
     assert capture["captured_at"].endswith("Z")
     assert capture["origin"] == ("web" if source_type == "url" else "local")
@@ -750,7 +752,7 @@ def test_hold_resolution_filters_identity_and_accepts_only_declared_holding_kind
             request = json.loads(input)
             assert request == {
                 "schema": "mediahold.request/1", "expected_archive_id": ARCHIVE_ID,
-                "caller_id": "ai-transcribe", "operation_key": f"resolve:{expected.sha256}",
+                "caller_id": "depose", "operation_key": f"resolve:{expected.sha256}",
                 "subjects": expected_req_subjects, "profile": None, "requirements": ["media"], "bounds": {},
             }
             item = {"subject": document_subject or request["subjects"][0], "captures": [{"artifacts": artifacts}]}
@@ -1188,7 +1190,7 @@ def test_deposit_request_preserves_subject_source_format_and_capture_authority(t
     except (ValueError, AttributeError, ProviderFailure) as error:
         pytest.fail(f"A qualified capture could not produce a deposit request: {error}")
     assert local == {
-        "schema": "mediahold.request/1", "expected_archive_id": ARCHIVE_ID, "caller_id": "ai-transcribe",
+        "schema": "mediahold.request/1", "expected_archive_id": ARCHIVE_ID, "caller_id": "depose",
         "operation_key": f"deposit:2:{acquired.id}", "subjects": [identity],
         "profile": None, "requirements": ["media"], "bounds": {}, "deposit": [expected],
     }
@@ -1620,7 +1622,7 @@ def test_hold_deposit_keeps_incomplete_and_unavailable_authority_as_distinct_ref
     assert operations == ["resolve", "deposit", "deposit"]
 
     base = {"sha256": str(expected.sha256), "size": expected.bytes}
-    valid_locator = f"ai-transcribe/sources/{expected.sha256}/renditions/self/media/example.bin"
+    valid_locator = f"depose/sources/{expected.sha256}/renditions/self/media/example.bin"
 
     def looked_up(argv, **options):
         assert argv[1] == "resolve"

@@ -53,15 +53,16 @@ def test_mediahold_contract_and_digest_filter_precede_local_path(tmp_path):
     with writer(tmp_path / "bundle") as output:
         acquired = acquisition(output, source)
         digest = str(Sha256.of(b"original"))
+        assert acquired.data["custody_subject"] == {"platform": "depose", "kind": "sources", "native_id": digest}
         expected_subjects = [
             {"platform": "depose", "kind": "sources", "native_id": digest},
-            acquired.data["custody_subject"],
+            {"platform": "ai-transcribe", "kind": "sources", "native_id": digest},
         ]
         def invoke(argv, **options):
             assert argv == ["mediahold", "resolve", "--root", CONFIG["root"], "--request", "-", "--json"]
             request = json.loads(options["input"])
             assert request == {"schema": "mediahold.request/1", "expected_archive_id": CONFIG["archive_id"],
-                "caller_id": "ai-transcribe", "operation_key": "resolve:" + digest,
+                "caller_id": "depose", "operation_key": "resolve:" + digest,
                 "subjects": expected_subjects, "profile": None,
                 "requirements": ["media"], "bounds": {}}
             artifacts = [{"sha256": digest, "size": 8,

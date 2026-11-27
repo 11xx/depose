@@ -186,8 +186,11 @@ persists the write identity `(caller_id, operation_key, subject)` for
 without a job store) and records a `custody-write-intent` evidence record in
 the bundle so indeterminate, interrupted or historical deposits replay
 verbatim under the exact original `(caller_id, operation_key)` identity.
-Fresh source deposits use `caller_id: "ai-transcribe"` and
-`ai-transcribe/sources/<sha256>`. Mediahold owns content deduplication; the consumer
+Fresh source deposits use `caller_id: "depose"` and
+`depose/sources/<sha256>`. Persisted or historical `ai-transcribe` write
+intents replay verbatim with `caller_id: "ai-transcribe"` and
+`ai-transcribe/sources/<sha256>`, and verified holdings already stored under
+`ai-transcribe/sources/<sha256>` are cited without re-depositing. Mediahold owns content deduplication; the consumer
 copies sources into a temporary staging file and does not link hold files.
 Availability admission validates the configured archive UUID and schema and
 calls the read-only resolve interface before acquisition. Every deposit failure
@@ -311,6 +314,51 @@ a distinct job. `--force` explicitly starts one.
 A prepared rendition cannot stand in for the acquired source. Historical bundles
 use their recorded provider acquisition time when the acquisition record omits
 capture time; without recorded acquisition time the deposit refuses.
+
+### Opt-in transcript export deposit
+
+To deposit deterministic transcript exports from a verified evidence bundle into
+an explicit `mediahold` archive root:
+
+```sh
+depose evidence custody deposit-transcripts /srv/media/evidence --hold /srv/media/archive --json
+depose evidence custody deposit-transcripts /srv/media/evidence --hold /srv/media/archive --archive-id 00000000-0000-0000-0000-000000000001 --formats vtt,srt,md,jsonl --json
+```
+
+Transcript export deposits are opt-in and independent of global `[custody]`
+source-custody configuration so isolated per-case holds can receive exports
+without modifying shared settings. The command verifies the input bundle closure
+and requires a succeeded primary (or explicitly selected `--projection`) reading
+before staging exports.
+
+All artifacts are deposited in one structured `mediahold deposit --request -`
+capture using `caller_id: "depose"` under subject
+`depose/transcripts/<consumed-input-sha256>`, where `<consumed-input-sha256>` is
+the verified SHA-256 of the bundle's acquired input bytes:
+
+- `.vtt` and `.srt` exports use `role: "subtitle"` (`container: "vtt"` /
+  `"srt"`).
+- `.md` and `.jsonl` exports use `role: "sidecar"` (`container: "md"` /
+  `"jsonl"`).
+- An `ai-transcribe-conversion/1` JSON descriptor (`conversion.json`) uses
+  `role: "sidecar"` (`container: "json"`) and records the exported artifact
+  digests and losses, bundle and reading identities, consumed-input audio facts,
+  clock basis, and parent held-media archive/subject/acquisition/artifact and
+  stream/clock facts when transcribed from a held media parent.
+- Transcript deposits never use `role: "media"` or `role: "derivative"`, never
+  deposit onto source video subjects such as `youtube/videos/<id>`, and never
+  use bare top-level `transcripts/` subjects.
+- Every artifact sets `derived_from` to `[<consumed-input-sha256>]` (plus any
+  distinct parent held-media SHA-256) and carries `provenance` (`attribution`
+  and observed `language`). Request `requirements` map directly from the
+  deposited roles (`["subtitles"]` when `.vtt` or `.srt` is present, else `[]`).
+
+Before invoking `mediahold deposit`, `depose` persists the transcript write
+identity `(caller_id, operation_key, subject, archive_id)` keyed by the bundle,
+manifest digest, reading ID and canonical format set so interrupted or repeated
+calls replay idempotently verbatim. Receipts, managed locators and held bytes
+are verified strictly inside `depose/transcripts/<consumed-input-sha256>` before
+reporting success.
 
 ## Codec measurements
 

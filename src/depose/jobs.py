@@ -402,13 +402,18 @@ class JobStore:
             connection.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
                                (f"custody:{job_id}", document.to_bytes()))
 
-    def custody_write_intent(self, archive_id: str, acquisition_id: OpaqueId) -> dict[str, Any] | None:
-        """Read a persisted pre-dispatch mediahold write intent for `(archive_id, acquisition_id)`."""
+    def custody_write_intent(self, archive_id: str, acquisition_id: OpaqueId, *,
+                             intent_key: str | None = None) -> dict[str, Any] | None:
+        """Read a persisted pre-dispatch mediahold write intent for `(archive_id, acquisition_id)` or `intent_key`."""
         from .mediahold import WriteIdentity, _canonical_uuid
 
         require_kind(acquisition_id, IdKind.ACQUISITION)
         canonical_archive = _canonical_uuid(archive_id)
-        key = f"custody-write-intent:{canonical_archive}:{acquisition_id}"
+        if intent_key is not None and (
+            not isinstance(intent_key, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", intent_key)
+        ):
+            raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "invalid custody write intent key", field="custody"))
+        key = f"custody-write-intent:{canonical_archive}:{intent_key or acquisition_id}"
         with self._connection() as connection:
             row = connection.execute("SELECT value FROM metadata WHERE name=?", (key,)).fetchone()
             if row is None:
@@ -423,12 +428,17 @@ class JobStore:
             return document
 
     def record_custody_write_intent(self, archive_id: str, acquisition_id: OpaqueId,
-                                    intent: dict[str, Any]) -> dict[str, Any]:
+                                    intent: dict[str, Any], *,
+                                    intent_key: str | None = None) -> dict[str, Any]:
         """Durably persist a pre-dispatch mediahold write intent once; existing intents replay verbatim."""
         from .mediahold import WriteIdentity, _canonical_uuid
 
         require_kind(acquisition_id, IdKind.ACQUISITION)
         canonical_archive = _canonical_uuid(archive_id)
+        if intent_key is not None and (
+            not isinstance(intent_key, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", intent_key)
+        ):
+            raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "invalid custody write intent key", field="custody"))
         try:
             WriteIdentity.from_intent_document(intent, expected_acquisition_id=str(acquisition_id))
             if intent["archive_id"] != canonical_archive:
@@ -436,7 +446,7 @@ class JobStore:
         except ValueError as exc:
             raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, str(exc), field="custody")) from exc
         body = _request_body(intent)
-        key = f"custody-write-intent:{canonical_archive}:{acquisition_id}"
+        key = f"custody-write-intent:{canonical_archive}:{intent_key or acquisition_id}"
         with self._transaction() as connection:
             row = connection.execute("SELECT value FROM metadata WHERE name=?", (key,)).fetchone()
             if row is not None:

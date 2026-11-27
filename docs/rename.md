@@ -2,8 +2,11 @@
 
 The `depose` wheel installs both `depose` and `ai-transcribe` console scripts.
 Both use the same settings, keys, admission rules, transcripts and ledger.
-The Python distribution and import are `depose`. Public JSON schemas, receipt
-identifiers and Mediahold subjects retain their original identifiers.
+The Python distribution and import are `depose`. Existing `ai-transcribe-*`
+public JSON wire schema families and receipt identifiers keep their original
+spelling; fresh Mediahold custody writes use `caller_id: "depose"` and
+`depose/*` subject namespaces while remaining compatible with existing
+`ai-transcribe/sources/*` holdings and persisted operations.
 
 ## Before switching
 
@@ -60,6 +63,42 @@ New tray and ytev configurations can use `depose`. Explicit
 `ai-transcribe` configurations can keep their executable setting as long as
 it resolves to the compatibility entry. Check absolute executable paths
 when the previous installation used a separate virtual environment.
+
+## Mediahold custody and wire schemas
+
+Fresh `mediahold` writes use `caller_id: "depose"` and segregated `depose`
+subject namespaces:
+
+- Opt-in source custody deposits use `depose/sources/<sha256>` (keyed by the
+  SHA-256 of the acquired source bytes).
+- Opt-in transcript export deposits (`depose evidence custody
+  deposit-transcripts <BUNDLE> --hold <HOLD_ROOT>`) use
+  `depose/transcripts/<consumed-input-sha256>`, never bare top-level
+  `transcripts/` and never source video subjects such as `youtube/videos/<id>`.
+
+Compatibility guarantees across mixed archives and upgrades:
+
+- Read-only source lookup checks `depose/sources/<sha256>` first and
+  `ai-transcribe/sources/<sha256>` second, verifying archive UUID, subject and
+  managed locator prefixes, symlink-free containment, byte length and streaming
+  SHA-256.
+- A source already held and verified under `ai-transcribe/sources/<sha256>` is
+  cited directly on lookup and keep operations and is never re-deposited under
+  `depose/sources/<sha256>`.
+- Because `mediahold` keys operation idempotency on `(caller_id,
+  operation_key)`, `depose` durably persists each write's `(caller_id,
+  operation_key, subject)` identity before dispatch. Interrupted, indeterminate
+  and historical `ai-transcribe` write intents replay verbatim under their
+  original `caller_id: "ai-transcribe"` and `ai-transcribe/sources/<sha256>`.
+- Existing `ai-transcribe-*` wire schema families (`ai-transcribe-evidence/1`,
+  `ai-transcribe-transcript/1`, `ai-transcribe-provider/1`,
+  `ai-transcribe-view/1`, `ai-transcribe-conversion/1` and their version bumps)
+  retain their original prefix; only newly introduced schema families use
+  `depose-*/1`.
+- Legacy `$XDG_CACHE_HOME/ai-transcribe` (default `~/.cache/ai-transcribe`)
+  contents and pre-`transcripts/` exports directly under
+  `$XDG_DATA_HOME/depose/` are reported read-only by `depose doctor` without
+  automatic moves or deletions.
 
 ## Rollback
 

@@ -357,8 +357,10 @@ def test_write_identity_persisted_before_dispatch_and_replayed_verbatim_under_ne
     body = source_path.read_bytes()
     obs = observe(source_path)
 
-    # 1. Verify write intent is durably persisted in JobStore AND bundle BEFORE mediahold deposit executes,
-    #    and survives an indeterminate failure to replay verbatim even when defaults switch to `depose`.
+    # 1. Simulate a pre-cutover `ai-transcribe` write whose intent is persisted in JobStore AND bundle BEFORE
+    #    mediahold deposit executes, and survives an indeterminate failure to replay verbatim under canonical `depose`.
+    monkeypatch.setattr(mediahold, "DEFAULT_WRITE_CALLER_ID", "ai-transcribe")
+    monkeypatch.setattr(mediahold, "DEFAULT_SOURCE_NAMESPACE", ("ai-transcribe", "sources"))
     hold = MixedArchiveHold(tmp_path / "hold-indet")
     observed_pre_dispatch = []
     fail_once = True
@@ -759,7 +761,7 @@ def test_bundle_verification_and_evidence_view_compatibility_with_write_intent(c
     assert intent_rec.data["schema"] == "depose-mediahold-write-intent/1"
     assert intent_rec.data["archive_id"] == ARCHIVE_ID
     assert intent_rec.data["acquisition_id"] == str(acq_rec.id)
-    assert intent_rec.data["caller_id"] == "ai-transcribe"
+    assert intent_rec.data["caller_id"] == "depose"
     assert intent_rec.data["operation_key"] == f"deposit:2:{acq_rec.id}"
     assert intent_rec.data["subject"] == acq_rec.data["custody_subject"]
     assert Reference(f"records/{acq_rec.id}.json") in intent_rec.references

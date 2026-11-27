@@ -32,12 +32,12 @@ _REAL_SUBPROCESS_RUN = subprocess.run
 LEGACY_CALLER_ID = "ai-transcribe"
 CANONICAL_CALLER_ID = "depose"
 ALLOWED_CALLER_IDS = frozenset({LEGACY_CALLER_ID, CANONICAL_CALLER_ID})
-DEFAULT_WRITE_CALLER_ID = LEGACY_CALLER_ID
+DEFAULT_WRITE_CALLER_ID = CANONICAL_CALLER_ID
 SOURCE_NAMESPACES = (
     ("depose", "sources"),
     ("ai-transcribe", "sources"),
 )
-DEFAULT_SOURCE_NAMESPACE = ("ai-transcribe", "sources")
+DEFAULT_SOURCE_NAMESPACE = ("depose", "sources")
 TRANSCRIPT_NAMESPACE = ("depose", "transcripts")
 CONSUMER_NAMESPACES = frozenset({
     ("ai-transcribe", "sources"),
@@ -171,12 +171,19 @@ def validate_subject(subject: Any, *, allowed_namespaces=None, expected_native_i
     return parts
 
 
-def source_subject(sha256: str | Sha256, *, namespace: tuple[str, str] = DEFAULT_SOURCE_NAMESPACE) -> dict[str, str]:
+def source_subject(sha256: str | Sha256, *, namespace: tuple[str, str] | None = None) -> dict[str, str]:
     """Build a digest-bound mediahold source subject in one of the declared source namespaces."""
-    if namespace not in SOURCE_NAMESPACES:
-        raise ValueError(f"unsupported mediahold source namespace: {namespace!r}")
+    chosen = DEFAULT_SOURCE_NAMESPACE if namespace is None else namespace
+    if chosen not in SOURCE_NAMESPACES:
+        raise ValueError(f"unsupported mediahold source namespace: {chosen!r}")
     digest = str(Sha256.parse(str(sha256)))
-    return {"platform": namespace[0], "kind": namespace[1], "native_id": digest}
+    return {"platform": chosen[0], "kind": chosen[1], "native_id": digest}
+
+
+def transcript_subject(sha256: str | Sha256) -> dict[str, str]:
+    """Build a digest-bound mediahold transcript subject under `depose/transcripts/<sha256>`."""
+    digest = str(Sha256.parse(str(sha256)))
+    return {"platform": TRANSCRIPT_NAMESPACE[0], "kind": TRANSCRIPT_NAMESPACE[1], "native_id": digest}
 
 
 def source_lookup_subjects(sha256: str | Sha256) -> list[dict[str, str]]:
@@ -353,14 +360,15 @@ def _open_no_symlink_components(root_fd: int, locator: str) -> None:
 
 
 class Client:
-    def __init__(self, config, *, invoke=None, caller_id: str = DEFAULT_WRITE_CALLER_ID):
+    def __init__(self, config, *, invoke=None, caller_id: str | None = None):
         if config.get("custodian") != "mediahold":
             raise HoldUnavailable("No mediahold custodian is configured")
-        if caller_id not in ALLOWED_CALLER_IDS:
+        chosen_caller = DEFAULT_WRITE_CALLER_ID if caller_id is None else caller_id
+        if chosen_caller not in ALLOWED_CALLER_IDS:
             raise ValueError("unsupported mediahold caller_id")
         self.root = Path(config["root"])
         self.archive_id = config["archive_id"]
-        self.caller_id = caller_id
+        self.caller_id = chosen_caller
         self.invoke = invoke or subprocess.run
         try:
             _, archive = read_archive(self.root, expected_archive_id=self.archive_id)
@@ -453,9 +461,14 @@ class Client:
             raise ValueError("deposit did not satisfy requested custody")
         [outcome] = receipt["outcomes"]
         _closed(outcome, {"subject", "status", "coverage", "failures"})
+        coverage = outcome["coverage"]
+        _closed(coverage, {"fulfilled", "missing", "unknown"})
         expected_fulfilled = list(request.get("requirements", []))
-        if outcome != {"subject": subject, "status": "satisfied", "failures": [],
-                       "coverage": {"fulfilled": expected_fulfilled, "missing": [], "unknown": []}}:
+        fulfilled = coverage["fulfilled"]
+        if (outcome["subject"] != subject or outcome["status"] != "satisfied"
+                or outcome["failures"] != [] or coverage["missing"] != [] or coverage["unknown"] != []
+                or not isinstance(fulfilled, list) or len(fulfilled) != len(expected_fulfilled)
+                or set(fulfilled) != set(expected_fulfilled)):
             raise ValueError("deposit did not satisfy media custody")
         declared_list = entry["artifacts"]
         if not isinstance(receipt["artifacts"], list) or len(receipt["artifacts"]) != len(declared_list):
@@ -482,7 +495,9 @@ class Client:
                 raise ValueError("invalid receipt size")
             expected_derived = declared.get("derived_from", [])
             if (any(artifact.get(k) != v for k, v in declared.items() if k not in ("source_path", "derived_from"))
-                    or artifact["derived_from"] != expected_derived):
+                    or artifact["derived_from"] != expected_derived
+                    or artifact.get("provenance") != declared.get("provenance")
+                    or artifact.get("presentation") != declared.get("presentation")):
                 raise ValueError("receipt differs from declared source")
             Sha256.parse(artifact["sha256"])
             if not isinstance(artifact["derived_from"], list) or any(
@@ -583,6 +598,7 @@ class Client:
             resolved = self.execute(
                 "resolve",
                 self.request(f"resolve-source:{expected.sha256}", subjects, requirements=["media"]),
+                statuses=(0, 4),
             )
             _closed(resolved, {"schema", "items"}, {"archive_id"})
             if resolved["schema"] != "mediahold.resolve/1":

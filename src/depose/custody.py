@@ -117,7 +117,7 @@ def _resolved_holdings(config, acquisition, expected, invoke):
         input_bytes=json_bytes(request), timeout=30.0, invoke=invoke,
     )
     envelope = _json(result.stdout)
-    if (result.returncode or not isinstance(envelope, dict)
+    if (result.returncode not in (0, 4) or not isinstance(envelope, dict)
             or envelope.get("schema") != "mediahold.result/1" or envelope.get("ok") is not True):
         raise ValueError(f"mediahold resolve failed (exit {result.returncode})")
     resolved = envelope["result"]
@@ -408,42 +408,52 @@ def write_intent_directory(archive_id: str) -> Path:
     return root("STATE") / "custody-intents" / _canonical_uuid(archive_id)
 
 
-def _read_write_intent_file(archive_id: str, acquisition_id):
+def _read_write_intent_file(archive_id: str, intent_key, *,
+                            expected_acquisition_id: str | None = None,
+                            allowed_namespaces=None):
     from . import _durability as disk
     from .mediahold import SOURCE_NAMESPACES, WriteIdentity, _canonical_uuid, _json
 
     canonical_archive = _canonical_uuid(archive_id)
+    namespaces = SOURCE_NAMESPACES if allowed_namespaces is None else allowed_namespaces
+    expected_acq = str(intent_key) if expected_acquisition_id is None else str(expected_acquisition_id)
     try:
         directory = disk.open_directory(write_intent_directory(canonical_archive), create=False)
     except FileNotFoundError:
         return None
     try:
         try:
-            body = disk.read_regular(directory, f"{acquisition_id}.json")
+            body = disk.read_regular(directory, f"{intent_key}.json")
         except FileNotFoundError:
             return None
     finally:
         os.close(directory)
     document = _json(body)
     identity = WriteIdentity.from_intent_document(
-        document, expected_acquisition_id=str(acquisition_id), allowed_namespaces=SOURCE_NAMESPACES,
+        document, expected_acquisition_id=expected_acq, allowed_namespaces=namespaces,
     )
     if identity.archive_id != canonical_archive:
         raise ValueError("Persisted custody write intent belongs to another archive")
     return identity
 
 
-def _write_intent_file(archive_id: str, acquisition_id, identity):
+def _write_intent_file(archive_id: str, intent_key, identity, *,
+                       expected_acquisition_id: str | None = None,
+                       allowed_namespaces=None):
     from . import _durability as disk
     from .mediahold import _canonical_uuid
 
     canonical_archive = _canonical_uuid(archive_id)
-    existing = _read_write_intent_file(canonical_archive, acquisition_id)
+    expected_acq = str(intent_key) if expected_acquisition_id is None else str(expected_acquisition_id)
+    existing = _read_write_intent_file(
+        canonical_archive, intent_key,
+        expected_acquisition_id=expected_acq, allowed_namespaces=allowed_namespaces,
+    )
     if existing is not None:
         return existing
     directory = disk.open_directory(write_intent_directory(canonical_archive), create=True)
-    body = json_bytes(identity.intent_document(str(acquisition_id)))
-    name = f"{acquisition_id}.json"
+    body = json_bytes(identity.intent_document(expected_acq))
+    name = f"{intent_key}.json"
     temporary = f".write-intent-{secrets.token_hex(16)}.partial"
     descriptor = None
     try:
@@ -468,7 +478,10 @@ def _write_intent_file(archive_id: str, acquisition_id, identity):
         except FileNotFoundError:
             pass
         os.close(directory)
-    stored = _read_write_intent_file(canonical_archive, acquisition_id)
+    stored = _read_write_intent_file(
+        canonical_archive, intent_key,
+        expected_acquisition_id=expected_acq, allowed_namespaces=allowed_namespaces,
+    )
     if stored is None:
         raise ValueError("Persisted custody write intent could not be read back")
     return stored
@@ -596,18 +609,37 @@ def resolve_source_write_identity(acquisition, expected, *, archive_id: str, sto
     ), False
 
 
-def persist_write_intent(acquisition, identity, *, store=None):
-    """Persist a mediahold write identity durably before dispatch, preserving any prior recorded intent."""
-    from .mediahold import SOURCE_NAMESPACES, WriteIdentity
+def _transcript_intent_key(operation_key: str) -> str:
+    from .domain import Sha256
 
+    return f"transcript-{Sha256.of(operation_key.encode('ascii'))}"
+
+
+def persist_write_intent(acquisition, identity, *, store=None,
+                         intent_key: str | None = None, allowed_namespaces=None):
+    """Persist a mediahold write identity durably before dispatch, preserving any prior recorded intent."""
+    from .mediahold import SOURCE_NAMESPACES, TRANSCRIPT_NAMESPACE, WriteIdentity
+
+    subj_ns = (identity.subject["platform"], identity.subject["kind"])
+    if allowed_namespaces is None:
+        namespaces = (TRANSCRIPT_NAMESPACE,) if subj_ns == TRANSCRIPT_NAMESPACE else SOURCE_NAMESPACES
+    else:
+        namespaces = allowed_namespaces
+    effective_key = intent_key
+    if effective_key is None and subj_ns == TRANSCRIPT_NAMESPACE:
+        effective_key = _transcript_intent_key(identity.operation_key)
     if store is not None:
         stored = store.record_custody_write_intent(
             identity.archive_id, acquisition.id, identity.intent_document(str(acquisition.id)),
+            intent_key=effective_key,
         )
         return WriteIdentity.from_intent_document(
-            stored, expected_acquisition_id=str(acquisition.id), allowed_namespaces=SOURCE_NAMESPACES,
+            stored, expected_acquisition_id=str(acquisition.id), allowed_namespaces=namespaces,
         )
-    return _write_intent_file(identity.archive_id, acquisition.id, identity)
+    return _write_intent_file(
+        identity.archive_id, effective_key or str(acquisition.id), identity,
+        expected_acquisition_id=str(acquisition.id), allowed_namespaces=namespaces,
+    )
 
 
 def _deposit_request(client, acquisition, source, captured_at, *, write_identity=None):
@@ -1267,6 +1299,618 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
         data={"bundle_dir": str(destination), "source_custody": data, "custody_evidence": location.to_dict()})
 
 
+TRANSCRIPT_EXPORT_FORMATS = ("vtt", "srt", "md", "jsonl")
+_TRANSCRIPT_FORMAT_ALIASES = {
+    "vtt": "vtt",
+    "srt": "srt",
+    "md": "md",
+    "jsonl": "jsonl",
+    "segments-jsonl": "jsonl",
+}
+_TRANSCRIPT_FORMAT_SPECS = {
+    "vtt": ("vtt", "transcript.vtt", "transcript-vtt", "subtitle", "vtt"),
+    "srt": ("srt", "transcript.srt", "transcript-srt", "subtitle", "srt"),
+    "md": ("md", "transcript.md", "transcript-md", "sidecar", "md"),
+    "jsonl": ("segments-jsonl", "segments.jsonl", "segments-jsonl", "sidecar", "jsonl"),
+}
+_TRANSCRIPT_TIMESTAMP_RE = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z"
+
+
+def _parse_transcript_formats(formats) -> tuple[str, ...]:
+    if formats is None:
+        return TRANSCRIPT_EXPORT_FORMATS
+    raw_items = [formats] if isinstance(formats, str) else list(formats)
+    chosen: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise invalid("formats", "Transcript export formats must be strings")
+        for token in item.split(","):
+            name = token.strip().lower()
+            if not name:
+                raise invalid("formats", "Transcript export format name must not be empty")
+            mapped = _TRANSCRIPT_FORMAT_ALIASES.get(name)
+            if mapped is None:
+                raise invalid(
+                    "formats",
+                    f"Unsupported transcript export format {name!r}; expected vtt, srt, md or jsonl",
+                )
+            chosen.add(mapped)
+    if not chosen:
+        raise invalid("formats", "At least one transcript export format is required")
+    return tuple(fmt for fmt in TRANSCRIPT_EXPORT_FORMATS if fmt in chosen)
+
+
+def _requirements_for_roles(roles) -> list[str]:
+    role_set = set(roles)
+    mapping = (
+        ("media", ("media", "derivative")),
+        ("metadata", ("response", "extractor_output")),
+        ("subtitles", ("subtitle",)),
+        ("thumbnails", ("thumbnail",)),
+    )
+    return [req for req, matching in mapping if role_set.intersection(matching)]
+
+
+def transcript_staging_directory(scope_digest: str) -> Path:
+    from .domain import Sha256
+    from .xdg import root
+
+    return root("CACHE") / "custody-transcripts" / str(Sha256.parse(scope_digest))
+
+
+def _transcript_captured_at(acquisition, records) -> str:
+    import re
+    from datetime import datetime, timezone
+
+    candidates = []
+    if isinstance(acquisition.data.get("captured_at"), str):
+        candidates.append(acquisition.data["captured_at"])
+    timestamp = next(
+        (r.data["acquired_at"] for r in records if r.kind == "provider-acquisition"
+         and Reference(f"records/{acquisition.id}.json") in r.references
+         and isinstance(r.data.get("acquired_at"), (int, float))),
+        None,
+    )
+    if timestamp is not None:
+        candidates.append(datetime.fromtimestamp(timestamp, timezone.utc).isoformat().replace("+00:00", "Z"))
+    hold_source = acquisition.data.get("hold_source")
+    if isinstance(hold_source, dict) and isinstance(hold_source.get("captured_at"), str):
+        candidates.append(hold_source["captured_at"])
+    for value in candidates:
+        if re.fullmatch(_TRANSCRIPT_TIMESTAMP_RE, value):
+            return value
+    raise invalid("captured_at", "Transcript deposit requires recorded acquisition time")
+
+
+def _reading_language(reading: dict, header, viewed: dict, records=()) -> str | None:
+    utterance_langs = {
+        u["language"].strip()
+        for u in reading.get("utterances", ())
+        if isinstance(u, dict) and isinstance(u.get("language"), str) and u["language"].strip()
+    }
+    if len(utterance_langs) == 1:
+        return next(iter(utterance_langs))
+    if len(utterance_langs) > 1:
+        return None
+    header_lang = header.options.get("language")
+    if isinstance(header_lang, str) and header_lang.strip():
+        return header_lang.strip()
+    inference_ref = (reading.get("producer") or {}).get("inference")
+    if isinstance(inference_ref, dict) and isinstance(inference_ref.get("path"), str):
+        by_path = {f"records/{r.id}.json": r for r in records}
+        inference = by_path.get(inference_ref["path"])
+        if inference is not None and isinstance(inference.data, dict):
+            observations = inference.data.get("language_observations")
+            if isinstance(observations, list) and observations:
+                obs_langs = {
+                    item["language"].strip()
+                    for item in observations
+                    if isinstance(item, dict) and isinstance(item.get("language"), str) and item["language"].strip()
+                }
+                if len(obs_langs) == 1:
+                    return next(iter(obs_langs))
+                if len(obs_langs) > 1:
+                    return None
+            inf_lang = inference.data.get("language")
+            if isinstance(inf_lang, str) and inf_lang.strip():
+                return inf_lang.strip()
+    attempt_paths = {
+        ref["path"]
+        for ref in ((reading.get("cost") or {}).get("attempts") or ())
+        if isinstance(ref, dict) and isinstance(ref.get("path"), str)
+    }
+    if attempt_paths:
+        attempt_langs = {
+            attempt["language"].strip()
+            for attempt in ((viewed.get("cost") or {}).get("attempts") or ())
+            if isinstance(attempt, dict)
+            and isinstance(attempt.get("evidence"), dict)
+            and attempt["evidence"].get("path") in attempt_paths
+            and isinstance(attempt.get("language"), str)
+            and attempt["language"].strip()
+        }
+        if len(attempt_langs) == 1:
+            return next(iter(attempt_langs))
+    return None
+
+
+def _transcript_attribution(reading: dict, manifest_sha256: str, hold_source: dict | None) -> str:
+    from .mediahold import format_subject
+
+    producer = reading.get("producer") or {}
+    engine = producer.get("engine") if isinstance(producer.get("engine"), str) and producer.get("engine").strip() else None
+    model = producer.get("reported_model") or producer.get("requested_model")
+    model = model.strip() if isinstance(model, str) and model.strip() else None
+    route = producer.get("route")
+    route = route.strip() if isinstance(route, str) and route.strip() else None
+    if engine and model:
+        label = f"{engine}/{model}"
+    elif route:
+        label = route
+    elif model:
+        label = model
+    elif engine:
+        label = engine
+    else:
+        proj_pkg = (producer.get("projection") or {}).get("package")
+        label = proj_pkg.strip() if isinstance(proj_pkg, str) and proj_pkg.strip() else "depose"
+    parts = [f"depose:{label}", f"reading={reading['id']}", f"manifest={manifest_sha256}"]
+    clock_basis = (reading.get("clock") or {}).get("basis")
+    if isinstance(clock_basis, str) and clock_basis.strip():
+        parts.append(f"clock={clock_basis.strip()}")
+    if isinstance(hold_source, dict) and isinstance(hold_source.get("subject"), dict):
+        parent = format_subject(hold_source["subject"])
+        acq = hold_source.get("acquisition_id")
+        art = hold_source.get("artifact_id")
+        suffix = f"@{acq}/{art}" if acq and art else (f"@{acq}" if acq else "")
+        parts.append(f"parent={parent}{suffix}")
+    return "; ".join(parts)
+
+
+def _build_transcript_conversion_descriptor(
+    *,
+    conv_source,
+    manifest,
+    manifest_sha256,
+    reading: dict,
+    observed_language: str | None,
+    acquisition,
+    captured_at: str,
+    preparation,
+    retained_audio_rec,
+    target_subject: dict[str, str],
+    derived_from: list[str],
+    selected_formats: tuple[str, ...],
+    rendered_exports: list[tuple[str, str, str, str, str, str, bytes, object]],
+):
+    from .convert import ConversionDescriptor, Converter
+    from .domain import Artifact, Sha256
+
+    obs_data = acquisition.data["observation"]
+    streams = [_stream(s) for s in obs_data["streams"]]
+    audio_stream = obs_data["audio_stream"]
+    consumed_audio_summary = {
+        key: audio_stream[key]
+        for key in ("index", "codec_name", "sample_rate", "channels", "time_base", "start_time", "duration")
+        if key in audio_stream
+    }
+    audio_tags = audio_stream.get("tags")
+    if isinstance(audio_tags, dict) and isinstance(audio_tags.get("language"), str) and audio_tags["language"]:
+        consumed_audio_summary["language"] = audio_tags["language"]
+
+    export_entries = []
+    merged_losses: dict[str, list[str]] = {
+        "words": [], "timing_origins": [], "review_flags": [], "coverage": [], "attribution": [],
+    }
+    merged_normalizations: list[str] = []
+    inventory_rows = []
+    for fmt, convert_fmt, filename, artifact_id, role, container, body, desc in rendered_exports:
+        digest = str(Sha256.of(body))
+        export_entries.append({
+            "artifact_id": artifact_id,
+            "name": filename,
+            "path": filename,
+            "format": fmt,
+            "convert_format": convert_fmt,
+            "role": role,
+            "container": container,
+            "sha256": digest,
+            "bytes": len(body),
+            "converter": desc.converter.to_dict(),
+            "losses": {k: list(v) for k, v in desc.losses.items()},
+            "normalizations": list(desc.normalizations),
+            "conversion_descriptor_sha256": str(Sha256.of(desc.to_bytes())),
+        })
+        inventory_rows.append({
+            "artifact_id": artifact_id,
+            "path": filename,
+            "format": fmt,
+            "role": role,
+            "container": container,
+            "sha256": digest,
+            "bytes": len(body),
+        })
+        for key, items in desc.losses.items():
+            bucket = merged_losses.setdefault(key, [])
+            for item in items:
+                if item not in bucket:
+                    bucket.append(item)
+        for norm in desc.normalizations:
+            if norm not in merged_normalizations:
+                merged_normalizations.append(norm)
+
+    clock_info: dict = dict(reading["clock"])
+    if preparation is not None and isinstance(preparation.data, dict):
+        clock_info["preparation"] = {
+            "record_id": str(preparation.id),
+            "input": preparation.data.get("input"),
+            "output": preparation.data.get("output"),
+            "source_offset": preparation.data.get("source_offset"),
+            "samples": preparation.data.get("samples"),
+            "sample_rate": preparation.data.get("sample_rate"),
+            "clock": preparation.data.get("clock"),
+        }
+    if retained_audio_rec is not None and isinstance(retained_audio_rec.data, dict):
+        clock_info["retained_audio"] = {
+            "record_id": str(retained_audio_rec.id),
+            "policy": retained_audio_rec.options.get("policy"),
+            "derived": retained_audio_rec.data.get("derived"),
+            "input": retained_audio_rec.data.get("input"),
+            "output": retained_audio_rec.data.get("output") or retained_audio_rec.data.get("content"),
+            "source_format_id": retained_audio_rec.data.get("source_format_id"),
+            "source_container": retained_audio_rec.data.get("source_container"),
+        }
+
+    hold_source = acquisition.data.get("hold_source")
+    parent_hold = None
+    if isinstance(hold_source, dict):
+        parent_hold = {
+            "custodian": hold_source.get("custodian"),
+            "archive_id": hold_source.get("archive_id"),
+            "subject": hold_source.get("subject"),
+            "acquisition_id": hold_source.get("acquisition_id"),
+            "artifact_id": hold_source.get("artifact_id"),
+            "role": hold_source.get("role"),
+            "format_id": hold_source.get("format_id"),
+            "sha256": hold_source.get("sha256"),
+            "size": hold_source.get("size"),
+            "locator": hold_source.get("locator"),
+            "captured_at": hold_source.get("captured_at"),
+            "canonical_url": hold_source.get("canonical_url"),
+            "streams": streams,
+        }
+        if retained_audio_rec is not None and isinstance(retained_audio_rec.data, dict):
+            parent_hold["audio_extraction"] = {
+                "policy": retained_audio_rec.options.get("policy"),
+                "derived": retained_audio_rec.data.get("derived"),
+                "source_offset": preparation.data.get("source_offset") if preparation and isinstance(preparation.data, dict) else None,
+                "prepared_audio": retained_audio_rec.data.get("output") or retained_audio_rec.data.get("content"),
+                "clock": clock_info.get("reference_sample_clock"),
+            }
+
+    coverage_data = reading.get("coverage")
+    coverage_summary = (
+        {k: v for k, v in coverage_data.items() if k != "records"}
+        if isinstance(coverage_data, dict) else None
+    )
+    options = {
+        "subject": dict(target_subject),
+        "derived_from": list(derived_from),
+        "formats": list(selected_formats),
+        "artifacts": export_entries,
+        "bundle": {
+            "bundle_id": str(manifest.id),
+            "job_id": str(manifest.job_id),
+            "manifest_sha256": str(manifest_sha256),
+            "status": manifest.status.to_dict(),
+        },
+        "reading": {
+            "id": reading["id"],
+            "projection_schema": reading["projection_schema"],
+            "member": reading["member"],
+            "producer": reading["producer"],
+            "status": reading["status"],
+            "language": observed_language,
+            "speaker_scope": reading["speaker_scope"],
+            "subject": reading["subject"],
+            "coverage": coverage_summary,
+        },
+        "consumed_input": {
+            "acquisition_id": str(acquisition.id),
+            "captured_at": captured_at,
+            "source_type": acquisition.options.get("source_type"),
+            "sha256": obs_data["content"]["sha256"],
+            "bytes": obs_data["content"]["bytes"],
+            "container": obs_data["container"],
+            "duration": obs_data["duration"],
+            "duration_source": obs_data.get("duration_source"),
+            "audio_stream": consumed_audio_summary,
+            "streams": streams,
+            "format_id": acquisition.data.get("format_id"),
+            "canonical_url": acquisition.data.get("canonical_url"),
+        },
+        "clock": clock_info,
+        **({"parent_hold": parent_hold} if parent_hold is not None else {}),
+    }
+    inventory_bytes = json_bytes(inventory_rows)
+    descriptor = ConversionDescriptor(
+        conv_source,
+        Converter("depose.custody.deposit-transcripts", "1", options),
+        Artifact("transcript-exports", Sha256.of(inventory_bytes), len(inventory_bytes), "transcript-export-set"),
+        {k: tuple(v) for k, v in merged_losses.items()},
+        (),
+        normalizations=tuple(merged_normalizations),
+    )
+    return descriptor
+
+
+def deposit_transcripts(
+    bundle: Path | str,
+    *,
+    hold_root: Path | str,
+    archive_id: str | None = None,
+    projection: str | None = None,
+    formats=None,
+    custodian_runner=None,
+    store=None,
+):
+    """Verify an evidence bundle and opt-in deposit deterministic transcript exports into `--hold`.
+
+    Completely independent of global/config `[custody]` source-custody settings. Deposits
+    `.vtt`/`.srt` (`role: "subtitle"`), `.md`/`.jsonl` (`role: "sidecar"`), and an
+    `ai-transcribe-conversion/1` descriptor (`role: "sidecar"`) in one structured capture under
+    `depose/transcripts/<consumed-input-sha256>` with `caller_id: "depose"`.
+    """
+    import fcntl
+    from . import _durability as disk
+    from . import convert as convert_mod
+    from . import evidence_view
+    from .domain import IdKind, OpaqueId, Processing, ProviderEnvelope, Sha256, Status
+    from .evidence import inspect_bundle
+    from .mediahold import (
+        CANONICAL_CALLER_ID,
+        TRANSCRIPT_NAMESPACE,
+        Client,
+        WriteIdentity,
+        read_archive,
+        transcript_subject,
+    )
+
+    selected_formats = _parse_transcript_formats(formats)
+    if hold_root is None or (isinstance(hold_root, str) and not hold_root.strip()):
+        raise invalid("hold", "Transcript deposit requires an explicit --hold archive directory")
+    directory = Path(bundle).expanduser().absolute()
+    records = []
+    manifest_bytes, manifest = inspect_bundle(directory, records=records)
+    manifest_sha256 = Sha256.of(manifest_bytes)
+    viewed = evidence_view.view(directory, manifest_sha256=manifest_sha256)
+
+    if projection is not None:
+        try:
+            proj_id = projection if isinstance(projection, OpaqueId) else OpaqueId.parse(str(projection))
+            if proj_id.kind is not IdKind.PROJECTION:
+                raise ValueError("expected projection identifier")
+        except (ValueError, TypeError) as exc:
+            raise invalid("projection", "Expected a projection ID") from exc
+        reading_id = str(proj_id)
+    else:
+        reading_id = viewed.get("primary_reading_id")
+        if not reading_id:
+            raise invalid("bundle", "Bundle has no primary reading to deposit")
+
+    reading = next((r for r in viewed.get("readings", ()) if r["id"] == reading_id), None)
+    if reading is None:
+        raise invalid("projection", "Selected projection is absent from the verified bundle")
+    bundle_processing = (viewed.get("status") or {}).get("processing")
+    reading_status = reading.get("status")
+    reading_processing = reading_status.get("processing") if isinstance(reading_status, dict) else bundle_processing
+    if bundle_processing != Processing.SUCCEEDED.value or reading_processing != Processing.SUCCEEDED.value:
+        raise invalid("bundle", "Transcript deposit requires a succeeded reading")
+
+    acquisitions = [r for r in records if r.kind == "acquisition"]
+    if len(acquisitions) != 1:
+        raise invalid("source", "Transcript deposit requires exactly one acquisition")
+    acquisition = acquisitions[0]
+    consumed_obs = ByteObservation.from_dict(acquisition.data["observation"]["content"])
+    consumed_sha256 = str(consumed_obs.sha256)
+    captured_at = _transcript_captured_at(acquisition, records)
+
+    resolved_hold_root, archive = read_archive(hold_root, expected_archive_id=archive_id)
+    resolved_archive_id = archive["archive_id"]
+    client = Client(
+        {"custodian": "mediahold", "root": str(resolved_hold_root), "archive_id": resolved_archive_id},
+        invoke=custodian_runner,
+        caller_id=CANONICAL_CALLER_ID,
+    )
+
+    conv_source, conv_header, conv_rows = convert_mod._load(directory, reading_id)
+    if conv_source.manifest_sha256 != manifest_sha256:
+        raise invalid("bundle", "Bundle manifest changed during transcript export")
+
+    rendered_exports = []
+    for fmt in selected_formats:
+        convert_fmt, filename, artifact_id, role, container = _TRANSCRIPT_FORMAT_SPECS[fmt]
+        body, export_desc = convert_mod._render(conv_source, conv_header, conv_rows, convert_fmt, filename)
+        rendered_exports.append((fmt, convert_fmt, filename, artifact_id, role, container, body, export_desc))
+
+    target_subject = transcript_subject(consumed_sha256)
+    derived_from = [consumed_sha256]
+    hold_source = acquisition.data.get("hold_source")
+    if isinstance(hold_source, dict) and isinstance(hold_source.get("sha256"), str):
+        parent_sha = str(Sha256.parse(hold_source["sha256"]))
+        if parent_sha not in derived_from:
+            derived_from.append(parent_sha)
+
+    preparation = next((r for r in records if r.kind == "preparation"), None)
+    retained_audio_rec = next((r for r in records if r.kind == "retained-audio"), None)
+    observed_language = _reading_language(reading, conv_header, viewed, records)
+    attribution = _transcript_attribution(reading, str(manifest_sha256), hold_source if isinstance(hold_source, dict) else None)
+    provenance = {"attribution": attribution, **({"language": observed_language} if observed_language else {})}
+
+    descriptor = _build_transcript_conversion_descriptor(
+        conv_source=conv_source,
+        manifest=manifest,
+        manifest_sha256=manifest_sha256,
+        reading=reading,
+        observed_language=observed_language,
+        acquisition=acquisition,
+        captured_at=captured_at,
+        preparation=preparation,
+        retained_audio_rec=retained_audio_rec,
+        target_subject=target_subject,
+        derived_from=derived_from,
+        selected_formats=selected_formats,
+        rendered_exports=rendered_exports,
+    )
+    descriptor_bytes = descriptor.to_bytes()
+    if convert_mod.ConversionDescriptor.from_bytes(descriptor_bytes) != descriptor:
+        raise invalid("conversion", "Generated transcript conversion descriptor failed schema verification")
+
+    scope_digest = str(Sha256.of(json_bytes({
+        "bundle_id": str(manifest.id),
+        "manifest_sha256": str(manifest_sha256),
+        "reading_id": reading_id,
+        "formats": list(selected_formats),
+    })))
+    operation_key = f"deposit-transcripts:1:{scope_digest}"
+    intent_key = f"transcript-{scope_digest}"
+
+    existing_intents = []
+    if store is not None:
+        stored_doc = store.custody_write_intent(resolved_archive_id, acquisition.id, intent_key=intent_key)
+        if stored_doc is not None:
+            existing_intents.append(WriteIdentity.from_intent_document(
+                stored_doc, expected_acquisition_id=str(acquisition.id), allowed_namespaces=(TRANSCRIPT_NAMESPACE,),
+            ))
+    file_intent = _read_write_intent_file(
+        resolved_archive_id, intent_key,
+        expected_acquisition_id=str(acquisition.id), allowed_namespaces=(TRANSCRIPT_NAMESPACE,),
+    )
+    if file_intent is not None:
+        existing_intents.append(file_intent)
+    if existing_intents:
+        candidate_intent = existing_intents[0]
+        if candidate_intent.subject != target_subject or candidate_intent.archive_id != resolved_archive_id:
+            raise invalid("custody", "Persisted transcript deposit write identity disagrees with bundle subject")
+        for other in existing_intents[1:]:
+            if other != candidate_intent:
+                raise invalid("custody", "Conflicting persisted transcript deposit write identities")
+    else:
+        candidate_intent = WriteIdentity(
+            caller_id=CANONICAL_CALLER_ID,
+            operation_key=operation_key,
+            subject=target_subject,
+            archive_id=resolved_archive_id,
+        )
+
+    active_identity = persist_write_intent(
+        acquisition, candidate_intent, store=store,
+        intent_key=intent_key, allowed_namespaces=(TRANSCRIPT_NAMESPACE,),
+    )
+
+    staged_items = [
+        (filename, artifact_id, role, container, body)
+        for _, _, filename, artifact_id, role, container, body, _ in rendered_exports
+    ]
+    staged_items.append(("conversion.json", "conversion-descriptor", "sidecar", "json", descriptor_bytes))
+
+    staging = transcript_staging_directory(scope_digest)
+    dir_fd = disk.open_directory(staging, create=True)
+    locked = False
+    staged_names: list[str] = []
+    try:
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError as exc:
+            raise invalid("custody", "A transcript deposit for this export set is already in progress") from exc
+
+        request_artifacts = []
+        for filename, artifact_id, role, container, body in staged_items:
+            if role in ("media", "derivative"):
+                raise invalid("custody", "Transcript deposits cannot use media or derivative roles")
+            disk.publish_chunks(dir_fd, dir_fd, lambda _digest, name=filename: name, (body,))
+            staged_names.append(filename)
+            staged_path = (staging / filename).resolve()
+            expected_obs = ByteObservation(Sha256.of(body), len(body))
+            if observe(staged_path) != expected_obs:
+                raise invalid("custody", f"Staged transcript export changed before deposit: {filename}")
+            request_artifacts.append({
+                "artifact_id": artifact_id,
+                "source_path": str(staged_path),
+                "child_id": None,
+                "role": role,
+                "format_id": None,
+                "container": container,
+                "streams": [],
+                "size": expected_obs.bytes,
+                "sha256": str(expected_obs.sha256),
+                "derived_from": list(derived_from),
+                "provenance": dict(provenance),
+            })
+
+        requirements = _requirements_for_roles(item["role"] for item in request_artifacts)
+        request = client.request(
+            active_identity.operation_key,
+            [active_identity.subject],
+            requirements=requirements,
+            caller_id=active_identity.caller_id,
+        )
+        request["deposit"] = [{
+            "subject": active_identity.subject,
+            "origin": "local",
+            "canonical_url": None,
+            "captured_at": captured_at,
+            "time_authority": "import",
+            "producer": {"name": "depose", "version": "1"},
+            "artifacts": request_artifacts,
+        }]
+
+        client.deposit_started = False
+        try:
+            receipt, verification = client.deposit(request, allowed_namespaces=(TRANSCRIPT_NAMESPACE,))
+        except Exception as exc:
+            raise DepositFailure(exc, indeterminate=client.deposit_started) from exc
+    finally:
+        try:
+            if locked:
+                for filename in staged_names:
+                    try:
+                        os.unlink(filename, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        pass
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    return ProviderEnvelope(
+        "custody deposit-transcripts",
+        manifest.job_id,
+        status=Status(Processing.SUCCEEDED),
+        handles=(Reference("manifest.json"),),
+        data={
+            "custodian": "mediahold",
+            "archive_id": resolved_archive_id,
+            "root": str(resolved_hold_root),
+            "subject": active_identity.subject,
+            "bundle": {
+                "bundle_id": str(manifest.id),
+                "job_id": str(manifest.job_id),
+                "manifest_sha256": str(manifest_sha256),
+            },
+            "reading_id": reading_id,
+            "formats": list(selected_formats),
+            "derived_from": list(derived_from),
+            "write_identity": active_identity.to_dict(),
+            "request": request,
+            "receipt": receipt,
+            "verification": verification,
+            "artifacts": receipt["artifacts"],
+            "conversion_descriptor": descriptor.to_dict(),
+        },
+    )
+
+
 def custody_lines(records):
     lines = []
     custody = next((r.data for r in reversed(records) if r.kind == "source-custody"), None)
@@ -1321,7 +1965,29 @@ def main(argv, *, prog="depose evidence custody"):
     compact.add_argument("--jobs-dir", metavar="PATH", help="Job-store directory, overriding config and setup state.jobs_dir")
     compact.add_argument("--vacuum", action="store_true", help="Return free database pages to the filesystem")
     compact.add_argument("--json", action="store_true", help="Print the compaction report as JSON")
-    operation = "custody unregister" if argv and argv[0] == "unregister" else "custody deposit"
+    transcripts = commands.add_parser(
+        "deposit-transcripts",
+        help="Deposit deterministic transcript exports and conversion descriptor into an explicit --hold archive",
+    )
+    transcripts.add_argument("bundle", help="Verified evidence bundle directory or job handle")
+    transcripts.add_argument("--hold", required=True, metavar="DIR",
+                             help="Target mediahold archive root directory (independent of global [custody] config)")
+    transcripts.add_argument("--archive-id", metavar="UUID", help="Expected target mediahold archive UUID")
+    transcripts.add_argument("--projection", metavar="ID",
+                             help="Projection ID to export (defaults to verified primary reading)")
+    transcripts.add_argument("--formats", action="append", metavar="FORMATS",
+                             help="Comma-separated export formats: vtt, srt, md, jsonl (default: vtt,srt,md,jsonl)")
+    transcripts.add_argument("--setup", metavar="NAME",
+                             help="Named setup for optional job-store lookup when given a job handle")
+    transcripts.add_argument("--jobs-dir", metavar="PATH",
+                             help="Job-store directory for optional job handle or write-intent persistence")
+    transcripts.add_argument("--json", action="store_true", help="Print the deposit result envelope as JSON")
+    operation = (
+        "custody unregister" if argv and argv[0] == "unregister" else
+        "custody compact" if argv and argv[0] == "compact" else
+        "custody deposit-transcripts" if argv and argv[0] == "deposit-transcripts" else
+        "custody deposit"
+    )
     try:
         args = parser.parse_args(argv)
         if args.command is None:
@@ -1337,6 +2003,26 @@ def main(argv, *, prog="depose evidence custody"):
             with JobStore(directory, create=False) as store:
                 report = store.compact_payloads(vacuum=args.vacuum)
             result = ProviderEnvelope(operation, status=Status(Processing.SUCCEEDED), data=report)
+        elif args.command == "deposit-transcripts":
+            operation = "custody deposit-transcripts"
+            bundle_arg = args.bundle
+            if bundle_arg.startswith("job-") and "/" not in bundle_arg:
+                from .evidence_cli import bundle_argument
+                bundle_path, _ = bundle_argument(bundle_arg, setup=args.setup, jobs_dir=args.jobs_dir)
+            else:
+                bundle_path = Path(bundle_arg)
+            if args.jobs_dir is not None:
+                from .jobs import JobStore, default_job_directory
+                with JobStore(default_job_directory(setup=args.setup, jobs_dir=args.jobs_dir)) as owned:
+                    result = deposit_transcripts(
+                        bundle_path, hold_root=args.hold, archive_id=args.archive_id,
+                        projection=args.projection, formats=args.formats, store=owned,
+                    )
+            else:
+                result = deposit_transcripts(
+                    bundle_path, hold_root=args.hold, archive_id=args.archive_id,
+                    projection=args.projection, formats=args.formats,
+                )
         else:
             result = (unregister_attachment(args.job, args.attachment, confirm=args.confirm,
                                             setup=args.setup, jobs_dir=args.jobs_dir)
