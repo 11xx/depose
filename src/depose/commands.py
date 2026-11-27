@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import setups
 from .cli import CONFIG_HELP, options
-from .domain import ProviderEnvelope, ProviderFailure
+from .domain import ProviderEnvelope, ProviderFailure, Sha256, json_bytes
 from .pipeline.scratch import scoped, spooled_source
 from .request import SCHEMA, TABLE, Request, add_flags, assignments, flag_values, flatten, refusal, unknown_key
 from .result import Result, call_failure, render
@@ -24,6 +24,7 @@ CALL_OPTIONS = ("--setup", "--request", "--set", "--json")
 SETUP_VERBS = (
     ("list [--json]", "Name every setup a call can use: the built-in ones, then the settings file's own."),
     ("show [NAME] [--json]", "Print a setup, or the effective settings when NAME is omitted."),
+    ("policy [NAME] [--json]", "Print the source-independent policy digest (depose-policy/1)."),
 )
 
 
@@ -212,12 +213,11 @@ def plan_command(argv, *, stdin=None, audio=None, **seams) -> int:
         arguments = parse(request_parser("depose plan", "Plan a request and dispatch nothing."), argv)
         from . import engine
         request = call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
-        policy_hash = setups.policy_digest(request)
         try:
             with scoped(request), spooled_source(request, audio) as source:
                 result = engine.plan(source, **seams)
         except (ProviderFailure, ValueError, TypeError, OSError) as exc:
-            return replace(call_failure("plan", exc), policy_sha256=policy_hash)
+            return replace(call_failure("plan", exc), policy_sha256=setups.policy_digest(request))
         if request["source.location"] == "-":
             result = replace(result, request_sha256=request.digest())
         return result
@@ -233,13 +233,16 @@ def setup_help() -> str:
 
 
 def setup_command(argv, *, stdin=None) -> int:
-    """`depose setup`: the group's help when bare, else `list` or `show NAME`."""
+    """`depose setup`: the group's help when bare, else `list`, `show [NAME]`, or `policy [NAME]`."""
     if not argv or argv[0] in ("-h", "--help"):
         print(setup_help())
         return 0
     as_json = "--json" in options(argv)
     verb = argv[0]
-    operation = f"setup {verb}" if verb in ("list", "show") else "setup"
+    operation = f"setup {verb}" if verb in ("list", "show", "policy") else "setup"
+    inspect_fields = {key for key in TABLE if key in ("output.retention", "layers", "readings")
+                      or key.startswith(("routing.", "cloud.", "local.", "regions.",
+                                         "features.", "hints.", "audio."))}
 
     def action():
         parser = Parser(prog="depose setup")
@@ -252,9 +255,15 @@ def setup_command(argv, *, stdin=None) -> int:
         show.add_argument("--request", metavar="FILE|-",
                           help="Request document, as JSON; `-` reads it from standard input")
         show.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
-        add_flags(show, only={key for key in TABLE if key in ("output.retention", "layers", "readings")
-                              or key.startswith(("routing.", "cloud.", "local.", "regions.",
-                                                 "features.", "hints.", "audio."))})
+        add_flags(show, only=inspect_fields)
+        policy_cmd = subcommands.add_parser("policy")
+        policy_cmd.add_argument("name", nargs="?")
+        policy_cmd.add_argument("--setup", metavar="NAME", help="Named setup to inspect (defaults to cli)")
+        policy_cmd.add_argument("--json", action="store_true")
+        policy_cmd.add_argument("--request", metavar="FILE|-",
+                                help="Request document, as JSON; `-` reads it from standard input")
+        policy_cmd.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+        add_flags(policy_cmd, only=inspect_fields)
         args = parser.parse_args(argv)
         if args.verb == "list":
             names = setups.names()
@@ -264,18 +273,35 @@ def setup_command(argv, *, stdin=None) -> int:
         flags = flag_values(args)
         overrides = assignments(args.set)
         document = _request_document(args.request, stdin=stdin)
+        if args.verb == "policy":
+            if args.name is not None and args.setup is not None and args.name != args.setup:
+                raise invalid("setup", "Specify the setup either positionally or with --setup, not two different setups")
+            selected_setup = args.name or args.setup or setups.DEFAULT
+            request = setups.resolve(setup=selected_setup, call=_merged_call(document, flags, overrides),
+                                     resolve_dictionary=False)
+            policy_doc = setups.policy_document(request)
+            policy_hash = Sha256.of(json_bytes(policy_doc))
+            if args.json:
+                payload = {
+                    "schema": setups.POLICY_SCHEMA,
+                    "setup": selected_setup,
+                    "policy_sha256": str(policy_hash),
+                    "policy": policy_doc,
+                }
+                print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
+            else:
+                print(policy_hash)
+            return 0
         request = setups.resolve(setup=args.name, call=_merged_call(document, flags, overrides),
                                  resolve_dictionary=False)
-        policy_hash = setups.policy_digest(request)
         if args.json:
-            payload = {"schema": SCHEMA, "policy_sha256": str(policy_hash), "request": request.document()}
+            payload = {"schema": SCHEMA, "request": request.document()}
             if args.name is None:
                 payload["file"] = str(config_path()[0])
             print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
         else:
             if args.name is None:
                 print(f"# Config file: {config_path()[0]}")
-            print(f"# Policy SHA-256: {policy_hash}")
             print(request_text(request))
         return 0
 

@@ -231,7 +231,7 @@ def test_bare_setup_prints_the_verbs_and_reads_no_settings_file(capsys):
     configure("this is not a settings file [")
     assert commands.setup_command([]) == 0
     shown = capsys.readouterr()
-    assert all(f"  {verb}" in shown.out for verb in ("list", "show [NAME]")) and not shown.err
+    assert all(f"  {verb}" in shown.out for verb in ("list", "show [NAME]", "policy [NAME]")) and not shown.err
     assert commands.setup_command(["list"]) == 2 and "settings" in capsys.readouterr().err
 
 
@@ -241,8 +241,7 @@ def test_setup_list_names_the_users_setups_and_show_prints_the_whole_request(cap
     assert capsys.readouterr().out.split() == ["cli", "evidence", "notes", "dictation", "field"]
     assert commands.setup_command(["show", "notes", "--json"]) == 0
     stored = json.loads(capsys.readouterr().out)
-    assert stored["schema"] == SCHEMA and Request.from_document(stored["request"]) == resolve(setup="notes")
-    assert stored["policy_sha256"] == str(setups.policy_digest(resolve(setup="notes")))
+    assert stored["schema"] == SCHEMA and Request.from_stored(stored) == resolve(setup="notes")
     assert stored["request"]["cloud"]["max_cost_usd"] == 0.4 and stored["request"]["routing"]["zdr"] is True
     assert commands.setup_command(["show", "absent", "--json"]) == 2
     assert json.loads(capsys.readouterr().out)["problems"][0]["field"] == "setup"

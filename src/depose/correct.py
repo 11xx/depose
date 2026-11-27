@@ -14,7 +14,7 @@ from .domain import (ChunkPlan, Classification, ContextCurrency, CoverageState, 
 from .enrich import _copy_source, _selected, _source
 from .evidence import EvidenceWriter, _projection
 from .everyday import _artifact_bytes, _records
-from .jobs import AttemptOutcome, JobStore
+from .jobs import AttemptOutcome, JobStore, default_job_directory
 from .passes import inputs
 from .stage_tools import invalid, published, record
 
@@ -177,10 +177,12 @@ def _apply(header, rows, rules, read, inventory, projection_sha256):
     return prior, corrected, owners, {"utterances": entries, "edits": edits, "candidates": candidates}
 
 
-def correct(source, rules, *, projection=None, bundle_dir=None, operation_key=None, wait=True, store=None, authority=None, manifest_sha256=None, only_matches=False):
+def correct(source, rules, *, projection=None, bundle_dir=None, operation_key=None, wait=True, store=None,
+            setup=None, jobs_dir=None, authority=None, manifest_sha256=None, only_matches=False):
     """Submit and run an explicit correction of a verified projection; source evidence is never modified."""
     if store is None:
-        with JobStore() as owned:
+        is_handle = str(source).startswith("job-") and "/" not in str(source)
+        with JobStore(default_job_directory(setup=setup, jobs_dir=jobs_dir), create=not is_handle) as owned:
             return correct(source, rules, projection=projection, bundle_dir=bundle_dir, operation_key=operation_key,
                            wait=wait, store=owned, authority=authority, manifest_sha256=manifest_sha256,
                            only_matches=only_matches)

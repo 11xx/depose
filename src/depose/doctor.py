@@ -89,16 +89,19 @@ def _legacy_data_export_findings() -> list[dict]:
 def _xdg_conflict_findings() -> list[dict]:
     findings = []
     for kind in xdg.DEFAULTS:
-        parent = xdg.base(kind)
-        old, new = parent / xdg.LEGACY, parent / xdg.CURRENT
-        if stat.S_ISDIR(_mode(old)) and stat.S_ISDIR(_mode(new)):
+        try:
+            xdg.root(kind)
+        except OSError:
+            parent = xdg.base(kind)
+            old, new = parent / xdg.LEGACY, parent / xdg.CURRENT
+            present = [str(path) for path in (old, new) if _mode(path)]
             findings.append({
                 "code": "xdg-root-conflict",
                 "severity": "warning",
                 "home": f"XDG_{kind}_HOME",
-                "paths": [str(old), str(new)],
+                "paths": present,
                 "message": (
-                    f"Both {old} and {new} exist as real directories under XDG_{kind}_HOME; "
+                    f"Conflicting entries under XDG_{kind}_HOME ({', '.join(present)}); "
                     "reconcile them manually per docs/rename.md."
                 ),
             })

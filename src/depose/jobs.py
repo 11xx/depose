@@ -186,16 +186,36 @@ def authorize_attempt(attempt, authority):
     return grant
 
 
-def default_job_directory(request: Mapping[str, Any] | None = None) -> Path:
-    """Resolve the active job-store directory from the request, selected config, or XDG state."""
+def default_job_directory(
+    request: Mapping[str, Any] | None = None,
+    *,
+    setup: str | None = None,
+    jobs_dir: Path | str | None = None,
+) -> Path:
+    """Resolve the active job-store directory from explicit overrides, request, setup, config, or XDG state."""
+    from . import settings
+
+    if jobs_dir is not None:
+        if isinstance(jobs_dir, str) and not jobs_dir:
+            from .request import refusal
+
+            raise refusal("state.jobs_dir", "state.jobs_dir: expected text")
+        return settings.normalize_user_path(jobs_dir, field="state.jobs_dir")
     if request is not None:
         configured = request.get("state.jobs_dir")
-    else:
-        from . import settings
+    elif setup is not None:
+        from . import setups
+        from .request import refusal
 
+        loaded = settings.read()
+        if setup not in setups.BUILT_IN and setup not in loaded.setups:
+            raise refusal("setup", f"setup: unknown setup {settings.shown_name(setup)}; "
+                                   "`depose setup list` names them")
+        configured = loaded.setups.get(setup, {}).get("state.jobs_dir", loaded.values.get("state.jobs_dir"))
+    else:
         configured = settings.read().values.get("state.jobs_dir")
     if configured is not None:
-        return Path(os.path.abspath(Path(configured).expanduser()))
+        return settings.normalize_user_path(configured, field="state.jobs_dir")
     from .xdg import root
 
     return root("STATE") / "jobs"

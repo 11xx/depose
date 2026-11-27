@@ -552,14 +552,14 @@ def run(job_id, **options):
     return operation(job_id, **options)
 
 
-def job_status(job_id, *, store=None):
+def job_status(job_id, *, store=None, setup=None, jobs_dir=None):
     from .surface import job_status as operation
-    return operation(job_id, store=store)
+    return operation(job_id, store=store, setup=setup, jobs_dir=jobs_dir)
 
 
-def job_result(job_id, *, store=None):
+def job_result(job_id, *, store=None, setup=None, jobs_dir=None):
     from .surface import job_result as operation
-    return operation(job_id, store=store)
+    return operation(job_id, store=store, setup=setup, jobs_dir=jobs_dir)
 
 
 def provide(request, *, wait=True, operation_key=None, store=None, **options):

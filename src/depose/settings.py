@@ -16,6 +16,34 @@ _PLAIN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
 CONFIG_RELATIVE_PATHS = ("output.dir", "state.jobs_dir")
 
 
+def normalize_path(path: Path) -> Path:
+    """Make a path absolute while preserving filesystem symlink semantics across `..`."""
+    absolute = path.absolute()
+    parts = absolute.parts
+    if ".." not in parts:
+        return absolute
+    current = Path(parts[0])
+    for part in parts[1:]:
+        if part == "..":
+            resolved = current.resolve()
+            current = resolved.parent if resolved.is_dir() else resolved / ".."
+        else:
+            current = current / part
+    return current
+
+
+def normalize_user_path(raw: Path | str, *, field: str) -> Path:
+    """Expand `~` and absolutize a path while preserving symlink semantics."""
+    from .request import refusal
+
+    try:
+        return normalize_path(Path(raw).expanduser())
+    except RuntimeError:
+        raise refusal(field, f"{field}: could not resolve path") from None
+    except OSError as exc:
+        raise refusal(field, f"{field}: {exc.strerror or type(exc).__name__}") from None
+
+
 def _resolve_config_paths(values: dict, config_dir: Path) -> dict:
     """Resolve relative config-file paths against the config file's parent directory."""
     from .request import refusal
@@ -29,7 +57,13 @@ def _resolve_config_paths(values: dict, config_dir: Path) -> dict:
             expanded = Path(raw).expanduser()
         except RuntimeError:
             raise refusal(key, f"{key}: could not expand the home directory") from None
-        resolved[key] = os.path.abspath(expanded if expanded.is_absolute() else config_dir / expanded)
+        target = expanded if expanded.is_absolute() else config_dir / expanded
+        try:
+            resolved[key] = str(normalize_path(target))
+        except RuntimeError:
+            raise refusal(key, f"{key}: could not resolve path") from None
+        except OSError as exc:
+            raise refusal(key, f"{key}: {exc.strerror or type(exc).__name__}") from None
     return resolved
 
 
@@ -158,7 +192,10 @@ def read(path: Path | None = None) -> Settings:
     named = document.pop("setups", {})
     if not isinstance(named, dict):
         raise refusal("setups", f"{path}: setups: expected a table of named setups")
-    config_dir = Path(os.path.abspath(path)).parent
+    try:
+        config_dir = path.resolve().parent
+    except (OSError, RuntimeError) as exc:
+        raise refusal("config", f"{path}: config: {getattr(exc, 'strerror', None) or type(exc).__name__}") from None
     setups, allowed, warm_seconds = {}, {}, {}
     for name, fields in named.items():
         if shown_name(name) != name:

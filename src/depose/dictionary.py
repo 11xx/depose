@@ -252,23 +252,27 @@ def _resolved_terms(request, entries, allowed, *, view=None, ignore_source_obser
     return route_terms(terms)
 
 
-def resolve(request, allowed):
+def resolve(request, allowed, *, snapshot=None):
     if not request["hints.dictionary"]:
         return request.with_dictionary((), None)
-    entries = read().for_setup(request.setup)
+    loaded = read() if snapshot is None else snapshot
+    entries = loaded.for_setup(request.setup)
     rules = _rules(entries)
     terms = _resolved_terms(request, entries, allowed)
-    return request.with_dictionary(terms, rules if rules.rules else None)
+    return request.with_dictionary(terms, rules if rules.rules else None, snapshot=loaded)
 
 
-def policy_fingerprint(request, allowed=None) -> dict:
+def policy_fingerprint(request, allowed=None, *, snapshot=None) -> dict:
     """Content-free digest of applicable dictionary rules and upload terms, or disabled marker."""
     if not request["hints.dictionary"]:
         return {"enabled": False}
     from . import catalog
 
     recipients_allowed = request.dictionary_recipients if allowed is None else allowed
-    entries = tuple(sorted(read().for_setup(request.setup), key=lambda entry: entry.term))
+    loaded = snapshot if snapshot is not None else (
+        request.dictionary_snapshot if request.dictionary_snapshot is not None else read()
+    )
+    entries = tuple(sorted(loaded.for_setup(request.setup), key=lambda entry: entry.term))
     rules = _rules(entries)
     terms = _resolved_terms(
         request,

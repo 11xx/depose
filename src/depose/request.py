@@ -245,7 +245,7 @@ FIELDS: tuple[Field, ...] = (
           "once; the same name with the same request returns the same job", flag="--operation-key"),
 
     Field("state.jobs_dir", "text", None, "Directory that holds the durable job store; unset, the jobs folder of the "
-          "state directory"),
+          "state directory", flag="--jobs-dir"),
 
     Field("evidence.requests", "choice", "digest", "What a bundle keeps of each cloud request: its digest and recipe, "
           "or the full body with the uploaded audio", choices=("digest", "full"), flag="--request-retention"),
@@ -403,10 +403,10 @@ def assignments(items, where="--set") -> dict:
 
 class Request(Mapping):
     """Every field of the table with its value, and nothing about where a value came from."""
-    __slots__ = ("_values", "_setup", "_dictionary_rules", "_dictionary_recipients")
+    __slots__ = ("_values", "_setup", "_dictionary_rules", "_dictionary_recipients", "_dictionary_snapshot")
 
     def __init__(self, values: Mapping, *, setup: str | None = None, dictionary_rules=None,
-                 dictionary_recipients: tuple[str, ...] = ()):
+                 dictionary_recipients: tuple[str, ...] = (), dictionary_snapshot=None):
         if values.keys() != TABLE.keys():
             missing = sorted(TABLE.keys() - values.keys())
             raise refusal("request", f"request: incomplete, without {missing[0]}" if missing
@@ -418,6 +418,7 @@ class Request(Mapping):
         self._setup = setup
         self._dictionary_rules = dictionary_rules
         self._dictionary_recipients = tuple(dictionary_recipients)
+        self._dictionary_snapshot = dictionary_snapshot
 
     @property
     def setup(self) -> str | None:
@@ -427,6 +428,11 @@ class Request(Mapping):
     def dictionary_recipients(self) -> tuple[str, ...]:
         """Setup-authorized dictionary upload routes, independent of request storage."""
         return self._dictionary_recipients
+
+    @property
+    def dictionary_snapshot(self):
+        """Captured dictionary snapshot used when resolving this request, if any."""
+        return self._dictionary_snapshot
 
     def __getitem__(self, key):
         return self._values[key]
@@ -477,6 +483,7 @@ class Request(Mapping):
         request = Request.over(self._values, changes, setup=self.setup,
                                dictionary_recipients=self._dictionary_recipients)
         request._dictionary_rules = self._dictionary_rules
+        request._dictionary_snapshot = self._dictionary_snapshot
         return request
 
     @property
@@ -484,9 +491,10 @@ class Request(Mapping):
         """Call-local correction rules, independent of the audio job's identity."""
         return self._dictionary_rules
 
-    def with_dictionary(self, terms, rules):
+    def with_dictionary(self, terms, rules, *, snapshot=None):
         return Request({**self._values, DICTIONARY_TERMS: terms}, setup=self.setup,
-                       dictionary_rules=rules, dictionary_recipients=self._dictionary_recipients)
+                       dictionary_rules=rules, dictionary_recipients=self._dictionary_recipients,
+                       dictionary_snapshot=self._dictionary_snapshot if snapshot is None else snapshot)
 
     def document(self) -> dict:
         """The request as a nested document, which is what is stored and digested."""

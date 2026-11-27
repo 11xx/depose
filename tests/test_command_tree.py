@@ -8,7 +8,7 @@ GROUPS = {
     "dictation": ("start", "stop", "retry", "paste", "list"),
     "evidence": ("verify", "read", "view", "export", "correct", "enrich", "reconcile", "custody"),
     "model": ("list", "show", "compare", "refresh"),
-    "setup": ("list", "show"),
+    "setup": ("list", "show", "policy"),
     "key": ("list", "set", "use"),
     "dictionary": ("list", "add", "remove", "check"),
     "usage": ("--by", "--json"),

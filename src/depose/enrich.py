@@ -17,7 +17,7 @@ from .domain import (ChunkPlan, ContextCurrency, ErrorCode, EvidenceManifest, Ev
                      Reference, ReferenceIntegrity, ResultKind, SampleClock, Sha256, SpeechMap, Status, json_bytes)
 from .evidence import EvidenceWriter, _projection, verify_bundle
 from .everyday import _artifact_bytes, _records
-from .jobs import AttemptOutcome, JobStore
+from .jobs import AttemptOutcome, JobStore, default_job_directory
 from .local.assets import LocalError
 from .local.launch import launch_worker
 from .passes import (PRODUCER, align as align_pass, auxiliary_route, identify_language, inputs,
@@ -88,10 +88,11 @@ def _prior_languages(header, records):
 
 
 def enrich(source, *, align=False, identify_language=False, language=None, route=None, profile=None,
-           projection=None, bundle_dir=None, operation_key=None, wait=True, store=None, policy=None,
-           runner=subprocess_runner, worker=launch_worker, authority=None, source_path=None, custody=None):
+           projection=None, bundle_dir=None, operation_key=None, wait=True, store=None, setup=None, jobs_dir=None,
+           policy=None, runner=subprocess_runner, worker=launch_worker, authority=None, source_path=None, custody=None):
     if store is None:
-        with JobStore() as owned:
+        is_handle = str(source).startswith("job-") and "/" not in str(source)
+        with JobStore(default_job_directory(setup=setup, jobs_dir=jobs_dir), create=not is_handle) as owned:
             return enrich(source, align=align, identify_language=identify_language, language=language, route=route,
                 profile=profile, projection=projection, bundle_dir=bundle_dir, operation_key=operation_key,
                 wait=wait, store=owned, policy=policy, runner=runner, worker=worker, authority=authority,

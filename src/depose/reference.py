@@ -29,8 +29,11 @@ legacy `settings.toml` in that directory, even when `config.toml` also exists.
 Move the legacy configuration to `config.toml` before using default discovery.
 Relative `output.dir` and `state.jobs_dir` values written in a TOML config file
 resolve against that config file's parent directory rather than the process
-working directory. Relative paths supplied through command-line flags, `--set`,
-or a JSON `--request` document resolve against the process working directory.
+working directory. Relative paths supplied through command-line flags (`--output-dir`,
+`--jobs-dir`), `--set`, or a JSON `--request` document resolve against the process
+working directory. Job-handle evidence commands (`evidence view`, `verify`, `read`,
+`correct`, `enrich`, and `custody`) accept `--setup NAME` and `--jobs-dir PATH` to
+select the matching job store without touching the global store.
 `usage.jsonl` and `keys.toml` remain in their global XDG directories unless the
 XDG environment variables are overridden.
 A request document holds its keys as JSON. The setup-only
@@ -139,10 +142,13 @@ model selector. Both protected setups default
 to `receipt`. Set `--retention none` or put `retention = "none"` under
 `[setups.dictation.output]` for write-free dictation. Select `evidence` to keep a job and bundle.
 
-`depose setup show --json` prints the config file path (when no setup name is given),
-the effective request in `request`, and `policy_sha256`. `depose plan --json` emits the
-same `policy_sha256` for the same effective request policy. `policy_sha256` is the
-SHA-256 digest of a canonical `depose-policy/1` JSON document containing `routing`
+`depose setup show [NAME] --json` prints the `ai-transcribe-request/1` request envelope
+(adding `file` when `NAME` is omitted). `depose setup policy [NAME] --json` (also
+accepting `--setup NAME`, defaulting to `cli` like `run` and `plan`) prints a
+source-independent `depose-policy/1` JSON document with `setup`, `policy_sha256`, and the
+canonical `policy` object; without `--json` it prints `policy_sha256`. `depose plan --json`
+emits the same `policy_sha256` for the same effective request policy. `policy_sha256` is
+the SHA-256 digest of the canonical `depose-policy/1` JSON object containing `routing`
 (with canonicalized `routing.for`, `routing.setup_order`, `routing.offline`, and without
 `routing.fixture_sha256`), `layers`, `readings`, `features`, effective per-engine
 `regions`, `audio`, `cloud`, `local`, caller `hints` (`languages`, `keywords`, `prompt`),

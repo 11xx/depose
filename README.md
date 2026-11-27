@@ -213,7 +213,9 @@ document.
 `depose setup show --json` prints the settings file path and resolved
 top-level values under `file` and `request`. It accepts request overrides
 for inspection, including `--max-cost`, region flags and `--set`.
-Pass a setup name to include its values.
+Pass a setup name to print a strict `ai-transcribe-request/1` document.
+`depose setup policy [NAME] --json` prints the source-independent
+`depose-policy/1` document with `policy_sha256` matching `depose plan --json`.
 
 `routing.cloud = false` (`--no-cloud`) leaves no route that sends audio off the
 machine, and `routing.zdr = true` (`--zdr`) leaves only cloud routes with zero
@@ -322,7 +324,7 @@ Use `depose --help` to discover the command tree.
 | `run`, `plan` | Execute a request or inspect its plan without dispatch |
 | `evidence verify/read/view/export/correct/enrich/reconcile/custody` | Read and publish verified evidence and contributions |
 | `model list/show/compare/refresh` | Inspect route eligibility, capabilities and prices |
-| `setup list/show`, `key list/set/use`, `dictionary list/add/remove/check` | Inspect and manage request defaults and local inputs |
+| `setup list/show/policy`, `key list/set/use`, `dictionary list/add/remove/check` | Inspect and manage request defaults, policies and local inputs |
 | `usage` | Report usage by route, model, setup or caller |
 | `doctor` | Report unmigrated legacy directories and pre-transcripts exports read-only |
 | `local runtime`, `local model` | Manage runtime and model manifests |

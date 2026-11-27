@@ -34,6 +34,14 @@ def _delegate(operation, argv):
     return main(argv, prog=prog)
 
 
+def _add_store_selector(parser, *, include_setup=True):
+    if include_setup:
+        parser.add_argument("--setup", metavar="NAME",
+                            help="Named setup whose state.jobs_dir selects the job store")
+    parser.add_argument("--jobs-dir", metavar="PATH",
+                        help="Job-store directory, overriding config and setup state.jobs_dir")
+
+
 def _contribute(operation, argv, prog):
     parser = Parser(prog=prog, description=OPERATIONS[operation])
     parser.add_argument("source", help="Job handle or evidence bundle")
@@ -45,7 +53,9 @@ def _contribute(operation, argv, prog):
         rules = parser.add_mutually_exclusive_group(required=True)
         rules.add_argument("--rules", type=Path, help="ai-transcribe-correction-rules/1 JSON document")
         rules.add_argument("--dictionary", action="store_true", help="Use the personal dictionary")
-        parser.add_argument("--setup", help="Scope for dictionary rules (default: evidence)")
+        parser.add_argument("--setup", metavar="NAME",
+                            help="Named setup for the job store and, with --dictionary, dictionary rules (default: evidence)")
+        _add_store_selector(parser, include_setup=False)
     else:
         parser.add_argument("--source-path", help="Candidate source media; SHA-256 must match acquisition")
         parser.add_argument("--align", action="store_true")
@@ -53,17 +63,17 @@ def _contribute(operation, argv, prog):
         parser.add_argument("--language")
         parser.add_argument("--route")
         parser.add_argument("--profile", choices=("cpu", "cuda"))
+        _add_store_selector(parser)
 
     try:
         with interruptible():
             args = parser.parse_args(argv)
-            common = dict(projection=args.projection, bundle_dir=args.bundle_dir, operation_key=args.operation_key)
+            common = dict(projection=args.projection, bundle_dir=args.bundle_dir, operation_key=args.operation_key,
+                          setup=args.setup, jobs_dir=args.jobs_dir)
             if operation == "correct":
                 from .correct import correct
                 from .dictionary import correction_rules
 
-                if args.setup and not args.dictionary:
-                    raise invalid("setup", "--setup requires --dictionary")
                 rules = correction_rules(args.setup or "evidence") if args.dictionary else args.rules
                 result = correct(args.source, rules, **common)
             else:
@@ -82,19 +92,19 @@ def _contribute(operation, argv, prog):
     return emit_envelope(result, "--json" in argv)
 
 
-def _job_result(job):
-    from .jobs import JobStore
+def _job_result(job, *, setup=None, jobs_dir=None):
+    from .jobs import JobStore, default_job_directory
     from .provider import job_result
 
-    with JobStore(create=False) as store:
+    with JobStore(default_job_directory(setup=setup, jobs_dir=jobs_dir), create=False) as store:
         result = job_result(job, store=store)
     return result
 
 
-def bundle_argument(value):
+def bundle_argument(value, *, setup=None, jobs_dir=None):
     """Resolve a job handle through verified store evidence, or use the supplied path."""
     if value.startswith("job-") and "/" not in value:
-        job = _job_result(value)
+        job = _job_result(value, setup=setup, jobs_dir=jobs_dir)
         digest = (job.data or {}).get("manifest_sha256")
         if not digest:
             if job.problems:
@@ -111,7 +121,7 @@ def _path_parser(commands, operation, help_text):
 
 
 def _bound_bundle(args):
-    bundle, digest = bundle_argument(args.bundle)
+    bundle, digest = bundle_argument(args.bundle, setup=args.setup, jobs_dir=args.jobs_dir)
     if digest is not None and args.manifest_sha256 is not None and digest != args.manifest_sha256:
         raise invalid("manifest_sha256", "Digest does not match the stored job")
     return bundle, digest or args.manifest_sha256
@@ -156,6 +166,7 @@ def main(argv):
     read.add_argument("path", help="Logical bundle-relative member path or manifest.json")
     for command in (verify, view, read):
         command.add_argument("--manifest-sha256", type=_digest, help="Require this logical manifest digest")
+        _add_store_selector(command)
     synthesis = _path_parser(commands, "synthesize", "Publish a supplied external synthesis")
     synthesis.add_argument("--input", type=Path, required=True, help="ai-transcribe-synthesis/1 JSON document")
     synthesis.add_argument("--bundle-dir", type=Path, required=True, help="Separate destination for the contribution")
@@ -165,13 +176,13 @@ def main(argv):
         if args.operation is None:
             parser.print_help()
         elif args.operation == "view" and args.status:
-            from .jobs import JobStore
+            from .jobs import JobStore, default_job_directory
             from .provider import job_status
             from .result import envelope_exit_code
 
             if args.manifest_sha256 is not None:
                 raise invalid("manifest_sha256", "--manifest-sha256 applies to the bundle view")
-            with JobStore(create=False) as store:
+            with JobStore(default_job_directory(setup=args.setup, jobs_dir=args.jobs_dir), create=False) as store:
                 result = job_status(args.bundle, store=store)
             sys.stdout.buffer.write(result.to_bytes())
             return envelope_exit_code(result)

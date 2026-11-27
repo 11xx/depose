@@ -1,7 +1,6 @@
 """Durable provider operations over the transcription evidence pipeline."""
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -42,6 +41,7 @@ from .project import project
 from .provider import ProviderPolicy, _observe, timing_basis, unverifiable_price
 from .feature_requests import required as required_features, supports_request as feature_supported
 from .request import RETENTION, SCHEMA, TABLE, Request, refusal
+from .settings import normalize_path
 from .resolution import RoutePlan, cloud_fallback_allowed, resolve_pass, first_refusal, with_routing_recovery
 from .segment import FixedSegmenter, bound_plan_stage, plan_chunks_stage, segment_audio_stage
 from .stage_tools import invalid, json_object, subprocess_runner
@@ -156,10 +156,13 @@ def admit(request: Request) -> Request:
     if backend == fixture.BACKEND or engine == fixture.BACKEND:
         paths["routing.backend"] = fixture.BACKEND
         paths["routing.fixture_sha256"] = fixture.Script.from_environment(request["routing.fixture_sha256"]).digest
-    for key in ("source.location", "source.info_json", "source.observations", "output.dir", "output.bundle_dir", "state.jobs_dir"):
-        value = request[key]
-        if value is not None and not (key == "source.location" and urlparse(value).scheme in ("http", "https")):
-            paths[key] = os.path.abspath(Path(value).expanduser())
+    try:
+        for key in ("source.location", "source.info_json", "source.observations", "output.dir", "output.bundle_dir", "state.jobs_dir"):
+            value = request[key]
+            if value is not None and not (key == "source.location" and urlparse(value).scheme in ("http", "https")):
+                paths[key] = str(normalize_path(Path(value).expanduser()))
+    except (OSError, RuntimeError) as exc:
+        raise invalid("request", getattr(exc, "strerror", None) or "Could not resolve request path") from exc
     return request.with_values(paths)
 
 
@@ -242,9 +245,9 @@ def _identifier(job_id):
         raise invalid("job_id", "Expected a job handle") from exc
 
 
-def job_status(job_id, *, store: JobStore | None = None):
+def job_status(job_id, *, store: JobStore | None = None, setup: str | None = None, jobs_dir: Path | str | None = None):
     if store is None:
-        with JobStore() as owned:
+        with JobStore(default_job_directory(setup=setup, jobs_dir=jobs_dir), create=False) as owned:
             return job_status(job_id, store=owned)
     snapshot = store.job_status(_identifier(job_id))
     root = next((a for a in reversed(snapshot.attempts) if a.parent_id is None), None)
@@ -257,9 +260,9 @@ def job_status(job_id, *, store: JobStore | None = None):
               "fallbacks": [item.to_dict() for item in snapshot.fallbacks]})
 
 
-def job_result(job_id, *, store: JobStore | None = None):
+def job_result(job_id, *, store: JobStore | None = None, setup: str | None = None, jobs_dir: Path | str | None = None):
     if store is None:
-        with JobStore() as owned:
+        with JobStore(default_job_directory(setup=setup, jobs_dir=jobs_dir), create=False) as owned:
             return job_result(job_id, store=owned)
     envelope = job_status(job_id, store=store)
     directory = Path(envelope.data["bundle_dir"])
@@ -323,12 +326,13 @@ def job_result(job_id, *, store: JobStore | None = None):
                             if contribution and "correction" in contribution.data else {})})
 
 
-def run(job_id, *, store: JobStore | None = None, authority=None, policy: ProviderPolicy | None = None,
+def run(job_id, *, store: JobStore | None = None, setup: str | None = None, jobs_dir: Path | str | None = None,
+        authority=None, policy: ProviderPolicy | None = None,
         runner=subprocess_runner, worker=launch_worker, http_transport=None, region_adapter=None, custodian_runner=None,
         progress=None, _usage=None):
     keys.adopt_environment()
     if store is None:
-        with JobStore() as owned:
+        with JobStore(default_job_directory(setup=setup, jobs_dir=jobs_dir), create=False) as owned:
             return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker,
                        http_transport=http_transport, region_adapter=region_adapter, custodian_runner=custodian_runner,
                        progress=progress, _usage=_usage)

@@ -43,9 +43,16 @@ def _config_args(argv):
         except RuntimeError:
             problem = problem or "--config could not expand the home directory"
             continue
-        if path is not None and os.path.abspath(path) != os.path.abspath(candidate):
-            problem = problem or "Repeated --config options select different paths"
-        elif path is None:
+        if path is not None:
+            from .settings import normalize_path
+
+            try:
+                different = normalize_path(path) != normalize_path(candidate)
+            except (OSError, RuntimeError):
+                different = os.path.abspath(path) != os.path.abspath(candidate)
+            if different:
+                problem = problem or "Repeated --config options select different paths"
+        else:
             path = candidate
     remaining.extend(argv[len(flags):])
     return remaining, path, problem
@@ -58,7 +65,7 @@ def _config_failure(argv, exc):
 
     command, *args = argv
     as_json = "--json" in options(args)
-    if command == "setup" and args[:1] in (["show"], ["list"]):
+    if command == "setup" and args[:1] in (["show"], ["list"], ["policy"]):
         command = f"setup {args[0]}"
     elif command == "model" and args[:1] == ["list"]:
         command = "model list"

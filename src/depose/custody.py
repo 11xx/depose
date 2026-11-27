@@ -398,12 +398,12 @@ def keep_acquired_stage(acquired, *, client, keep, only_hold=False, reason=None)
     return acquired, data, ref
 
 
-def custody_locations(job_id, store=None):
-    from .jobs import JobStore
+def custody_locations(job_id, store=None, *, setup=None, jobs_dir=None):
+    from .jobs import JobStore, default_job_directory
     if store is not None:
         return store.custody_locations(job_id)
     try:
-        with JobStore(create=False) as owned:
+        with JobStore(default_job_directory(setup=setup, jobs_dir=jobs_dir), create=False) as owned:
             return owned.custody_locations(job_id)
     except ProviderFailure:
         return ()
@@ -480,13 +480,18 @@ def valid_attachment(job_id, location):
         return False
 
 
-def unregister_attachment(job_id, bundle_dir, *, confirm=False, store=None):
+def unregister_attachment(job_id, bundle_dir, *, confirm=False, store=None, setup=None, jobs_dir=None):
     from .domain import OpaqueId, ProviderEnvelope, Processing, Status
-    from .jobs import JobStore, custody_path
+    from .jobs import JobStore, custody_path, default_job_directory
 
     identifier = job_id if isinstance(job_id, OpaqueId) else OpaqueId.parse(job_id)
     if store is None:
-        with JobStore() as owned:
+        directory = default_job_directory(setup=setup, jobs_dir=jobs_dir)
+        if not directory.exists() and not directory.is_symlink():
+            spelled, resolved = custody_path(bundle_dir)
+            return ProviderEnvelope("custody unregister", identifier, status=Status(Processing.SUCCEEDED),
+                                    data={"unregistered": 0, "bundle_dir": str(resolved or spelled)})
+        with JobStore(directory, create=False) as owned:
             return unregister_attachment(identifier, bundle_dir, confirm=confirm, store=owned)
     removed = store.unregister_custody(identifier, bundle_dir, confirm=confirm)
     spelled, resolved = custody_path(bundle_dir)
@@ -547,7 +552,8 @@ def satisfied_attachment(directory, manifest, acquisition, locations, *, client,
 
 
 def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, runner=subprocess_runner,
-                   custodian_runner=None, store=None, only_hold=True, keep_source=True, keep_pcm=False):
+                   custodian_runner=None, store=None, setup=None, jobs_dir=None,
+                   only_hold=True, keep_source=True, keep_pcm=False):
     from datetime import datetime, timezone
     import tempfile
     import shutil
@@ -555,11 +561,11 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
     from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderEnvelope, Status, Sha256
     from .everyday import _records
     from .evidence import EvidenceWriter, read_bytes
-    from .jobs import CustodyLocation, JobStore
+    from .jobs import CustodyLocation, JobStore, default_job_directory
     from .stage_tools import import_file, published, record
 
     if store is None:
-        with JobStore() as owned:
+        with JobStore(default_job_directory(setup=setup, jobs_dir=jobs_dir)) as owned:
             return deposit_bundle(source, bundle_dir=bundle_dir, source_path=source_path, custody=custody,
                 runner=runner, custodian_runner=custodian_runner, store=owned, only_hold=only_hold,
                 keep_source=keep_source, keep_pcm=keep_pcm)
@@ -718,14 +724,20 @@ def main(argv, *, prog="depose evidence custody"):
     deposit.add_argument("bundle")
     deposit.add_argument("--bundle-dir", help="Destination for the bundle containing custody evidence")
     deposit.add_argument("--source-path", help="Digest-matching acquired source candidate")
+    deposit.add_argument("--setup", metavar="NAME", help="Named setup whose state.jobs_dir selects the job store")
+    deposit.add_argument("--jobs-dir", metavar="PATH", help="Job-store directory, overriding config and setup state.jobs_dir")
     deposit.add_argument("--json", action="store_true")
     unregister = commands.add_parser("unregister", help="Remove an attachment registration without deleting evidence or holdings")
     unregister.add_argument("job")
     unregister.add_argument("attachment")
     unregister.add_argument("--confirm", action="store_true", help="Confirm unregistering valid held or retained source evidence")
+    unregister.add_argument("--setup", metavar="NAME", help="Named setup whose state.jobs_dir selects the job store")
+    unregister.add_argument("--jobs-dir", metavar="PATH", help="Job-store directory, overriding config and setup state.jobs_dir")
     unregister.add_argument("--json", action="store_true")
     compact = commands.add_parser("compact", help="Discard embedded cloud payload audio from the job store")
     compact.add_argument("--store-dir", type=Path, help="Job-store directory")
+    compact.add_argument("--setup", metavar="NAME", help="Named setup whose state.jobs_dir selects the job store")
+    compact.add_argument("--jobs-dir", metavar="PATH", help="Job-store directory, overriding config and setup state.jobs_dir")
     compact.add_argument("--vacuum", action="store_true", help="Return free database pages to the filesystem")
     compact.add_argument("--json", action="store_true", help="Print the compaction report as JSON")
     operation = "custody unregister" if argv and argv[0] == "unregister" else "custody deposit"
@@ -735,15 +747,21 @@ def main(argv, *, prog="depose evidence custody"):
             parser.print_help()
             return 0
         if args.command == "compact":
-            from .jobs import JobStore
+            from .jobs import JobStore, default_job_directory
 
             operation = "custody compact"
-            with JobStore(args.store_dir, create=False) as store:
+            if args.store_dir is not None and args.jobs_dir is not None:
+                raise invalid("jobs_dir", "Specify either --jobs-dir or --store-dir, not both")
+            directory = default_job_directory(setup=args.setup, jobs_dir=args.jobs_dir or args.store_dir)
+            with JobStore(directory, create=False) as store:
                 report = store.compact_payloads(vacuum=args.vacuum)
             result = ProviderEnvelope(operation, status=Status(Processing.SUCCEEDED), data=report)
         else:
-            result = (unregister_attachment(args.job, args.attachment, confirm=args.confirm) if args.command == "unregister" else
-                  deposit_bundle(args.bundle, bundle_dir=args.bundle_dir, source_path=args.source_path))
+            result = (unregister_attachment(args.job, args.attachment, confirm=args.confirm,
+                                            setup=args.setup, jobs_dir=args.jobs_dir)
+                      if args.command == "unregister" else
+                      deposit_bundle(args.bundle, bundle_dir=args.bundle_dir, source_path=args.source_path,
+                                     setup=args.setup, jobs_dir=args.jobs_dir))
         if result.data and result.data.get("reused"):
             import sys
             print("Source custody already satisfied; reused verified attachment", file=sys.stderr)
