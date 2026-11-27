@@ -65,30 +65,39 @@ def parse(parser: Parser, argv) -> argparse.Namespace:
     return arguments
 
 
-def call_request(arguments: argparse.Namespace, *, default_setup: str, stdin=None) -> Request:
-    """The request a command line resolves to: its document, then its flags, then `--set`, over the setup."""
-    flags = flag_values(arguments)
-    overrides = assignments(arguments.set)
-    document = {}
-    if arguments.request is not None:
-        if arguments.request == "-":
-            if {**flags, **overrides}.get("source.location") == "-":
-                raise _stdin_conflict()
-            text = (stdin or sys.stdin).read()
-        else:
-            try:
-                text = Path(arguments.request).expanduser().read_text("utf-8")
-            except (OSError, UnicodeError) as exc:
-                raise refusal("--request", f"--request: {getattr(exc, 'strerror', None) or type(exc).__name__}") from None
+def _request_document(source: str | None, *, stdin=None, conflict: bool = False) -> dict:
+    if source is None:
+        return {}
+    if source == "-":
+        if conflict:
+            raise _stdin_conflict()
+        text = (stdin or sys.stdin).read()
+    else:
         try:
-            document = flatten(json.loads(text), "request document")
-        except ValueError:
-            raise refusal("--request", "--request: the document does not parse as JSON") from None
+            text = Path(source).expanduser().read_text("utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise refusal("--request", f"--request: {getattr(exc, 'strerror', None) or type(exc).__name__}") from None
+    try:
+        return flatten(json.loads(text), "request document")
+    except ValueError:
+        raise refusal("--request", "--request: the document does not parse as JSON") from None
+
+
+def _merged_call(document: dict, flags: dict, overrides: dict) -> dict:
     call = {**document, **flags, **overrides}
     if "layers" in call:
         call["layers"] = tuple({name: spec for layer in (document, flags, overrides)
                                 for name, spec in layer.get("layers", ())}.items())
-    request = setups.resolve(setup=arguments.setup or default_setup, call=call)
+    return call
+
+
+def call_request(arguments: argparse.Namespace, *, default_setup: str, stdin=None) -> Request:
+    """The request a command line resolves to: its document, then its flags, then `--set`, over the setup."""
+    flags = flag_values(arguments)
+    overrides = assignments(arguments.set)
+    document = _request_document(arguments.request, stdin=stdin,
+                                 conflict={**flags, **overrides}.get("source.location") == "-")
+    request = setups.resolve(setup=arguments.setup or default_setup, call=_merged_call(document, flags, overrides))
     if arguments.request == "-" and request["source.location"] == "-":
         raise _stdin_conflict()
     return request
@@ -198,13 +207,18 @@ def run_command(argv, *, stdin=None, audio=None, prog="depose run", **seams) -> 
 def plan_command(argv, *, stdin=None, audio=None, **seams) -> int:
     """`depose plan [SOURCE|-]`: the routes, passes and estimated cost of the request, with nothing dispatched."""
     def action():
+        from dataclasses import replace
+
         arguments = parse(request_parser("depose plan", "Plan a request and dispatch nothing."), argv)
         from . import engine
         request = call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
-        with scoped(request), spooled_source(request, audio) as source:
-            result = engine.plan(source, **seams)
+        policy_hash = setups.policy_digest(request)
+        try:
+            with scoped(request), spooled_source(request, audio) as source:
+                result = engine.plan(source, **seams)
+        except (ProviderFailure, ValueError, TypeError, OSError) as exc:
+            return replace(call_failure("plan", exc), policy_sha256=policy_hash)
         if request["source.location"] == "-":
-            from dataclasses import replace
             result = replace(result, request_sha256=request.digest())
         return result
     return emit(respond("plan", action), "--json" in options(argv))
@@ -218,7 +232,7 @@ def setup_help() -> str:
                       "the config file's [setups.NAME] is laid over the built-in setup of that name.", CONFIG_HELP])
 
 
-def setup_command(argv) -> int:
+def setup_command(argv, *, stdin=None) -> int:
     """`depose setup`: the group's help when bare, else `list` or `show NAME`."""
     if not argv or argv[0] in ("-h", "--help"):
         print(setup_help())
@@ -235,24 +249,33 @@ def setup_command(argv) -> int:
         show = subcommands.add_parser("show")
         show.add_argument("name", nargs="?")
         show.add_argument("--json", action="store_true")
+        show.add_argument("--request", metavar="FILE|-",
+                          help="Request document, as JSON; `-` reads it from standard input")
         show.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
-        add_flags(show, only={key for key in TABLE if key == "output.retention"
-                             or key.startswith(("routing.", "cloud.", "local.", "regions."))})
+        add_flags(show, only={key for key in TABLE if key in ("output.retention", "layers", "readings")
+                              or key.startswith(("routing.", "cloud.", "local.", "regions.",
+                                                 "features.", "hints.", "audio."))})
         args = parser.parse_args(argv)
         if args.verb == "list":
             names = setups.names()
             print(json.dumps({"setups": [{"name": name, "built_in": name in setups.BUILT_IN} for name in names]},
                              sort_keys=True) if args.json else "\n".join(names))
             return 0
-        request = setups.resolve(setup=args.name, call={**flag_values(args), **assignments(args.set)})
+        flags = flag_values(args)
+        overrides = assignments(args.set)
+        document = _request_document(args.request, stdin=stdin)
+        request = setups.resolve(setup=args.name, call=_merged_call(document, flags, overrides),
+                                 resolve_dictionary=False)
+        policy_hash = setups.policy_digest(request)
         if args.json:
-            document = {"schema": SCHEMA, "request": request.document()}
+            payload = {"schema": SCHEMA, "policy_sha256": str(policy_hash), "request": request.document()}
             if args.name is None:
-                document["file"] = str(config_path()[0])
-            print(json.dumps(document, sort_keys=True, ensure_ascii=False))
+                payload["file"] = str(config_path()[0])
+            print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
         else:
             if args.name is None:
                 print(f"# Config file: {config_path()[0]}")
+            print(f"# Policy SHA-256: {policy_hash}")
             print(request_text(request))
         return 0
 

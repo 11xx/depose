@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 
-COMMANDS = ("run", "plan", "evidence", "model", "setup", "key", "dictionary", "usage", "dictation", "serve", "replay", "local")
+COMMANDS = ("run", "plan", "evidence", "model", "setup", "key", "dictionary", "usage", "doctor", "dictation", "serve", "replay", "local")
 
 
 CONFIG_HELP = "--config PATH selects a TOML config file for this invocation, overriding DEPOSE_CONFIG."
@@ -134,6 +134,9 @@ def _run(command, argv):
     if command == "usage":
         from .usage_report import main as usage_main
         return usage_main(argv[1:])
+    if command == "doctor":
+        from .doctor import main as doctor_main
+        return doctor_main(argv[1:])
     if command == "evidence":
         from .evidence_cli import main as evidence_main
         return evidence_main(argv[1:])

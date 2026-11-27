@@ -7,7 +7,7 @@ import os
 import re
 import secrets
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -186,7 +186,16 @@ def authorize_attempt(attempt, authority):
     return grant
 
 
-def default_job_directory() -> Path:
+def default_job_directory(request: Mapping[str, Any] | None = None) -> Path:
+    """Resolve the active job-store directory from the request, selected config, or XDG state."""
+    if request is not None:
+        configured = request.get("state.jobs_dir")
+    else:
+        from . import settings
+
+        configured = settings.read().values.get("state.jobs_dir")
+    if configured is not None:
+        return Path(os.path.abspath(Path(configured).expanduser()))
     from .xdg import root
 
     return root("STATE") / "jobs"

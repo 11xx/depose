@@ -11,7 +11,7 @@ from . import cloud_candidates
 from . import openrouter
 from .. import _durability as disk
 from ..domain import json_bytes
-from ..jobs import default_job_directory
+from ..xdg import root as xdg_root
 
 _FILE = "openrouter-prices.json"
 
@@ -37,7 +37,7 @@ def _applies(observation, row):
 def effective_rows(rows):
     """Read a complete committed overlay, falling back to dated packaged rows if unavailable."""
     try:
-        root = disk.open_directory(default_job_directory().parent)
+        root = disk.open_directory(xdg_root("STATE"))
         try:
             prices = _read(root)
         finally:
@@ -49,7 +49,7 @@ def effective_rows(rows):
 
 def _merge(observations, baseline):
     """Keep distinct updates and let the later-started read win on overlap."""
-    root = disk.open_directory(default_job_directory().parent, create=True)
+    root = disk.open_directory(xdg_root("STATE"), create=True)
     try:
         fcntl.flock(root, fcntl.LOCK_EX)
         prices = _read(root)

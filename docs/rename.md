@@ -19,7 +19,10 @@ identifiers and Mediahold subjects retain their original identifiers.
    A sibling symlink connecting the two names to one directory is also accepted. Other
    pairs of entries are conflicts, including an empty destination alongside a
    populated old directory. Resolve those conflicts manually before using that
-   root. A lookup never creates, combines or moves directories.
+   root. A lookup never creates, combines or moves directories. Run `depose doctor`
+   (or `depose doctor --json`) for a read-only report of any unmigrated
+   `$XDG_CACHE_HOME/ai-transcribe` directory with contents, conflicting XDG roots,
+   or legacy pre-`transcripts/` exports directly under `$XDG_DATA_HOME/depose/`.
 3. Stop the old dictation socket, its service, and any transcriptions using
    the shared directories before renaming a directory or switching executables.
    If you choose to migrate an old-only directory, rename it within the same

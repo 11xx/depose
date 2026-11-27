@@ -1,6 +1,7 @@
 """Durable provider operations over the transcription evidence pipeline."""
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -27,7 +28,7 @@ from . import keys, layer_plan
 from .cloud import HTTPTransport, cloud_engine, continue_rate_limited, inference_transport
 from .cloud_generation import reconcile_stage, enrich_result, cost_report, prepare_reconciliation
 from .engines import CloudBudget, EngineContext, reporting
-from .jobs import AttemptOutcome, JobStore
+from .jobs import AttemptOutcome, JobStore, default_job_directory
 from .local.admission import admit_gpu
 from .local.assets import LocalError, LocalPaths, canonical_bytes
 from .local.launch import WarmWorker, launch_worker
@@ -155,10 +156,10 @@ def admit(request: Request) -> Request:
     if backend == fixture.BACKEND or engine == fixture.BACKEND:
         paths["routing.backend"] = fixture.BACKEND
         paths["routing.fixture_sha256"] = fixture.Script.from_environment(request["routing.fixture_sha256"]).digest
-    for key in ("source.location", "source.info_json", "source.observations", "output.dir", "output.bundle_dir"):
+    for key in ("source.location", "source.info_json", "source.observations", "output.dir", "output.bundle_dir", "state.jobs_dir"):
         value = request[key]
         if value is not None and not (key == "source.location" and urlparse(value).scheme in ("http", "https")):
-            paths[key] = str(Path(value).expanduser().absolute())
+            paths[key] = os.path.abspath(Path(value).expanduser())
     return request.with_values(paths)
 
 
@@ -215,7 +216,7 @@ def submit(request: Request, *, bundle_dir=None, operation_key=None, store: JobS
     if bundle_dir is None:
         raise refusal("output.bundle_dir", "output.bundle_dir: a job needs a directory for its bundle")
     if store is None:
-        with JobStore() as owned:
+        with JobStore(default_job_directory(request)) as owned:
             return submit(request, bundle_dir=bundle_dir, operation_key=operation_key, store=owned)
     receipt = submit_job(store, request, bundle_dir, operation_key)
     return ProviderEnvelope("submit", receipt.job_id, receipt, store.job_status(receipt.job_id).status,
@@ -416,7 +417,7 @@ def _provide(request, wait, bundle_dir, operation_key, store, call, options):
     if request[RETENTION] != "evidence":
         raise refusal(RETENTION, "output.retention must be evidence for provide; use run")
     if store is None:
-        with JobStore() as owned:
+        with JobStore(default_job_directory(request)) as owned:
             return _provide(request, wait, bundle_dir, operation_key, owned, call, options)
     submitted = submit(request, bundle_dir=bundle_dir, operation_key=operation_key, store=store)
     result = run(submitted.job_id, store=store, _usage=call, **options) if wait else submitted

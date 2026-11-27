@@ -7,7 +7,7 @@ from fractions import Fraction
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import catalog, everyday
+from . import catalog, everyday, setups
 from .acquire import probe_media_stage
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status, cost_upper_bound
 from .evidence import _projection
@@ -212,6 +212,7 @@ def plan(request: Request, *, policy: ProviderPolicy | None = None, runner=None)
 
 def _plan(request, policy, runner):
     request = admit(request)
+    policy_hash = setups.policy_digest(request)
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"], catalog_view=policy.catalog_view or catalog.read_view())
     facts = None
@@ -234,7 +235,7 @@ def _plan(request, policy, runner):
             "refused" if any(p.code in REFUSALS for p in decision.problems) else "unavailable")
         return Result("plan", status, route=decision.passes[0].route if plans else None,
                       problems=decision.problems, request_sha256=request.digest(),
-                      cost=Cost(decision.estimated_usd), plan=document)
+                      policy_sha256=policy_hash, cost=Cost(decision.estimated_usd), plan=document)
     plans, problems = [], []
     charged_routes = {}
     original = False
@@ -267,7 +268,8 @@ def _plan(request, policy, runner):
         planned = False
     first = document["passes"][0]["routes"] if plans else ()
     status = "refused" if any(problem.code in REFUSALS for problem in problems) else "planned" if planned else "unavailable"
-    return Result("plan", status, route=first[0]["route"] if first else None, problems=tuple(problems), request_sha256=request.digest(),
+    return Result("plan", status, route=first[0]["route"] if first else None, problems=tuple(problems),
+                  request_sha256=request.digest(), policy_sha256=policy_hash,
                   cost=Cost(total), plan=document)
 
 

@@ -32,7 +32,7 @@ from .result import Cost, Result
 from .engines import reporting
 from .evidence import _artifact_path, _verify
 from .inputs import _safe_name, inspect_source, offline_source_id, output_directory
-from .jobs import JobStore
+from .jobs import JobStore, default_job_directory
 from .local.launch import launch_worker
 from .provider import ProviderPolicy, job_result, run as run_job
 from .stage_tools import invalid, observe, subprocess_runner
@@ -42,7 +42,7 @@ CURRENT = "current.json"
 EXPORTS = "exports.json"
 # Groups that say where a run writes and what it keeps of the source. A finished job is reused across
 # them, across the retained reference audio, and across how cloud requests are retried and paced.
-_UNSIGNED = ("output", "custody")
+_UNSIGNED = ("output", "custody", "state")
 
 
 @dataclass(frozen=True)
@@ -66,7 +66,7 @@ class Outcome:
 def _signature_fields(request):
     document = request.identity_document()
     for group in _UNSIGNED:
-        del document[group]
+        document.pop(group, None)
     del document["evidence"]["reference_pcm"]
     for name in cloud_retry.OPTIONS:
         del document["cloud"][name]
@@ -759,7 +759,7 @@ def _transcribe(request, call, store, policy, runner, worker, http_transport):
                                                                  request.dictionary_rules, store))
 
     if store is None:
-        with JobStore() as owned:
+        with JobStore(default_job_directory(request)) as owned:
             return transcribe_in(owned)
     return transcribe_in(store)
 

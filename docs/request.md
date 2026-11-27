@@ -19,9 +19,17 @@ nonempty `DEPOSE_CONFIG`, then `config.toml` in the Depose XDG config directory.
 An explicitly selected file must be readable. Default discovery refuses a
 legacy `settings.toml` in that directory, even when `config.toml` also exists.
 Move the legacy configuration to `config.toml` before using default discovery.
+Relative `output.dir` and `state.jobs_dir` values written in a TOML config file
+resolve against that config file's parent directory rather than the process
+working directory. Relative paths supplied through command-line flags, `--set`,
+or a JSON `--request` document resolve against the process working directory.
+`usage.jsonl` and `keys.toml` remain in their global XDG directories unless the
+XDG environment variables are overridden.
 A request document holds its keys as JSON. The setup-only
 `[setups.NAME.dictionary]` table authorizes recipients as described in the
-[personal dictionary guide](personal-dictionary.md).
+[personal dictionary guide](personal-dictionary.md). Set `hints.dictionary = false`
+(`--no-dictionary`) to disable personal dictionary rules and upload hints for a
+config, setup, or call.
 `hints.dictionary_terms` is resolved for storage and dispatch when a new call
 names a source. A key outside the request and settings schemas is refused with exit 2.
 A layer that sets a common `regions` field replaces what an earlier layer set for one
@@ -30,8 +38,8 @@ The [local dictation service](dictation-service.md) reads its spending limits fr
 `[service]` in settings and its optional worker expiry from `[setups.NAME.service]`.
 
 A bundle keeps the resolved fields as its `request` record, and a job runs the request it was
-submitted with. Stored requests may omit the default `output.retention = evidence` and an
-unset `output.caller_tag`.
+submitted with. Stored requests may omit the default `output.retention = evidence`, an
+unset `output.caller_tag`, an unset `state.jobs_dir`, and the default `hints.dictionary = true`.
 
 ## Retention
 
@@ -129,8 +137,19 @@ model selector. Both protected setups default
 to `receipt`. Set `--retention none` or put `retention = "none"` under
 `[setups.dictation.output]` for write-free dictation. Select `evidence` to keep a job and bundle.
 
-`depose setup show --json` prints the config file path and the effective request in
-`file` and `request` when no setup name is given. Use `--set` for retry and pacing overrides.
+`depose setup show --json` prints the config file path (when no setup name is given),
+the effective request in `request`, and `policy_sha256`. `depose plan --json` emits the
+same `policy_sha256` for the same effective request policy. `policy_sha256` is the
+SHA-256 digest of a canonical `depose-policy/1` JSON document containing `routing`
+(with canonicalized `routing.for`, `routing.setup_order`, `routing.offline`, and without
+`routing.fixture_sha256`), `layers`, `readings`, `features`, effective per-engine
+`regions`, `audio`, `cloud`, `local`, caller `hints` (`languages`, `keywords`, `prompt`),
+and a content-free `dictionary` fingerprint (`enabled: false` when disabled, or
+`enabled: true` with `rules_sha256` and `terms_sha256` of applicable rules and upload
+terms without exposing raw terms). `source.*`, `output.*`, `state.*`, `evidence.*`,
+`custody.*`, and realized route or runtime availability are excluded so `policy_sha256`
+is computable before acquisition and independent of source or storage paths. Use `--set`
+for retry and pacing overrides.
 
 ## Fields
 
@@ -171,6 +190,12 @@ a list as `KEY=a,b`.
 | `output.force` | true or false | false | `--force`, `--no-force` | Start a separate job in the transcript directory and keep prior evidence and exports |
 | `output.primary` | true or false | false | `--primary`, `--no-primary` | Make this run's primary pass the transcript directory's transcript.md, segments.jsonl and reports |
 | `output.operation_key` | text | unset | `--operation-key` | Name under which a bundle written to output.bundle_dir is submitted once; the same name with the same request returns the same job |
+
+### `state`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `state.jobs_dir` | text | unset |  | Directory that holds the durable job store; unset, the jobs folder of the state directory |
 
 ### `evidence`
 
@@ -215,6 +240,7 @@ a list as `KEY=a,b`.
 |---|---|---|---|---|
 | `hints.languages` | a list of text | none | `--language` | Languages spoken in the audio, as codes a route accepts |
 | `hints.keywords` | a list of text | none | `--keyword` | Terms the audio is expected to contain |
+| `hints.dictionary` | true or false | true | `--dictionary`, `--no-dictionary` | Apply personal dictionary vocabulary hints and local corrections |
 | `hints.dictionary_terms` | an object mapping exact routes to lists of terms | none |  | Personal terms resolved for exact recipients by the setup |
 | `hints.prompt` | text | unset | `--prompt` | Free text describing the audio to a route that takes a prompt |
 

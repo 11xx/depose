@@ -23,7 +23,8 @@ LAYERS = ("text", "segments", "words", "speakers", "confidence", "events", "lang
 DICTIONARY_TERMS = "hints.dictionary_terms"
 PLANNING_FIELDS = {"layers": (), "readings": None,
                    "source.observations": None, "source.observations_sha256": None,
-                   "routing.fixture_sha256": None, "routing.setup_order": None, DICTIONARY_TERMS: ()}
+                   "routing.fixture_sha256": None, "routing.setup_order": None,
+                   "state.jobs_dir": None, "hints.dictionary": True, DICTIONARY_TERMS: ()}
 
 
 def layer_specs(value):
@@ -207,7 +208,8 @@ RETENTION = "output.retention"
 CALLER_TAG = "output.caller_tag"
 EVIDENCE_OPTIONS = {
     "output.dir": None, "output.bundle_dir": None, "output.force": False, "output.primary": False,
-    "output.operation_key": None, "evidence.requests": "digest", "evidence.reference_pcm": False,
+    "output.operation_key": None, "state.jobs_dir": None,
+    "evidence.requests": "digest", "evidence.reference_pcm": False,
     "custody.retain_source": False, "custody.hold_only": False,
     "custody.custodian": None, "custody.root": None, "custody.archive_id": None,
 }
@@ -241,6 +243,9 @@ FIELDS: tuple[Field, ...] = (
           "segments.jsonl and reports", flag="--primary"),
     Field("output.operation_key", "text", None, "Name under which a bundle written to output.bundle_dir is submitted "
           "once; the same name with the same request returns the same job", flag="--operation-key"),
+
+    Field("state.jobs_dir", "text", None, "Directory that holds the durable job store; unset, the jobs folder of the "
+          "state directory"),
 
     Field("evidence.requests", "choice", "digest", "What a bundle keeps of each cloud request: its digest and recipe, "
           "or the full body with the uploaded audio", choices=("digest", "full"), flag="--request-retention"),
@@ -285,6 +290,8 @@ FIELDS: tuple[Field, ...] = (
 
     Field("hints.languages", "list", (), "Languages spoken in the audio, as codes a route accepts", flag="--language"),
     Field("hints.keywords", "list", (), "Terms the audio is expected to contain", flag="--keyword"),
+    Field("hints.dictionary", "boolean", True, "Apply personal dictionary vocabulary hints and local corrections",
+          flag="--dictionary"),
     Field(DICTIONARY_TERMS, "route-terms", (), "Personal terms resolved for exact recipients by the setup"),
     Field("hints.prompt", "text", None, "Free text describing the audio to a route that takes a prompt", flag="--prompt"),
 
@@ -396,9 +403,10 @@ def assignments(items, where="--set") -> dict:
 
 class Request(Mapping):
     """Every field of the table with its value, and nothing about where a value came from."""
-    __slots__ = ("_values", "_setup", "_dictionary_rules")
+    __slots__ = ("_values", "_setup", "_dictionary_rules", "_dictionary_recipients")
 
-    def __init__(self, values: Mapping, *, setup: str | None = None, dictionary_rules=None):
+    def __init__(self, values: Mapping, *, setup: str | None = None, dictionary_rules=None,
+                 dictionary_recipients: tuple[str, ...] = ()):
         if values.keys() != TABLE.keys():
             missing = sorted(TABLE.keys() - values.keys())
             raise refusal("request", f"request: incomplete, without {missing[0]}" if missing
@@ -409,10 +417,16 @@ class Request(Mapping):
         _check(self._values)
         self._setup = setup
         self._dictionary_rules = dictionary_rules
+        self._dictionary_recipients = tuple(dictionary_recipients)
 
     @property
     def setup(self) -> str | None:
         return self._setup
+
+    @property
+    def dictionary_recipients(self) -> tuple[str, ...]:
+        """Setup-authorized dictionary upload routes, independent of request storage."""
+        return self._dictionary_recipients
 
     def __getitem__(self, key):
         return self._values[key]
@@ -434,7 +448,8 @@ class Request(Mapping):
         return f"Request({changed})"
 
     @classmethod
-    def over(cls, *layers: Mapping, setup: str | None = None) -> Request:
+    def over(cls, *layers: Mapping, setup: str | None = None,
+             dictionary_recipients: tuple[str, ...] = ()) -> Request:
         """The table's defaults with each layer of fields laid over the one before.
 
         A layer that sets a common region field replaces what an earlier layer set for one engine.
@@ -453,13 +468,14 @@ class Request(Mapping):
                     for engine in REGION_ENGINES:
                         if f"regions.{engine}.{name}" not in layer:
                             values[f"regions.{engine}.{name}"] = None
-        return cls(values, setup=setup)
+        return cls(values, setup=setup, dictionary_recipients=dictionary_recipients)
 
     def with_values(self, changes: Mapping) -> Request:
         """This request with `changes` laid over it as one more layer."""
         if {"routing.preset", "routing.sort"} & changes.keys() and "routing.setup_order" not in changes:
             changes = {"routing.setup_order": None, **changes}
-        request = Request.over(self._values, changes, setup=self.setup)
+        request = Request.over(self._values, changes, setup=self.setup,
+                               dictionary_recipients=self._dictionary_recipients)
         request._dictionary_rules = self._dictionary_rules
         return request
 
@@ -469,7 +485,8 @@ class Request(Mapping):
         return self._dictionary_rules
 
     def with_dictionary(self, terms, rules):
-        return Request({**self._values, DICTIONARY_TERMS: terms}, setup=self.setup, dictionary_rules=rules)
+        return Request({**self._values, DICTIONARY_TERMS: terms}, setup=self.setup,
+                       dictionary_rules=rules, dictionary_recipients=self._dictionary_recipients)
 
     def document(self) -> dict:
         """The request as a nested document, which is what is stored and digested."""
@@ -506,6 +523,8 @@ class Request(Mapping):
                 group, separator, name = key.partition(".")
                 if separator:
                     document[group].pop(name, None)
+                    if not document[group]:
+                        del document[group]
                 else:
                     del document[key]
         return document
@@ -521,6 +540,11 @@ class Request(Mapping):
 
     def digest(self) -> Sha256:
         return Sha256.of(json_bytes(self.identity_document()))
+
+    def policy_digest(self) -> Sha256:
+        """Source- and path-independent digest of the effective inference policy."""
+        from .setups import policy_digest
+        return policy_digest(self)
 
     def region_policy(self, engine: str) -> dict:
         """The region fields as they apply to one engine's routes."""

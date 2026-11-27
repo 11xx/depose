@@ -81,6 +81,7 @@ class Result(Wire):
     problems: tuple[Problem, ...] = ()
     bundle: Bundle | None = None
     request_sha256: Sha256 | None = None
+    policy_sha256: Sha256 | None = absent_when_none()
     plan: dict[str, Any] | None = None
     schema: Literal["ai-transcribe-result/1"] = SCHEMA
     segments: tuple[Segment, ...] | None = None

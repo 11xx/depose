@@ -13,6 +13,24 @@ from pathlib import Path
 
 _CONFIG_OVERRIDE: ContextVar[Path | None] = ContextVar("depose_config", default=None)
 _PLAIN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
+CONFIG_RELATIVE_PATHS = ("output.dir", "state.jobs_dir")
+
+
+def _resolve_config_paths(values: dict, config_dir: Path) -> dict:
+    """Resolve relative config-file paths against the config file's parent directory."""
+    from .request import refusal
+
+    resolved = dict(values)
+    for key in CONFIG_RELATIVE_PATHS:
+        raw = resolved.get(key)
+        if raw is None:
+            continue
+        try:
+            expanded = Path(raw).expanduser()
+        except RuntimeError:
+            raise refusal(key, f"{key}: could not expand the home directory") from None
+        resolved[key] = os.path.abspath(expanded if expanded.is_absolute() else config_dir / expanded)
+    return resolved
 
 
 def shown_name(name) -> str:
@@ -140,6 +158,7 @@ def read(path: Path | None = None) -> Settings:
     named = document.pop("setups", {})
     if not isinstance(named, dict):
         raise refusal("setups", f"{path}: setups: expected a table of named setups")
+    config_dir = Path(os.path.abspath(path)).parent
     setups, allowed, warm_seconds = {}, {}, {}
     for name, fields in named.items():
         if shown_name(name) != name:
@@ -160,7 +179,7 @@ def read(path: Path | None = None) -> Settings:
             if type(seconds) is not int or not 0 <= seconds <= 3600:
                 raise refusal("service.warm_seconds", "Setup service.warm_seconds must be an integer from 0 to 3600")
             warm_seconds[name] = seconds
-        setups[name] = flatten(fields, f"{path}: [setups.{name}]")
-    return Settings(flatten(document, str(path)), setups, dictionary_recipients=allowed,
-                    warm_seconds=warm_seconds, service_limits=limits,
+        setups[name] = _resolve_config_paths(flatten(fields, f"{path}: [setups.{name}]"), config_dir)
+    return Settings(_resolve_config_paths(flatten(document, str(path)), config_dir), setups,
+                    dictionary_recipients=allowed, warm_seconds=warm_seconds, service_limits=limits,
                     keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste)

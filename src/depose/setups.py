@@ -4,7 +4,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import settings as settings_file
-from .request import DICTIONARY_TERMS, EVIDENCE_OPTIONS, RETENTION, Request, TABLE, refusal
+from .domain import Sha256, json_bytes
+from .request import DICTIONARY_TERMS, EVIDENCE_OPTIONS, REGION_ENGINES, RETENTION, Request, TABLE, refusal
+
+POLICY_SCHEMA = "depose-policy/1"
 
 # A setup is request fields and nothing else. The settings file's `[setups.NAME]` is laid over
 # the built-in setup of the same name, and may define a setup of its own.
@@ -24,7 +27,8 @@ SUMMARIES = {
 DEFAULT = "cli"
 
 
-def resolve(*, setup: str | None = None, call: Mapping | None = None, settings=None) -> Request:
+def resolve(*, setup: str | None = None, call: Mapping | None = None, settings=None,
+            resolve_dictionary: bool = True) -> Request:
     """The whole request: each layer of fields laid over the one before.
 
     The table's defaults, the settings file's top level, the built-in setup named, the settings
@@ -46,11 +50,57 @@ def resolve(*, setup: str | None = None, call: Mapping | None = None, settings=N
         layers[0] = {key: value for key, value in settings.values.items() if key not in EVIDENCE_OPTIONS}
     if any(layer.get(DICTIONARY_TERMS) for layer in layers):
         raise refusal(DICTIONARY_TERMS, "Personal terms are resolved from the dictionary and the named setup")
-    request = Request.over(*layers, setup=setup)
-    if request["source.location"] is not None:
+    allowed = settings.dictionary_recipients.get(setup, ()) if setup is not None else ()
+    request = Request.over(*layers, setup=setup, dictionary_recipients=allowed)
+    if resolve_dictionary and request["source.location"] is not None:
         from .dictionary import resolve as personal_dictionary
-        return personal_dictionary(request, settings.dictionary_recipients.get(setup, ()))
+        return personal_dictionary(request, allowed)
     return request
+
+
+def policy_document(request: Request) -> dict:
+    """Canonical source- and path-independent effective policy hashed into `policy_sha256`.
+
+    Includes effective routing (with canonical use-case designation and `routing.setup_order`),
+    offline/cloud/ZDR controls, spending and pricing ceilings, requested features, layers,
+    readings, per-engine region policies, chunk width, caller hints, and a content-free
+    digest of applicable dictionary rules and upload terms (or an explicit disabled marker).
+    Excludes `source.*`, `output.*`, `state.*`, `evidence.*`, `custody.*`,
+    `routing.fixture_sha256`, and realized runtime or route availability.
+    """
+    from . import catalog
+    from .adapters import fixture
+    from .dictionary import policy_fingerprint
+
+    document = request.document()
+    routing = {key: value for key, value in document["routing"].items() if key != "fixture_sha256"}
+    if routing["for"] is not None:
+        routing["for"] = catalog.presets.canonical_use_case(routing["for"])
+    if routing["model"] == fixture.ROUTE:
+        routing["backend"] = fixture.BACKEND
+    hints = {
+        "languages": document["hints"]["languages"],
+        "keywords": document["hints"]["keywords"],
+        "prompt": document["hints"]["prompt"],
+    }
+    return {
+        "schema": POLICY_SCHEMA,
+        "routing": routing,
+        "layers": document["layers"],
+        "readings": document["readings"],
+        "features": document["features"],
+        "regions": {engine: request.region_policy(engine) for engine in REGION_ENGINES},
+        "audio": document["audio"],
+        "cloud": document["cloud"],
+        "local": document["local"],
+        "hints": hints,
+        "dictionary": policy_fingerprint(request),
+    }
+
+
+def policy_digest(request: Request) -> Sha256:
+    """Deterministic versioned SHA-256 digest of the effective transcription policy."""
+    return Sha256.of(json_bytes(policy_document(request)))
 
 
 def names(settings=None) -> tuple[str, ...]:

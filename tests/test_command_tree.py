@@ -25,7 +25,7 @@ def test_group_help_discovery_and_no_settings_reads(monkeypatch, capsys):
     assert cli.main([]) == 0
     root = capsys.readouterr()
     advertised = " ".join(root.out.split()).split("Commands: ", 1)[1].split(".", 1)[0].split(", ")
-    assert set(advertised) == set(GROUPS) | {"run", "plan", "serve", "replay"}
+    assert set(advertised) == set(GROUPS) | {"run", "plan", "serve", "replay", "doctor"}
     for name, verbs in GROUPS.items():
         assert cli.main([name]) == 0
         shown = capsys.readouterr()

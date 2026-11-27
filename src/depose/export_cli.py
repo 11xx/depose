@@ -30,9 +30,11 @@ def main(argv, *, prog="depose evidence export"):
         if args.format is None:
             if args.output or args.compare or args.projection or args.json:
                 raise invalid("arguments", "Conversion needs --format and --output")
+            from . import settings
             from .everyday import render_only, transcripts_directory
 
-            return render_only(source, output_dir=flags.get("output.dir") or transcripts_directory(),
+            output_dir = flags.get("output.dir") or settings.read().values.get("output.dir") or transcripts_directory()
+            return render_only(source, output_dir=output_dir,
                                info_json=flags.get("source.info_json"), promote=flags.get("output.primary", False))
         if args.output is None or not source or set(flags) != {"source.location"}:
             raise invalid("arguments", "Conversion needs a bundle and --output")

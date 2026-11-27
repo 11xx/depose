@@ -208,18 +208,21 @@ def _rules(entries):
                            tokenizer=LITERAL_TOKENIZER, unicode_policy=LITERAL_UNICODE_POLICY)
 
 
-def _possible_recipients(request, allowed):
+def _possible_recipients(request, allowed, *, ignore_source_observations: bool = False):
     """An explicit single-reading plan has a fixed primary and fixed additional routes."""
     from . import catalog, layer_plan
     from .surface import named_route, route_selector
 
-    if layer_plan.enabled(request) or not (request["routing.model"] or request["routing.for"]):
+    layered = (bool(request["layers"]) or request["readings"] is not None
+               if ignore_source_observations else layer_plan.enabled(request))
+    if layered or not (request["routing.model"] or request["routing.for"]):
         return allowed
     try:
         engine, model, _ = named_route(request)
-        selected = {f"{engine}:{model}"}
+        selected = {f"{engine}:{model}"} if engine is not None else set()
         if request["routing.for"]:
-            selected.add(catalog.use_case_route(request["routing.for"]))
+            use_case = catalog.presets.canonical_use_case(request["routing.for"])
+            selected.add(catalog.use_case_route(use_case))
         for selector in request["routing.also"]:
             engine, model, _ = route_selector(selector)
             selected.add(f"{engine}:{model}")
@@ -228,15 +231,14 @@ def _possible_recipients(request, allowed):
     return tuple(route for route in allowed if route in selected)
 
 
-def resolve(request, allowed):
-    entries = read().for_setup(request.setup)
-    rules = _rules(entries)
+def _resolved_terms(request, entries, allowed, *, view=None, ignore_source_observations: bool = False):
     terms = {}
     if allowed and entries and request["routing.cloud"] and not request["routing.offline"]:
         from . import catalog
-        view = catalog.read_view()
+
+        view = catalog.read_view() if view is None else view
         languages = tuple(lang.lower() for lang in request["hints.languages"])
-        for route in _possible_recipients(request, allowed):
+        for route in _possible_recipients(request, allowed, ignore_source_observations=ignore_source_observations):
             candidate = view.candidate(*route.split(":", 1))
             if not control(candidate) or request["routing.zdr"] and candidate.zdr is not True:
                 continue
@@ -244,8 +246,41 @@ def resolve(request, allowed):
                         and (entry.language is None or languages == (entry.language,))]
             if eligible:
                 explicit = request["hints.keywords"]
-                terms[route] = [term for term in eligible if term not in explicit]
+                filtered = [term for term in eligible if term not in explicit]
+                if filtered:
+                    terms[route] = filtered
+    return route_terms(terms)
+
+
+def resolve(request, allowed):
+    if not request["hints.dictionary"]:
+        return request.with_dictionary((), None)
+    entries = read().for_setup(request.setup)
+    rules = _rules(entries)
+    terms = _resolved_terms(request, entries, allowed)
     return request.with_dictionary(terms, rules if rules.rules else None)
+
+
+def policy_fingerprint(request, allowed=None) -> dict:
+    """Content-free digest of applicable dictionary rules and upload terms, or disabled marker."""
+    if not request["hints.dictionary"]:
+        return {"enabled": False}
+    from . import catalog
+
+    recipients_allowed = request.dictionary_recipients if allowed is None else allowed
+    entries = tuple(sorted(read().for_setup(request.setup), key=lambda entry: entry.term))
+    rules = _rules(entries)
+    terms = _resolved_terms(
+        request,
+        entries,
+        recipients_allowed,
+        view=catalog.CatalogView(catalog.cloud_candidates()),
+        ignore_source_observations=True,
+    )
+    rules_sha256 = str(Sha256.of(rules.to_bytes())) if rules.rules else None
+    terms_sha256 = (str(Sha256.of(json_bytes({route: list(items) for route, items in terms})))
+                    if terms else None)
+    return {"enabled": True, "rules_sha256": rules_sha256, "terms_sha256": terms_sha256}
 
 
 def _terms(candidate, request):
