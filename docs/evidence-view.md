@@ -51,9 +51,13 @@ references with a `path` identify records available through `read`.
   metadata can be supplier-asserted. A null `member` means there are no
   matching inventoried bytes for that observation. It can still have a
   recorded digest. A member must match the recorded path, digest and any
-  required length in its summary group. Consumers can check the video ID, format, info digest and
-  input audio digest against their own acquisition, and require a native
-  Opus member with the same audio digest when appropriate.
+  required length in its summary group. With `evidence.retained_audio = true`
+  and `custody.retain_source = false`, `retained_audio.member` exposes the
+  verified prepared Opus member while derived inputs leave
+  `acquisition.media.member` null and omit `acquired-media`. Consumers can check
+  the video ID, format, info digest and input audio digest against their own
+  acquisition, and require a native or derived Opus member with verified digests
+  when appropriate.
 - `readings` lists every inventoried transcript projection in manifest order.
   Each has its own ID, member, subject, clock, producer, utterances, review
   flags and coverage. An utterance keeps its source-time seconds, timing

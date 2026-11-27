@@ -26,7 +26,8 @@ PLANNING_FIELDS = {"layers": (), "readings": None,
                    "source.hold": None,
                    "source.observations": None, "source.observations_sha256": None,
                    "routing.fixture_sha256": None, "routing.setup_order": None,
-                   "state.jobs_dir": None, "hints.dictionary": True, DICTIONARY_TERMS: ()}
+                   "state.jobs_dir": None, "hints.dictionary": True, DICTIONARY_TERMS: (),
+                   "evidence.retained_audio": False}
 
 
 def hold_spec(value):
@@ -254,6 +255,7 @@ EVIDENCE_OPTIONS = {
     "output.dir": None, "output.bundle_dir": None, "output.force": False, "output.primary": False,
     "output.operation_key": None, "state.jobs_dir": None,
     "evidence.requests": "digest", "evidence.reference_pcm": False,
+    "evidence.retained_audio": False,
     "custody.retain_source": False, "custody.hold_only": False,
     "custody.custodian": None, "custody.root": None, "custody.archive_id": None,
 }
@@ -296,6 +298,8 @@ FIELDS: tuple[Field, ...] = (
     Field("evidence.requests", "choice", "digest", "What a bundle keeps of each cloud request: its digest and recipe, "
           "or the full body with the uploaded audio", choices=("digest", "full"), flag="--request-retention"),
     Field("evidence.reference_pcm", "boolean", False, "Keep the reference PCM beside the evidence", flag="--keep-temp-media"),
+    Field("evidence.retained_audio", "boolean", False, "Keep the prepared Opus audio in the evidence bundle, "
+          "independently of source custody", flag="--keep-prepared-audio"),
 
     Field("custody.retain_source", "boolean", False, "Keep the source: in the hold when one is configured, in the "
           "bundle otherwise", flag="--keep-source"),

@@ -663,6 +663,8 @@ def test_request_boundaries_require_paired_identities_and_reject_only_conflictin
         ({"features.text_policy": "clean", "features.sound_events": "prefer"}, "features.sound_events"),
         ({"output.operation_key": "synthetic-key"}, "output.operation_key"),
         ({"output.retention": "receipt", "evidence.reference_pcm": True}, "evidence.reference_pcm"),
+        ({"output.retention": "receipt", "evidence.retained_audio": True}, "evidence.retained_audio"),
+        ({"output.retention": "none", "evidence.retained_audio": True}, "evidence.retained_audio"),
         ({"output.bundle_dir": str(tmp_path / "output"), "output.force": True}, "output.force"),
         ({"output.bundle_dir": str(tmp_path / "output"), "output.primary": True}, "output.primary"),
     )

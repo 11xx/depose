@@ -417,11 +417,15 @@ transcode at 64 kbps. The prepared identity, reference PCM digest and source
 clock bind every pass. Media is disposable by default. `--keep-source` keeps
 the acquired source in an available configured hold, with bundle retention as
 fallback, and preserves derived prepared Opus. `--keep-source-in-hold` requires
-an available hold before acquisition. `--keep-temp-media` retains reference PCM
-independently. `[custody].retain_source = true` in the settings file keeps the source on every call;
+an available hold before acquisition. `--keep-prepared-audio`
+(`evidence.retained_audio = true`) retains the prepared Opus member in the
+bundle without copying raw source media or requesting source custody.
+`--keep-temp-media` retains reference PCM independently. `[custody].retain_source = true` in the settings file keeps the source on every call;
 `--no-keep-source` unsets it for one. A job runs under the keep fields of its request.
-Changes to keep choices reuse an existing transcript and perform only explicit
-custody work; they do not submit another inference request.
+Changes to source custody or reference PCM choices reuse an existing transcript
+and perform only explicit custody work without submitting another inference
+request; changing `evidence.retained_audio` starts a separate job so the bundle
+closure carries the requested prepared audio.
 `custody deposit BUNDLE` publishes thin evidence registered against the job,
 so `enrich JOB_ID` discovers it without copying the original media.
 HTTP responses and audio-free request recipes remain evidence.

@@ -202,7 +202,7 @@ def test_modern_directory_reuses_pre_layer_signature(context, tmp_path):
     index_path = initial.transcript.parent / everyday.CURRENT
     index = json.loads(index_path.read_bytes())
     old = initial.request.document()
-    del old["output"], old["custody"], old["state"], old["evidence"]["reference_pcm"], old["hints"]["dictionary"]
+    del old["output"], old["custody"], old["state"], old["evidence"]["reference_pcm"], old["evidence"]["retained_audio"], old["hints"]["dictionary"]
     del old["layers"], old["readings"], old["source"]["observations"], old["source"]["observations_sha256"]
     del old["routing"]["setup_order"]
     for key in everyday.cloud_retry.OPTIONS:

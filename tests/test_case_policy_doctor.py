@@ -259,6 +259,7 @@ def test_policy_sha256_invariance_and_setup_plan_agreement(tmp_path, policy, mon
             "--caller-tag", "ytev",
             "--request-retention", "full",
             "--keep-temp-media",
+            "--keep-prepared-audio",
             "--keep-source",
             "--jobs-dir", str(tmp_path / "alt-jobs"),
         ])

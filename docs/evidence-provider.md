@@ -864,8 +864,9 @@ facts are null. The groups are:
   version, format ID, info JSON file/digest and media file/digest, byte length,
   codec, bitrate and duration in milliseconds.
 - `retained_audio`: file, digest, bytes, codec, bitrate, `native`, `remux` or `transcode`
-  derivation, and source digest when derived. The file is null when media is
-  cited; its digest and byte length still identify the prepared rendition.
+  derivation, and source digest when derived. The file is null when neither
+  `evidence.retained_audio` nor source retention keeps the prepared rendition in
+  bundle closure; its digest and byte length still identify the prepared rendition.
 - `inference`: engine/version, model/repository/revision/manifest digest,
   model acquisition provenance (`hub-verified`, `supplier-asserted`, or unknown),
   observed device/compute type, decoding, language, local/cloud route kind,
@@ -1091,7 +1092,10 @@ ffprobe and ffmpeg; failures expose a `ProviderFailure` with a recovery operatio
 
 `depose.prepare.prepare_audio(acquired, writer, work_directory=...,
 retain_pcm=False, retain_audio=False, opus_kbps=64)` prepares audio-only native
-Opus bytes unchanged. `retain_audio=True` retains the prepared media.
+Opus bytes unchanged. `retain_audio=True` retains the prepared media in bundle
+closure (enabled independently by `evidence.retained_audio = true` without
+copying raw source bytes into `acquired-media`, or by `custody.retain_source =
+true` according to custody disposition).
 Containers with non-audio streams and Opus are remuxed without re-encoding to
 audio-only Matroska, with `opus-remux` policy, exact arguments and input/output
 digests. The remux preserves source timestamps and Opus packet payloads. Other

@@ -50,7 +50,8 @@ The [local dictation service](dictation-service.md) reads its spending limits fr
 
 A bundle keeps the resolved fields as its `request` record, and a job runs the request it was
 submitted with. Stored requests may omit the default `output.retention = evidence`, an
-unset `output.caller_tag`, an unset `state.jobs_dir`, and the default `hints.dictionary = true`.
+unset `output.caller_tag`, an unset `state.jobs_dir`, the default `hints.dictionary = true`,
+and the default `evidence.retained_audio = false`.
 
 ## Retention
 

@@ -95,7 +95,12 @@ it decides when both fields are true.
 It does not retain prepared Opus. `--no-keep-source` unsets a keep the settings
 file or a setup asks for. Without a keep request, the source is cited.
 `--keep-temp-media` independently retains reference PCM; it does not request
-source custody. The job request freezes the keep policy and hold configuration.
+source custody. `--keep-prepared-audio` (`evidence.retained_audio = true`)
+independently retains the prepared Opus `retained-audio` member in bundle
+closure—verbatim for audio-only native Opus, remuxed Matroska Opus for muxed
+Opus inputs, or transcoded Opus for non-Opus inputs—without copying raw source
+media into `acquired-media` or requesting `mediahold` custody. The job request
+freezes the keep policy and hold configuration.
 
 A `source-custody` evidence record states `held`, `retained-locally`, `cited`
 or `not-kept` for a refused keep operation.
@@ -115,13 +120,15 @@ includes the recorded identity and attempted locations and observations.
 A changed URL rendition cannot replace the recorded source.
 Prepared Opus reproduction checks its own digest before decoding; PCM digest,
 sample count and clock must match before any later pass. A non-identical
-re-encode refuses with the recorded encoder identity. Use `--keep-source` for
-non-Opus sources whose encoding toolchain may change: the prepared Opus is
-retained with the evidence.
+re-encode refuses with the recorded encoder identity. Use `--keep-prepared-audio`
+(`evidence.retained_audio = true`) or `--keep-source` for non-Opus or muxed
+sources whose encoding toolchain may change: the prepared Opus is retained with
+the evidence.
 
 ```sh
 depose /srv/media/recording.webm --keep-source
 depose /srv/media/recording.webm --keep-source-in-hold
+depose /srv/media/recording.m4a --keep-prepared-audio
 depose --hold /srv/media/archive youtube/videos/example0001 --offline
 depose evidence enrich JOB_ID --align --language en --source-path /srv/media/recording.webm
 ```
@@ -132,9 +139,12 @@ containment, byte length, and streaming SHA-256, prefers an unambiguous
 audio-only `media` rendition (falling back to offline extraction from a held
 playable video rendition), synthesizes verified supplier metadata from
 `mediahold.selection/1` when present, and cites the held media by default
-without re-depositing or copying raw media into `acquired-media`. When
-`--keep-source` targets the same configured archive UUID, custody records the
-verified holding without re-depositing.
+without re-depositing or copying raw media into `acquired-media`. Combining
+`--hold` with `--keep-prepared-audio` (`evidence.retained_audio = true`) retains
+the prepared Opus `retained-audio` member in the bundle while keeping the raw
+held source cited without re-depositing or duplicating it into `acquired-media`.
+When `--keep-source` targets the same configured archive UUID, custody records
+the verified holding without re-depositing.
 
 Python `reconstruct_request` and `reconstruct_snapshot` accept `source_path` and
 an optional `custody` configuration dictionary; otherwise they use the `custody`

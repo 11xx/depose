@@ -42,7 +42,8 @@ The [local dictation service](dictation-service.md) reads its spending limits fr
 
 A bundle keeps the resolved fields as its `request` record, and a job runs the request it was
 submitted with. Stored requests may omit the default `output.retention = evidence`, an
-unset `output.caller_tag`, an unset `state.jobs_dir`, and the default `hints.dictionary = true`.
+unset `output.caller_tag`, an unset `state.jobs_dir`, the default `hints.dictionary = true`,
+and the default `evidence.retained_audio = false`.
 
 ## Retention
 
@@ -219,6 +220,7 @@ a list as `KEY=a,b`.
 |---|---|---|---|---|
 | `evidence.requests` | digest or full | `digest` | `--request-retention` | What a bundle keeps of each cloud request: its digest and recipe, or the full body with the uploaded audio |
 | `evidence.reference_pcm` | true or false | false | `--keep-temp-media`, `--no-keep-temp-media` | Keep the reference PCM beside the evidence |
+| `evidence.retained_audio` | true or false | false | `--keep-prepared-audio`, `--no-keep-prepared-audio` | Keep the prepared Opus audio in the evidence bundle, independently of source custody |
 
 ### `custody`
 

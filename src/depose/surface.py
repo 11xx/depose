@@ -665,7 +665,9 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             raise invalid("custody", "Source hold failed: " + source_custody["reason"]
                           + "; source remains at " + source_custody["recovery_source"])
         derived_audio = acquired.facts.codec != "opus" or any(s.get("codec_type") != "audio" for s in acquired.facts.streams)
-        retain_audio = not hold_only and retain_source and (source_custody["disposition"] != "held" or derived_audio)
+        retain_audio = request["evidence.retained_audio"] or (
+            not hold_only and retain_source and (source_custody["disposition"] != "held" or derived_audio)
+        )
         duration = raw.quote_duration(request, policy, acquired.facts)
         policy = replace(policy, catalog_view=policy.catalog_view or catalog.read_view())
         decision = requested_plan(policy, duration, acquired.facts)
