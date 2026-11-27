@@ -18,7 +18,7 @@ from .adapters.local import (DEFAULT_ENGINE, WorkerOptions, composed_selector, l
                              local_engines_with_segment_timing, observed_local_model)
 from . import catalog
 from .catalog.openrouter import exact_id
-from .acquire import SuppliedProvenance, acquire_local_stage, acquire_url_stage
+from .acquire import SuppliedProvenance, acquire_hold_stage, acquire_local_stage, acquire_url_stage
 from .domain import (ContextCurrency, ErrorCode, EvidenceRecord, Fallback,
     IdKind, OpaqueId, Problem, Processing, ProviderEnvelope, ProviderFailure, Reference,
     ReferenceIntegrity, ResultKind, Selection, Sha256, Status, json_bytes)
@@ -41,7 +41,7 @@ from .project import project
 from .provider import ProviderPolicy, _observe, timing_basis, unverifiable_price
 from .feature_requests import required as required_features, supports_request as feature_supported
 from .request import RETENTION, SCHEMA, TABLE, Request, refusal
-from .settings import normalize_path
+from .settings import normalize_path, resolve_existing_prefix
 from .resolution import RoutePlan, cloud_fallback_allowed, resolve_pass, first_refusal, with_routing_recovery
 from .segment import FixedSegmenter, bound_plan_stage, plan_chunks_stage, segment_audio_stage
 from .stage_tools import invalid, json_object, subprocess_runner
@@ -97,8 +97,8 @@ def named_route(request):
 def admit(request: Request) -> Request:
     """The request as a job takes it: checked against the catalog, with its paths made absolute."""
     try:
-        if request["source.location"] is None:
-            raise ValueError("source.location: a URL or local media is required")
+        if request["source.location"] is None and request["source.hold"] is None:
+            raise ValueError("source.location: a URL, local media, or --hold ROOT SUBJECT is required")
         use_case = catalog.presets.canonical_use_case(request["routing.for"])
         if use_case not in (None, *catalog.presets.USE_CASES):
             raise ValueError("routing.for: unknown use case")
@@ -163,12 +163,20 @@ def admit(request: Request) -> Request:
                 paths[key] = str(normalize_path(Path(value).expanduser()))
             except (OSError, RuntimeError) as exc:
                 raise invalid(key, f"{key}: {getattr(exc, 'strerror', None) or 'Could not resolve request path'}") from exc
+    if request["source.hold"] is not None:
+        hold_root, hold_subject, hold_archive_id = request["source.hold"]
+        try:
+            resolved_root = str(resolve_existing_prefix(Path(hold_root).expanduser()))
+        except (OSError, RuntimeError) as exc:
+            raise invalid("source.hold", f"source.hold: {getattr(exc, 'strerror', None) or 'Could not resolve hold root'}") from exc
+        paths["source.hold"] = (resolved_root, hold_subject, hold_archive_id)
     return request.with_values(paths)
 
 
 def _validate_fixture(request):
-    if urlparse(request["source.location"]).scheme in ("http", "https") or request["source.location"] == "-":
-        raise ValueError("The fixture backend needs an explicit local media file")
+    location = request["source.location"]
+    if location is not None and (urlparse(location).scheme in ("http", "https") or location == "-"):
+        raise ValueError("The fixture backend needs an explicit local media file or hold subject")
     if (request["routing.for"] or request["routing.also"] or request["readings"] not in (None, 0)
             or any(name == "regions" or pin not in (None, fixture.ROUTE)
                    for name, (_, pin) in request["layers"])):
@@ -612,8 +620,14 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             client, retention_reason = keeping_client(retain_source, hold_only, request.custody(), invoke=custodian_runner)
         retain_local = retain_source and client is None and not hold_only
         progress("acquire")
-        source_is_url = urlparse(request["source.location"]).scheme in ("http", "https")
-        if source_is_url:
+        hold_input = request["source.hold"]
+        source_is_url = hold_input is None and urlparse(request["source.location"]).scheme in ("http", "https")
+        if hold_input is not None:
+            hold_root, hold_subject, hold_archive_id = hold_input
+            acquired = yield from acquire_hold_stage(hold_root, hold_subject, expected_archive_id=hold_archive_id,
+                                                     retain_source=retain_local, runner=runner,
+                                                     custodian_runner=custodian_runner, check_audio=check_audio)
+        elif source_is_url:
             preserve_download = retain_source or hold_only
             download_work = recovery if preserve_download else work
             download_work.mkdir(parents=True, exist_ok=True)
@@ -638,7 +652,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         acquisition_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
             {}, Status(Processing.SUCCEEDED), (acquired.record,),
             {"acquired_at": time.time(), "tool": tool["package"], "tool_version": tool["version"],
-             "format_id": acquired.format_id, "url": acquisition_record.options.get("url"),
+             "format_id": acquired.format_id,
+             "url": acquisition_record.options.get("url") or acquisition_record.data.get("canonical_url"),
              "supplier_asserted": bool(acquisition_record.data.get("provenance"))}))
         references.append(acquisition_ref)
         acquired, source_custody, custody_ref = yield from keep_acquired_stage(acquired, client=client,

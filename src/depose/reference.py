@@ -119,7 +119,16 @@ and seed are controls.
 
 ## Command output
 
-Bare sources and `run` use the same request and result. Human stdout holds
+Bare sources and `run` use the same request and result. `--hold ROOT SUBJECT`
+(`source.hold`) transcribes an existing `mediahold` archive subject offline by
+resolving it through `mediahold resolve --request - --json`, verifying archive
+UUID, managed locator containment, byte length, and streaming SHA-256 before
+reading media. It prefers an unambiguous audio-only `media` rendition and falls
+back to offline audio extraction from a held playable `derivative` or `media`
+video rendition with an unambiguous audio stream. Held bytes are cited by
+default without re-depositing or duplicating raw media into the bundle, and
+supplier metadata is synthesized from the capture's verified
+`mediahold.selection/1` sidecar when present. Human stdout holds
 the transcript or, when one was exported, its path. A refusal has no
 transcript on stdout. Use `--json` for one result document, with the export
 path when available. Human stderr reports status, routing and costs. On a

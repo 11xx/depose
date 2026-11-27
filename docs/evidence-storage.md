@@ -122,8 +122,19 @@ retained with the evidence.
 ```sh
 depose /srv/media/recording.webm --keep-source
 depose /srv/media/recording.webm --keep-source-in-hold
+depose --hold /srv/media/archive youtube/videos/example0001 --offline
 depose evidence enrich JOB_ID --align --language en --source-path /srv/media/recording.webm
 ```
+
+`--hold ROOT SUBJECT` reads a `mediahold` subject offline through
+`mediahold resolve --request - --json`, verifies archive UUID, managed locator
+containment, byte length, and streaming SHA-256, prefers an unambiguous
+audio-only `media` rendition (falling back to offline extraction from a held
+playable video rendition), synthesizes verified supplier metadata from
+`mediahold.selection/1` when present, and cites the held media by default
+without re-depositing or copying raw media into `acquired-media`. When
+`--keep-source` targets the same configured archive UUID, custody records the
+verified holding without re-depositing.
 
 Python `reconstruct_request` and `reconstruct_snapshot` accept `source_path` and
 an optional `custody` configuration dictionary; otherwise they use the `custody`

@@ -52,7 +52,7 @@ def resolve(*, setup: str | None = None, call: Mapping | None = None, settings=N
         raise refusal(DICTIONARY_TERMS, "Personal terms are resolved from the dictionary and the named setup")
     allowed = settings.dictionary_recipients.get(setup, ()) if setup is not None else ()
     request = Request.over(*layers, setup=setup, dictionary_recipients=allowed)
-    if resolve_dictionary and request["source.location"] is not None:
+    if resolve_dictionary and (request["source.location"] is not None or request["source.hold"] is not None):
         from .dictionary import resolve as personal_dictionary
         return personal_dictionary(request, allowed)
     return request

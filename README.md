@@ -229,13 +229,20 @@ with `--set`, as in `--set cloud.retry_max_attempts=1`.
 depose run /srv/media/recording.webm --json
 depose run /srv/media/recording.webm --setup notes --caller-tag tray --json
 depose plan /srv/media/recording.webm --prefer cloud --json
+depose run --hold /srv/media/archive youtube/videos/example0001 --offline --json
+depose plan --hold /srv/media/archive youtube/videos/example0001 --offline --json
 depose run --request request.json
 ffmpeg -i /srv/media/recording.webm -f wav - | depose run - --setup dictation --json
 ```
 
 `run` transcribes its request and `plan` dispatches nothing: it reports the
 routes each pass would take in order, the ones it would not with the reason,
-and the estimated cost. A multi-pass estimate rounds up to cover the sum of its quoted passes. Both take `--setup NAME`, `--request FILE|-`,
+and the estimated cost. `--hold ROOT SUBJECT` (`source.hold`) resolves an
+already-archived `mediahold` subject offline, verifies its archive UUID,
+managed locator containment, size, and SHA-256, prefers an unambiguous
+audio-only `media` rendition or extracts audio offline from a held playable
+video rendition, cites the held bytes by default, and synthesizes supplier
+metadata from `mediahold.selection/1` when present. A multi-pass estimate rounds up to cover the sum of its quoted passes. Both take `--setup NAME`, `--request FILE|-`,
 `--set KEY=VALUE`, every flag of the table and `--json`. A source of `-` reads
 audio from standard input into a private temporary file that is removed when
 the call ends, and `--request -` reads the request document from standard

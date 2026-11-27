@@ -30,6 +30,8 @@ depose 'https://example.invalid/watch/VIDEO_ID'
 depose /path/to/recording.webm
 depose /path/to/recording.info.json
 depose /path/to/recording.webm --info-json /path/to/source.info.json
+depose --hold /path/to/archive youtube/videos/example0001 --offline
+depose plan --hold /path/to/archive youtube/videos/example0001 --offline --json
 depose /path/to/recording.webm --for technical
 depose /path/to/recording.webm --for evidence
 depose /path/to/clinical-dictation.wav --for medical

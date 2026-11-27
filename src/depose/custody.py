@@ -44,9 +44,13 @@ def validate_settings(value):
 
 
 def _holdings(config, acquisition, expected, invoke):
+    hold_source = acquisition.data.get("hold_source")
+    lookup_subject = (hold_source["subject"] if isinstance(hold_source, dict)
+                      and hold_source.get("archive_id") == config["archive_id"] and hold_source.get("subject")
+                      else acquisition.data.get("custody_subject") or subject(expected))
     request = {"schema": "mediahold.request/1", "expected_archive_id": config["archive_id"],
         "caller_id": "ai-transcribe", "operation_key": f"resolve:{expected.sha256}",
-        "subjects": [acquisition.data.get("custody_subject") or subject(expected)],
+        "subjects": [lookup_subject],
         "profile": None, "requirements": ["media"], "bounds": {}}
     result = invoke(["mediahold", "resolve", "--root", config["root"], "--request", "-", "--json"],
                     input=json_bytes(request), capture_output=True, check=False, timeout=30)
@@ -130,7 +134,8 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
                     for a in manifest.records if a.role == "source-custody"]
     for evidence in reversed([*own_evidence, *(evidence for _, _, evidence in attachments)]):
         data = evidence.data
-        if (data.get("disposition") != "held" or data.get("identity") != expected.to_dict()
+        if (data.get("disposition") not in ("held", "cited") or data.get("identity") != expected.to_dict()
+                or "holding" not in data or "archive_id" not in data or "root" not in data
                 or not (Reference(f"records/{acquisition.id}.json") in evidence.references
                         or data.get("acquisition_id") == str(acquisition.id))):
             continue
@@ -146,6 +151,19 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
         found = candidate(path, "custody-evidence")
         if found:
             return found
+    hold_source = acquisition.data.get("hold_source")
+    if isinstance(hold_source, dict) and hold_source.get("holding") and hold_source.get("root"):
+        from .mediahold import locate_managed_holding
+        from .settings import resolve_strict
+        root = (config["root"] if config.get("archive_id") == hold_source.get("archive_id") else hold_source["root"])
+        try:
+            root_real = resolve_strict(Path(root))
+            path = locate_managed_holding(root_real, hold_source["holding"], strict_fields=False)
+            found = candidate(path, "hold-source")
+            if found:
+                return found
+        except (OSError, RuntimeError, ValueError) as exc:
+            tried.append({"origin": "hold-source", "error": str(exc)})
     if config.get("custodian"):
         try:
             paths = _holdings(config, acquisition, expected, custodian_runner)
@@ -370,17 +388,46 @@ def keep_acquired_stage(acquired, *, client, keep, only_hold=False, reason=None)
     from .pipeline.effects import publish_file, record_to
 
     acquisition = acquired.observation
-    data = {"disposition": "cited", "identity": acquired.facts.content.to_dict()}
+    hold_source = acquisition.data.get("hold_source")
+    if isinstance(hold_source, dict):
+        data = {
+            "disposition": "cited",
+            "identity": acquired.facts.content.to_dict(),
+            "custodian": "mediahold",
+            "archive_id": hold_source["archive_id"],
+            "root": hold_source["root"],
+            "subject": hold_source["subject"],
+            "hold_acquisition_id": hold_source["acquisition_id"],
+            "artifact_id": hold_source["artifact_id"],
+            "holding": hold_source["holding"],
+        }
+    else:
+        data = {"disposition": "cited", "identity": acquired.facts.content.to_dict()}
     failed = False
     hold_state = "not-deposited"
     if client:
-        try:
-            data = deposit_source(client, acquisition, acquired.path)
-        except Exception as exc:
-            reason = str(exc)
-            hold_state = "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited"
-            client = None
-            failed = only_hold
+        if isinstance(hold_source, dict) and client.archive_id == hold_source["archive_id"]:
+            data = {
+                "disposition": "held",
+                "hold_state": "verified",
+                "custodian": "mediahold",
+                "archive_id": hold_source["archive_id"],
+                "root": hold_source["root"],
+                "subject": hold_source["subject"],
+                "hold_acquisition_id": hold_source["acquisition_id"],
+                "artifact_id": hold_source["artifact_id"],
+                "identity": acquired.facts.content.to_dict(),
+                "holding": hold_source["holding"],
+                "shared_bytes": 0,
+            }
+        else:
+            try:
+                data = deposit_source(client, acquisition, acquired.path)
+            except Exception as exc:
+                reason = str(exc)
+                hold_state = "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited"
+                client = None
+                failed = only_hold
     if failed:
         data = {"disposition": "not-kept", "identity": acquired.facts.content.to_dict(),
                 "reason": reason, "hold_state": hold_state, "recovery_source": str(acquired.path)}

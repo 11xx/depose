@@ -178,8 +178,10 @@ def parse_run_request(argv, *, prog="depose run", stdin=None):
         parser.epilog = "Commands: " + ", ".join(COMMANDS) + ". Use COMMAND --help for details. " + CONFIG_HELP
     arguments = parse(parser, argv)
     if prog == "depose":
-        source = flag_values(arguments).get("source.location")
-        if source and source != "-" and not any(mark in source for mark in ("/", ".")) and not Path(source).exists():
+        parsed_flags = flag_values(arguments)
+        source = parsed_flags.get("source.location")
+        if (source and parsed_flags.get("source.hold") is None and source != "-"
+                and not any(mark in source for mark in ("/", ".")) and not Path(source).exists()):
             raise invalid("arguments", "Unknown command or source; use --help or qualify a local path with ./")
     return call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
 
@@ -345,12 +347,17 @@ def setup_command(argv, *, stdin=None) -> int:
 
 def request_text(request: Request) -> str:
     """A request as a person reads it: one `key = value` line per field, as a settings file would write it."""
-    def shown(value):
+    def shown(key, value):
+        if key == "source.hold" and value is not None:
+            root, subject_text, archive_id = value
+            return json.dumps({"root": root, "subject": subject_text,
+                               **({"archive_id": archive_id} if archive_id is not None else {})},
+                              ensure_ascii=False)
         if isinstance(value, tuple):
             return "[" + ", ".join(json.dumps(item, ensure_ascii=False) for item in value) + "]"
         return "unset" if value is None else json.dumps(value, ensure_ascii=False)
     width = max(len(key) for key in TABLE)
-    return "\n".join([f"# {SCHEMA}", *(f"{key.ljust(width)} = {shown(value)}" for key, value in request.items()
+    return "\n".join([f"# {SCHEMA}", *(f"{key.ljust(width)} = {shown(key, value)}" for key, value in request.items()
                                       if key != "layers"),
-                      *(f"layers.{name} = {shown(mode + '@' + pin if pin else mode)}"
+                      *(f"layers.{name} = {shown('layers', mode + '@' + pin if pin else mode)}"
                         for name, (mode, pin) in request["layers"])])

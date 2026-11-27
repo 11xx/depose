@@ -722,36 +722,51 @@ def transcripts_directory() -> Path:
 
 
 def transcribe(request: Request, *, store=None, policy=None, runner=None, worker=None, http_transport=None,
-               progress=None, _usage=None) -> Outcome:
+               custodian_runner=None, progress=None, _usage=None) -> Outcome:
     """Run the request into the transcript directory of its source, reusing a finished job for the same request."""
     if request[RETENTION] != "evidence":
         from .engine import execute
         return execute(request, policy=policy, runner=runner, worker=worker, http_transport=http_transport,
+                       **({"custodian_runner": custodian_runner} if custodian_runner is not None else {}),
                        progress=progress, surface="everyday")
     options = (store, policy, runner, worker, http_transport)
+    extra = {"custodian_runner": custodian_runner} if custodian_runner is not None else {}
     if _usage is not None:
-        return _transcribe(request, _usage, *options)
+        return _transcribe(request, _usage, *options, **extra)
     with usage.account(request, "everyday", progress) as call:
-        outcome = _transcribe(request, call, *options)
+        outcome = _transcribe(request, call, *options, **extra)
     timings = call.timer.timings()
     return replace(outcome, timings=timings, envelope=call.envelope(outcome.envelope, timings=timings),
                    call_cost=call.cost, call_duration=call.duration,
                    provider_inference_seconds=call.provider_inference_seconds)
 
 
-def _transcribe(request, call, store, policy, runner, worker, http_transport):
+def _transcribe(request, call, store, policy, runner, worker, http_transport, *, custodian_runner=None):
     runner, worker = runner or subprocess_runner, worker or launch_worker
     request = admit(request)
     if request["custody.hold_only"]:
         from .custody import keeping_client
-        keeping_client(False, True, request.custody())
-    source, info, metadata = inspect_source(request["source.location"], request["source.info_json"], runner,
-                                          cookies_from_browser=request["source.cookies_from_browser"])
-    directory = output_directory(Path(request["output.dir"] or transcripts_directory()), metadata).absolute()
-    request = request.with_values({"source.location": source, "source.info_json": info})
-    hashes = _source_hashes(request)
+        keeping_client(False, True, request.custody(), invoke=custodian_runner)
+    resolved_hold = None
+    if request["source.hold"] is not None:
+        from .mediahold import resolve_hold_subject
+        hold_root, hold_subject, hold_archive_id = request["source.hold"]
+        resolved_hold = resolve_hold_subject(hold_root, hold_subject, expected_archive_id=hold_archive_id,
+                                             invoke=custodian_runner)
+        directory = output_directory(Path(request["output.dir"] or transcripts_directory()),
+                                     resolved_hold.directory_metadata).absolute()
+        hashes = {"source_sha256": str(resolved_hold.content.sha256)}
+        if resolved_hold.supplier_info_bytes is not None:
+            hashes["info_sha256"] = str(Sha256.of(resolved_hold.supplier_info_bytes))
+    else:
+        source, info, metadata = inspect_source(request["source.location"], request["source.info_json"], runner,
+                                              cookies_from_browser=request["source.cookies_from_browser"])
+        directory = output_directory(Path(request["output.dir"] or transcripts_directory()), metadata).absolute()
+        request = request.with_values({"source.location": source, "source.info_json": info})
+        hashes = _source_hashes(request)
     def transcribe_in(store):
-        outcome = _run(request, hashes, directory, store, policy, runner, worker, http_transport, call)
+        outcome = _run(request, hashes, directory, store, policy, runner, worker, http_transport, call,
+                       custodian_runner=custodian_runner, resolved_hold=resolved_hold)
         if not request.dictionary_rules or outcome.bundle is None:
             return outcome
         from .correct import dictionary_contribution
@@ -764,7 +779,8 @@ def _transcribe(request, call, store, policy, runner, worker, http_transport):
     return transcribe_in(store)
 
 
-def _run(request, hashes, directory, store, policy, runner, worker, http_transport, call):
+def _run(request, hashes, directory, store, policy, runner, worker, http_transport, call, *,
+         custodian_runner=None, resolved_hold=None):
     progress = reporting(call.timer)
     notes = []
     signature = _signature(request, hashes)
@@ -787,8 +803,13 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
             if request["custody.retain_source"] or request["custody.hold_only"] or request["evidence.reference_pcm"]:
                 from .custody import deposit_bundle
                 location = request["source.location"]
-                kept = deposit_bundle(bundle, source_path=location if not location.startswith(("https://", "http://")) else None,
-                    custody=request.custody(), runner=runner, store=store, only_hold=request["custody.hold_only"],
+                source_path = (str(resolved_hold.path) if resolved_hold is not None
+                               else location if location and not location.startswith(("https://", "http://"))
+                               else None)
+                kept = deposit_bundle(bundle, source_path=source_path,
+                    custody=request.custody(), runner=runner,
+                    **({"custodian_runner": custodian_runner} if custodian_runner is not None else {}),
+                    store=store, only_hold=request["custody.hold_only"],
                     keep_source=request["custody.retain_source"] or request["custody.hold_only"],
                     keep_pcm=request["evidence.reference_pcm"])
                 if kept.data.get("reused"):
@@ -816,7 +837,9 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
                 credentials = {backend: keys.configured(backend) for backend in backends if backend in keys.BACKENDS}
                 policy = ProviderPolicy(request, credentials=credentials)
             result = run_job(entry["job_id"], store=store, policy=policy, runner=runner,
-                             worker=worker, http_transport=http_transport, _usage=call)
+                             worker=worker, http_transport=http_transport,
+                             **({"custodian_runner": custodian_runner} if custodian_runner is not None else {}),
+                             _usage=call)
         transcript, evidence = None, ()
         verified = _result_records(bundle, result)
         if verified is not None:

@@ -382,9 +382,88 @@ def acquire_url_stage(url: str, *, work_directory: Path,
             shutil.rmtree(directory)
 
 
+def acquire_hold_stage(root: Path | str, subject_text: str, *, expected_archive_id: str | None = None,
+                       retain_source: bool = False, runner: Runner = subprocess_runner,
+                       custodian_runner=None, check_audio=None) -> AcquiredMedia:
+    from .mediahold import resolve_hold_subject
+
+    resolved = resolve_hold_subject(root, subject_text, expected_archive_id=expected_archive_id,
+                                    invoke=custodian_runner)
+    facts, probe = yield from probe_media_stage(resolved.path, runner=runner, check_audio=check_audio)
+    if facts.content != resolved.content:
+        raise invalid("source.hold", "source.hold: held media changed during probing")
+    audio_streams = [stream for stream in facts.streams if stream.get("codec_type") == "audio"]
+    if len(audio_streams) != 1:
+        raise invalid("source.hold", f"source.hold: held media has {len(audio_streams)} audio streams; "
+                                     "audio stream identity is ambiguous")
+    if resolved.is_audio_only and any(stream.get("codec_type") == "video" for stream in facts.streams):
+        raise invalid("source.hold", "source.hold: held audio-only rendition contains a video stream")
+    source = None
+    saved = None
+    if retain_source:
+        saved = yield from publish_file(resolved.path, extension=_extension(resolved.path),
+                                        role="acquired-media", expected=facts.content)
+        source = saved.reference
+    info = None
+    supplied = None
+    metadata = dict(resolved.directory_metadata)
+    if resolved.supplier_info_bytes is not None:
+        metadata = json_object(resolved.supplier_info_bytes, "info_json")
+        info = (yield from publish_bytes(resolved.supplier_info_bytes, extension="json",
+                                         role="supplier-info-json", field="info_json"))
+        supplied = {
+            "assertion": "supplier-asserted",
+            "info_json": info.to_dict(),
+            "yt_dlp_version": resolved.yt_dlp_version,
+            "format_id": resolved.format_id,
+            **({"selection_artifact": resolved.selection_artifact} if resolved.selection_artifact else {}),
+        }
+    hold_source = {
+        "custodian": "mediahold",
+        "archive_id": resolved.archive_id,
+        "root": str(resolved.root),
+        "subject": resolved.subject,
+        "acquisition_id": resolved.acquisition_id,
+        "artifact_id": resolved.artifact_id,
+        "role": resolved.role,
+        "format_id": resolved.format_id,
+        "sha256": str(resolved.content.sha256),
+        "size": resolved.content.bytes,
+        "locator": resolved.locator,
+        "holding": resolved.holding,
+        "captured_at": resolved.captured_at,
+        "canonical_url": resolved.canonical_url,
+        **({"selection_artifact": resolved.selection_artifact} if resolved.selection_artifact else {}),
+    }
+    identifier = OpaqueId.mint(IdKind.ACQUISITION)
+    observation = EvidenceRecord(
+        identifier, "acquisition", PRODUCER,
+        {"source_type": "hold", "hold_root": str(resolved.root), "archive_id": resolved.archive_id,
+         "subject": resolved.subject_text, "acquisition_id": resolved.acquisition_id,
+         "artifact_id": resolved.artifact_id, "locator": resolved.locator, "retain_source": retain_source},
+        Status(Processing.SUCCEEDED),
+        tuple(item for item in (facts.probe_output, source, info) if item is not None),
+        {"observation": facts.to_dict(),
+         "captured_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+         "custody_subject": subject(facts.content),
+         "hold_source": hold_source,
+         "canonical_url": resolved.canonical_url,
+         "format_id": resolved.format_id,
+         "provenance": supplied},
+    )
+    reference = yield from record_to(observation)
+    return AcquiredMedia(identifier, saved.path if saved else resolved.path, facts, reference, source, info,
+                         resolved.format_id, observation, metadata, probe)
+
+
 def acquire_local(path, writer, **options):
     from .pipeline.retention import retain
     return retain(writer, acquire_local_stage(path, **options))
+
+
+def acquire_hold(root, subject_text, writer, **options):
+    from .pipeline.retention import retain
+    return retain(writer, acquire_hold_stage(root, subject_text, **options))
 
 
 def acquire_url(url, writer, **options):

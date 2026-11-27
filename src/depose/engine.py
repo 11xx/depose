@@ -86,7 +86,7 @@ def _private(request, call, audio, seams):
         with scoped(request) as work, spooled_source(request, audio) as spooled:
             source = admit(spooled)
             location = source["source.location"]
-            if "pcm_facts" not in seams and urlparse(location).scheme not in ("http", "https"):
+            if location is not None and "pcm_facts" not in seams and urlparse(location).scheme not in ("http", "https"):
                 path, info, _ = everyday.inspect_source(location, source["source.info_json"], None)
                 source = source.with_values({"source.location": path, "source.info_json": info})
             values = execute_private(source, work, measurement=call, progress=call.timer, **seams)
@@ -204,23 +204,45 @@ def recorded_request(bundle: Path) -> Request | None:
     return Request.from_document(record.data) if record else None
 
 
-def plan(request: Request, *, policy: ProviderPolicy | None = None, runner=None) -> Result:
+def plan(request: Request, *, policy: ProviderPolicy | None = None, runner=None, custodian_runner=None) -> Result:
     """Plan the request and dispatch nothing: each pass's routes in order, those not taken, and the estimated cost."""
     with scoped(request):
-        return _plan(request, policy, runner or subprocess_runner)
+        return _plan(request, policy, runner or subprocess_runner, custodian_runner)
 
 
-def _plan(request, policy, runner):
+def _plan(request, policy, runner, custodian_runner=None):
     request = admit(request)
     policy_hash = setups.policy_digest(request)
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"], catalog_view=policy.catalog_view or catalog.read_view())
     facts = None
-    local = urlparse(request["source.location"]).scheme not in ("http", "https")
+    hold_input = request["source.hold"]
+    resolved_hold = None
+    if hold_input is not None:
+        from .mediahold import resolve_hold_subject
+        hold_root, hold_subject, hold_archive_id = hold_input
+        resolved_hold = resolve_hold_subject(hold_root, hold_subject, expected_archive_id=hold_archive_id,
+                                             invoke=custodian_runner)
+        local = True
+    else:
+        local = urlparse(request["source.location"]).scheme not in ("http", "https")
     if local and (request[RETENTION] != "evidence" or request["source.observations"]):
-        path, _, _ = everyday.inspect_source(request["source.location"], request["source.info_json"], runner)
+        if resolved_hold is not None:
+            path = str(resolved_hold.path)
+        else:
+            path, _, _ = everyday.inspect_source(request["source.location"], request["source.info_json"], runner)
         facts, _ = Runner(MemorySink()).run(probe_media_stage(Path(path), runner=runner))
-    duration = raw.quote_duration(request, policy, facts) if facts else source_duration(request, runner)
+        if resolved_hold is not None:
+            if facts.content != resolved_hold.content:
+                raise invalid("source.hold", "source.hold: held media changed during probing")
+            audio_streams = [s for s in facts.streams if s.get("codec_type") == "audio"]
+            if len(audio_streams) != 1:
+                raise invalid("source.hold", f"source.hold: held media has {len(audio_streams)} audio streams; "
+                                             "audio stream identity is ambiguous")
+            if resolved_hold.is_audio_only and any(s.get("codec_type") == "video" for s in facts.streams):
+                raise invalid("source.hold", "source.hold: held audio-only rendition contains a video stream")
+    duration = (raw.quote_duration(request, policy, facts) if facts
+                else source_duration(request, runner, custodian_runner=custodian_runner, resolved_hold=resolved_hold))
     decision = requested_plan(policy, duration, facts)
     if decision is not None:
         plans = tuple(c.plan.to_dict() for c in decision.passes)
@@ -295,23 +317,49 @@ def _plan_document(plans, digest) -> dict:
     } for entry in plans]}
 
 
-def source_duration(request: Request, runner) -> float:
+def source_duration(request: Request, runner, *, custodian_runner=None, resolved_hold=None) -> float:
     """The length of the request's audio in seconds, read without decoding or fetching it."""
-    location = request["source.location"]
-    if urlparse(location).scheme in ("http", "https"):
-        _, _, metadata = everyday.inspect_source(location, None, runner,
-                                                 cookies_from_browser=request["source.cookies_from_browser"])
-        seconds = metadata.get("duration")
-    else:
-        path, _, _ = everyday.inspect_source(location, request["source.info_json"], runner)
+    hold_input = request["source.hold"]
+    if hold_input is not None:
+        if resolved_hold is None:
+            from .mediahold import resolve_hold_subject
+            hold_root, hold_subject, hold_archive_id = hold_input
+            resolved_hold = resolve_hold_subject(hold_root, hold_subject, expected_archive_id=hold_archive_id,
+                                                 invoke=custodian_runner)
         probe = json_object(run_tool(runner, ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json",
-                                              path]).stdout, "ffprobe")
-        seconds = probe.get("format", {}).get("duration") or next(
-            (stream.get("duration") for stream in probe.get("streams", ()) if stream.get("codec_type") == "audio"), None)
+                                              str(resolved_hold.path)]).stdout, "ffprobe")
+        streams = probe.get("streams", ())
+        audio_streams = [stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "audio"]
+        if len(audio_streams) != 1:
+            raise invalid("source.hold", f"source.hold: held media has {len(audio_streams)} audio streams; "
+                                         "audio stream identity is ambiguous")
+        if resolved_hold.is_audio_only and any(isinstance(s, dict) and s.get("codec_type") == "video" for s in streams):
+            raise invalid("source.hold", "source.hold: held audio-only rendition contains a video stream")
+        seconds = probe.get("format", {}).get("duration") or audio_streams[0].get("duration")
+        if seconds is None:
+            from .acquire import _packet_duration
+            try:
+                seconds, _ = _packet_duration(runner, resolved_hold.path, audio_streams[0])
+            except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                seconds = None
+        field = "source.hold"
+    else:
+        location = request["source.location"]
+        if urlparse(location).scheme in ("http", "https"):
+            _, _, metadata = everyday.inspect_source(location, None, runner,
+                                                     cookies_from_browser=request["source.cookies_from_browser"])
+            seconds = metadata.get("duration")
+        else:
+            path, _, _ = everyday.inspect_source(location, request["source.info_json"], runner)
+            probe = json_object(run_tool(runner, ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json",
+                                                  path]).stdout, "ffprobe")
+            seconds = probe.get("format", {}).get("duration") or next(
+                (stream.get("duration") for stream in probe.get("streams", ()) if stream.get("codec_type") == "audio"), None)
+        field = "source.location"
     try:
         seconds = float(seconds)
     except (TypeError, ValueError):
         seconds = None
     if seconds is None or not 0 < seconds < float("inf"):
-        raise invalid("source.location", "The source states no audio length to plan a cost for")
+        raise invalid(field, "The source states no audio length to plan a cost for")
     return seconds

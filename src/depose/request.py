@@ -7,6 +7,7 @@ reference documentation and the request's digest are all derived from it.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import uuid
 from collections.abc import Mapping
@@ -22,9 +23,40 @@ REGION_ENGINES = ("faster-whisper", "cohere-transcribe", "cloud")
 LAYERS = ("text", "segments", "words", "speakers", "confidence", "events", "language", "regions")
 DICTIONARY_TERMS = "hints.dictionary_terms"
 PLANNING_FIELDS = {"layers": (), "readings": None,
+                   "source.hold": None,
                    "source.observations": None, "source.observations_sha256": None,
                    "routing.fixture_sha256": None, "routing.setup_order": None,
                    "state.jobs_dir": None, "hints.dictionary": True, DICTIONARY_TERMS: ()}
+
+
+def hold_spec(value):
+    """Canonical immutable mediahold input `(root, subject, archive_id)`."""
+    if isinstance(value, Mapping):
+        if not {"root", "subject"} <= value.keys() <= {"root", "subject", "archive_id"}:
+            raise ValueError("expected an object with root and subject (and optional archive_id)")
+        root, subject_text, archive_id = value["root"], value["subject"], value.get("archive_id")
+    elif isinstance(value, (tuple, list)) and len(value) in (2, 3):
+        root, subject_text = value[0], value[1]
+        archive_id = value[2] if len(value) == 3 else None
+    else:
+        raise ValueError("expected an object with root and subject (and optional archive_id)")
+    if not isinstance(root, str) or not root.strip() or "\x00" in root:
+        raise ValueError("hold root must be a nonempty path")
+    if not isinstance(subject_text, str) or any(ch in subject_text for ch in ("\x00", "\n", "\r")):
+        raise ValueError("hold subject must be platform/kind/native_id")
+    parts = subject_text.split("/", 2)
+    if len(parts) != 3 or any(not part or part in (".", "..") for part in parts):
+        raise ValueError("hold subject must be platform/kind/native_id")
+    if archive_id is not None:
+        if not isinstance(archive_id, str):
+            raise ValueError("hold archive_id must be a canonical archive UUID")
+        try:
+            canonical = str(uuid.UUID(archive_id))
+        except ValueError:
+            canonical = None
+        if canonical != archive_id:
+            raise ValueError("hold archive_id must be a canonical archive UUID")
+    return (root, subject_text, archive_id)
 
 
 def layer_specs(value):
@@ -92,6 +124,8 @@ class Field:
             return "a table of layer modes and route pins"
         if self.kind == "readings":
             return "a nonnegative count or a list of routes"
+        if self.kind == "hold":
+            return "an object with root and subject (and optional archive_id)"
         if self.kind == "boolean":
             return "true or false"
         if self.kind == "text":
@@ -134,6 +168,12 @@ class Field:
                 if len(value) == len(set(value)):
                     return tuple(value)
             raise refusal(self.key, expected)
+        if self.kind == "hold":
+            try:
+                return hold_spec(value)
+            except (TypeError, ValueError) as exc:
+                prefix = f"{where}: {self.key}" if where else self.key
+                raise refusal(self.key, f"{prefix}: {exc}") from exc
         valid = {
             "boolean": lambda: type(value) is bool,
             "integer": lambda: type(value) is int and self._bounded(value),
@@ -174,6 +214,12 @@ class Field:
                 value = int(text)
             except ValueError:
                 value = text.split(",")
+            return self.accept(value)
+        if self.kind == "hold":
+            try:
+                value = json.loads(text)
+            except ValueError:
+                raise refusal(self.key, f"{self.key}: expected {self.accepts}") from None
             return self.accept(value)
         return self.accept(text)
 
@@ -217,6 +263,8 @@ EVIDENCE_OPTIONS = {
 FIELDS: tuple[Field, ...] = (
     Field("source.location", "text", None, "URL, local media or local .info.json to transcribe; `-` reads audio from "
           "standard input", flag="SOURCE"),
+    Field("source.hold", "hold", None, "Mediahold archive root and subject (`platform/kind/native_id`) to transcribe "
+          "offline", flag="--hold"),
     Field("source.info_json", "text", None, "Supplier metadata for local media, as a yt-dlp info JSON file", flag="--info-json"),
     Field("source.cookies_from_browser", "text", None, "Browser whose cookies yt-dlp reads to fetch a URL",
           flag="--cookies-from-browser"),
@@ -500,7 +548,8 @@ class Request(Mapping):
         """The request as a nested document, which is what is stored and digested."""
         document = {}
         for key, value in self._values.items():
-            if (key == DICTIONARY_TERMS and not value) or (key == "routing.fixture_sha256" and value is None):
+            if ((key == DICTIONARY_TERMS and not value)
+                    or (key in ("routing.fixture_sha256", "source.hold") and value is None)):
                 continue
             *tables, name = key.split(".")
             table = document
@@ -509,6 +558,10 @@ class Request(Mapping):
             if key == "layers":
                 value = {layer: {"mode": mode, **({"route": pin} if pin else {})}
                          for layer, (mode, pin) in value}
+            if key == "source.hold" and value is not None:
+                root, subject_text, archive_id = value
+                value = {"root": root, "subject": subject_text,
+                         **({"archive_id": archive_id} if archive_id is not None else {})}
             if key == DICTIONARY_TERMS:
                 value = {route: list(terms) for route, terms in value}
             table[name] = list(value) if isinstance(value, tuple) else value
@@ -596,6 +649,11 @@ def _check(values):
         if canonical != values["custody.archive_id"]:
             raise refusal("custody.archive_id", "custody.archive_id: expected an archive UUID")
     location = values["source.location"]
+    hold = values["source.hold"]
+    if location is not None and hold is not None:
+        raise refusal("source.hold", "source.hold: cannot be combined with source.location")
+    if hold is not None and values["source.info_json"] is not None:
+        raise refusal("source.info_json", "source.info_json: supplier metadata comes from the hold capture, not --info-json")
     remote = location is not None and urlparse(location).scheme in ("http", "https")
     input_bundle, bundle_digest = values["source.observations"], values["source.observations_sha256"]
     if bool(input_bundle) != bool(bundle_digest):
@@ -637,6 +695,9 @@ def add_flags(parser: argparse.ArgumentParser, *, only=None):
         options["metavar"] = field.flag[2:].upper().replace("-", "_")
         if field.kind in ("list", "layers"):
             options["action"] = "append"
+        elif field.kind == "hold":
+            options["nargs"] = 2
+            options["metavar"] = ("ROOT", "SUBJECT")
         elif field.kind == "choice":
             del options["metavar"]
             options["choices"] = field.choices
@@ -663,6 +724,7 @@ def reference() -> str:
                 continue
             flag = "" if field.flag is None else f"`{field.flag}`" if not field.flag.startswith("--") else (
                 f"`{field.flag}`, `--no-{field.flag[2:]}`" if field.kind == "boolean" else
+                f"`{field.flag} ROOT SUBJECT`" if field.kind == "hold" else
                 f"`{field.flag} [MODE]`" if field.bare else f"`{field.flag}`")
             default = ("unset" if field.default is None else "none" if field.default == () else
                        str(field.default).lower() if field.kind == "boolean" else f"`{field.default}`")
