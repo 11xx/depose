@@ -1277,3 +1277,78 @@ def test_detector_profile_distinguishes_successful_learned_passes_from_energy(tm
             else:
                 with pytest.raises(ValueError, match="execution profile differs from request"):
                     observe()
+
+
+def test_phonotope_detect_runs_in_local_scratch_and_retains_vocal_track(tmp_path):
+    from subprocess import CompletedProcess
+
+    from depose.domain import IdKind, OpaqueId, Reference, SampleClock, Sha256
+    from depose.phonotope import PhonotopeRegionsAdapter
+    from depose.pipeline.retention import retain
+    from depose.stage_tools import ByteObservation
+    from support.evidence import writer
+    from support.phonotope_fixture import canonical, summary
+
+    samples, sample_rate = 80_001, 16_000
+    pcm = tmp_path / "reference.pcm"
+    pcm.write_bytes(b"\0" * (2 * samples))
+    reference = SimpleNamespace(
+        path=pcm,
+        samples=samples,
+        sample_rate=sample_rate,
+        duration=samples / sample_rate,
+        clock=SampleClock(0, 1 / sample_rate),
+        content=ByteObservation(Sha256.of(pcm.read_bytes()), 2 * samples),
+        record=Reference(f"records/{OpaqueId.mint(IdKind.RECORD)}.json"),
+    )
+    work = tmp_path / "remote-work"
+    work.mkdir()
+    detect_outs = []
+
+    def run(argv, *, timeout):
+        if argv[0] == "detect":
+            detected = Path(argv[argv.index("--out") + 1])
+            detect_outs.append(detected)
+            descriptor = {
+                "samples": int(argv[argv.index("--samples") + 1]),
+                "sample_rate": sample_rate,
+                "format": "s16le-mono",
+                "pcm_sha256": argv[argv.index("--sha256") + 1],
+                "clock": json.loads(argv[argv.index("--clock") + 1]),
+            }
+            bundle(detected, descriptor, "conflict")
+        else:
+            assert argv[0] == "verify"
+            detected = Path(argv[1])
+        return CompletedProcess(
+            argv,
+            0,
+            stdout=canonical(
+                {
+                    "schema": "phonotope-cli/1",
+                    "status": "ok",
+                    "operation": argv[0],
+                    "result": summary(detected),
+                }
+            ),
+        )
+
+    pinned = SimpleNamespace(identity={"version": "phonotope 2026.10.5"}, run=run)
+    with writer(tmp_path / "published") as output:
+        speech_map, vocal_path = retain(
+            output,
+            PhonotopeRegionsAdapter().observe(
+                reference,
+                pinned,
+                work_directory=work,
+                options={"device": "cpu", "threads": 1},
+            ),
+        )
+    assert len(detect_outs) == 1
+    assert not detect_outs[0].is_relative_to(work)
+    assert not detect_outs[0].parent.exists()
+    assert vocal_path is not None
+    assert vocal_path.is_relative_to(work)
+    assert vocal_path.is_file()
+    assert vocal_path.stat().st_size > 0
+    assert speech_map.options["vocal_evidence"]["track"]["path"] == "aed.track"

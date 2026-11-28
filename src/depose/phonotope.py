@@ -508,11 +508,9 @@ def _map(paths, evidence, reference, references, *, track_references=None):
 
 class PhonotopeRegionsAdapter:
     def observe(self, reference, executable, *, work_directory, options):
-        temporary = Path(tempfile.mkdtemp(prefix="regions-", dir=work_directory))
-        directory = temporary / "bundle"
         execution_facts = {}
-        vocal_path = None
-        try:
+        with tempfile.TemporaryDirectory(prefix="depose-phonotope-") as scratch:
+            directory = Path(scratch) / "bundle"
             detected = _invoke(executable, ["detect", "--pcm", str(reference.path), "--clock",
                 json.dumps(reference.clock.to_dict(), separators=(",", ":")), "--sha256", str(reference.content.sha256),
                 "--samples", str(reference.samples), "--out", str(directory), "--device", options["device"],
@@ -547,11 +545,16 @@ class PhonotopeRegionsAdapter:
             vocal = speech_map.options.get("vocal_evidence")
             observed = replace(speech_map, options={**speech_map.options, "phonotope_execution": execution_facts,
                                "bundle": {"manifest": manifest_ref.to_dict(), "files": retained, **verified}})
-            vocal_path = paths[vocal["track"]["path"]] if vocal else None
+            vocal_path = None
+            if vocal:
+                stage = Path(tempfile.mkdtemp(prefix="regions-", dir=work_directory))
+                try:
+                    vocal_path = stage / Path(vocal["track"]["path"]).name
+                    shutil.copyfile(paths[vocal["track"]["path"]], vocal_path)
+                except BaseException:
+                    shutil.rmtree(stage, ignore_errors=True)
+                    raise
             return observed, vocal_path
-        finally:
-            if vocal_path is None:
-                shutil.rmtree(temporary)
 
     def classify(self, reference, executable, *, work_directory, options, writer):
         from .pipeline.retention import retain
