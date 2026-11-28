@@ -76,7 +76,7 @@ def test_progress_respects_no_color_ascii_and_truncation(monkeypatch):
     assert raw.endswith("\r\x1b[K")
 
 
-def test_progress_real_pty_ticks_and_clears_without_braille(monkeypatch):
+def test_progress_real_pty_renders_event_driven_without_braille(monkeypatch):
     import os
     import pty
     import select
@@ -86,11 +86,10 @@ def test_progress_real_pty_ticks_and_clears_without_braille(monkeypatch):
     try:
         monkeypatch.delenv("NO_COLOR", raising=False)
         monkeypatch.setenv("TERM", "xterm-256color")
-        monkeypatch.setattr("depose.progress._TICK_SECONDS", 0.02)
         with os.fdopen(slave_fd, "w", encoding="utf-8", buffering=1) as slave:
             progress = Progress(slave)
             progress("prepare")
-            time.sleep(0.06)
+            time.sleep(0.05)
             progress("chunk", route="openrouter:microsoft/mai-transcribe-2", chunk=2, chunks=4)
             time.sleep(0.05)
             progress.finish()
@@ -110,6 +109,7 @@ def test_progress_real_pty_ticks_and_clears_without_braille(monkeypatch):
         assert not _has_braille(output)
         assert "prepare" in output
         assert "2/4 chunks" in output
+        assert output.count("\r") == 3
         assert output.endswith("\r\x1b[K")
     finally:
         os.close(master_fd)

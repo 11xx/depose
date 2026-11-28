@@ -1,4 +1,9 @@
-"""Render live terminal progress on stderr without mixing it with structured results."""
+"""Render event-driven terminal progress on stderr without mixing it with structured results.
+
+Redraws strictly on phase, chunk, and file transitions (never on an idle timer)
+and omits trailing line erasures unless the line shrinks so terminal mouse
+selections remain intact while slow work runs.
+"""
 from __future__ import annotations
 
 import io
@@ -13,7 +18,6 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _UNICODE_FRAMES = ("◐", "◓", "◑", "◒")
 _ASCII_FRAMES = ("-", "\\", "|", "/")
 _BAR_WIDTH = 16
-_TICK_SECONDS = 0.14
 _ETA_MIN_ELAPSED = 2.0
 _KIB = 1024.0
 _MIB = 1024.0 * 1024.0
@@ -43,17 +47,6 @@ def _use_unicode(stream) -> bool:
 
 def _use_color() -> bool:
     return not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
-
-
-def _is_real_tty(stream) -> bool:
-    try:
-        fd = stream.fileno()
-    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-        return False
-    try:
-        return os.isatty(fd)
-    except OSError:
-        return False
 
 
 def _terminal_width(stream) -> int:
@@ -151,7 +144,7 @@ def _push_bar(spans: list[tuple[str, str]], fraction: float, unicode_mode: bool,
         spans.append(("]", _DIM))
 
 
-def _format_spans(spans: list[tuple[str, str]], max_cols: int, unicode_mode: bool, color: bool) -> str:
+def _format_spans(spans: list[tuple[str, str]], max_cols: int, unicode_mode: bool, color: bool) -> tuple[str, int]:
     total_cols = sum(_char_width(ch) for text, _ in spans for ch in text)
     truncated = total_cols > max_cols
     ellipsis = "…" if unicode_mode else "..."
@@ -188,23 +181,23 @@ def _format_spans(spans: list[tuple[str, str]], max_cols: int, unicode_mode: boo
             parts.append(_DIM)
             active = _DIM
         parts.append(ellipsis)
+        used += ellipsis_cols
 
     if color and active != _PLAIN:
         parts.append(_RESET)
-    return "".join(parts)
+    return "".join(parts), used
 
 
 class Progress:
     def __init__(self, stream):
         self.stream = stream
         self.tty = bool(stream.isatty())
-        self._real_tty = self.tty and _is_real_tty(stream)
         self._unicode = _use_unicode(stream)
         self._color = _use_color()
         self._lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
         self._drawn = False
+        self._prev_cols = 0
+        self._last_line = ""
         self._frame_index = 0
         self._started = time.monotonic()
         self._phase_started = self._started
@@ -219,31 +212,7 @@ class Progress:
         self._bytes_total: int = 0
         self._item: str = ""
 
-    def _start_ticker(self) -> None:
-        if not self._real_tty or self._thread is not None:
-            return
-        self._stop.clear()
-        thread = threading.Thread(target=self._tick_loop, name="depose-progress", daemon=True)
-        self._thread = thread
-        thread.start()
-
-    def _stop_ticker(self) -> None:
-        thread = self._thread
-        if thread is None:
-            return
-        self._stop.set()
-        thread.join(timeout=0.5)
-        self._thread = None
-
-    def _tick_loop(self) -> None:
-        while not self._stop.wait(_TICK_SECONDS):
-            with self._lock:
-                if self._phase is None or self._stop.is_set():
-                    break
-                self._frame_index += 1
-                self._draw_locked()
-
-    def _render_locked(self, now: float) -> str:
+    def _render_locked(self, now: float) -> tuple[str, int]:
         frames = _UNICODE_FRAMES if self._unicode else _ASCII_FRAMES
         frame = frames[self._frame_index % len(frames)]
         spans: list[tuple[str, str]] = [(frame, _ACCENT)]
@@ -308,14 +277,19 @@ class Progress:
 
         return _format_spans(spans, max_cols, self._unicode, self._color)
 
-    def _draw_locked(self) -> None:
+    def _draw_locked(self, now: float) -> None:
         if self._phase is None:
             return
-        line = self._render_locked(time.monotonic())
+        line, cols = self._render_locked(now)
+        if self._drawn and line == self._last_line:
+            return
+        erase = "\x1b[K" if (self._drawn and cols < self._prev_cols) else ""
         try:
-            self.stream.write(f"\r{line}\x1b[K")
+            self.stream.write(f"\r{line}{erase}")
             self.stream.flush()
             self._drawn = True
+            self._prev_cols = cols
+            self._last_line = line
         except OSError:
             pass
 
@@ -328,9 +302,10 @@ class Progress:
         except OSError:
             pass
         self._drawn = False
+        self._prev_cols = 0
+        self._last_line = ""
 
     def finish(self) -> None:
-        self._stop_ticker()
         with self._lock:
             self._clear_locked()
             self._phase = None
@@ -379,5 +354,4 @@ class Progress:
                 self._chunks = 0
                 self._details = tuple(_clean(v) for v in detail.values() if v is not None and str(v))
             self._frame_index += 1
-            self._draw_locked()
-        self._start_ticker()
+            self._draw_locked(now)
