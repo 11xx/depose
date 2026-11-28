@@ -50,7 +50,7 @@ The compositor session must export `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGN
 
 The packaged units are listed by `depose dictation units`. The installer writes its copies under the XDG data directory. User units and drop-ins in the XDG configuration directory take precedence.
 
-Bind a separate shortcut to `depose dictation paste` to reinsert the latest available words in the focused field. Bind the recording key's press to `depose dictation start` and release to `depose dictation stop`. Use compositor bindings that suppress repeats and consume the key. A release queues the completed take for the existing dictation setup. The selected route, dictionary, ZDR policy, shared daily cap and per-request cap apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
+Bind a separate shortcut to `depose dictation paste` to reinsert the latest available words in the focused field. Bind the recording key's press to `depose dictation start` and release to `depose dictation stop`. Use compositor bindings that suppress repeats and consume the key. A release queues the completed take for the existing dictation setup. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
 
 ## Recordings, transcripts and retry
 

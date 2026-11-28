@@ -118,7 +118,10 @@ def test_price_is_rechecked_before_each_request(context, monkeypatch, change, co
                 replace(c, usd_per_1000min=rate) if c.backend == "openai" and c.model == "gpt-transcribe" else c
                 for c in original()))
         return HTTPResponse(200, b'{"text":"Example"}')
-    result = provide(cloud_request(request), store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
+    submitted = cloud_request(request)
+    if change == "ceiling":
+        submitted = submitted.with_values({"cloud.max_cost_usd": 0.20})
+    result = provide(submitted, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
     assert len(calls) == 1
     assert code in {p.code for p in result.problems}
     assert result.status.processing is Processing.UNAVAILABLE
@@ -170,7 +173,8 @@ def test_reported_cost_and_padding_guard_later_requests(context):
     def transport(payload):
         calls.append(payload)
         return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.2}}')
-    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=121), http_transport=transport)
+    result = provide(request.with_values({"cloud.max_cost_usd": 0.20}), store=store, policy=policy,
+                     runner=TransportTools(duration=121), http_transport=transport)
     assert len(calls) == 1
     assert ErrorCode.COST_CEILING_EXCEEDED in {p.code for p in result.problems}
     assert summary(Path(request["output.bundle_dir"]))["inference"]["actual_cost_usd"] == .2

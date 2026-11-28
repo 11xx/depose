@@ -143,7 +143,7 @@ def test_finished_checkpoint_job_reuses_verified_evidence_before_dispatch(contex
 
     run_with(monkeypatch, store=store, policy=policy, runner=tools,
              http_transport=lambda _: pytest.fail("unexpected cloud dispatch"))
-    argv = [str(source), "--output-dir", str(output)]
+    argv = [str(source), "--output-dir", str(output), "--max-cost", "0.20"]
     with monkeypatch.context() as patch:
         patch.setattr(everyday, "run_job", lambda *args, **kwargs: pytest.fail("checkpoint job redispatched"))
         assert cli.main(argv) == 0

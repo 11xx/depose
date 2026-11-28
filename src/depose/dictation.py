@@ -34,6 +34,7 @@ def resolve(form, ceiling, *, source="-"):
     model = form.get("model", "dictation")
     setup = model if model in setups.names(configured) else "dictation"
     fields = configured.values | setups.BUILT_IN.get(setup, {}) | configured.setups.get(setup, {})
+    setup_fields = setups.BUILT_IN.get(setup, {}) | configured.setups.get(setup, {})
     retention = form.get("retention", fields.get(RETENTION))
     pinned = model if model != setup else fields.get("routing.model")
     if pinned:
@@ -42,7 +43,8 @@ def resolve(form, ceiling, *, source="-"):
             row = catalog.read_view().candidate(backend, name)
             if row is None or row.zdr is not True:
                 raise refusal("model", "Cloud dictation requires a ZDR-qualified route")
-    cost = fields.get("cloud.max_cost_usd", ceiling)
+    caps = [limit for limit in (ceiling, setup_fields.get("cloud.max_cost_usd")) if limit is not None]
+    max_cost = min(caps) if caps else None
     backend = fields.get("routing.backend", "auto") if model == setup else "auto"
     overrides = {
         **EVIDENCE_OPTIONS,
@@ -55,7 +57,7 @@ def resolve(form, ceiling, *, source="-"):
         "routing.profile": fields.get("routing.profile") if model == setup else None,
         "routing.compute_type": fields.get("routing.compute_type") if model == setup else None,
         "layers": (), "readings": None, "custody.retain_source": False, "custody.hold_only": False,
-        "cloud.max_cost_usd": min(ceiling, cost), "cloud.mai_diarization": False,
+        "cloud.max_cost_usd": max_cost, "cloud.mai_diarization": False,
         RETENTION: "none" if retention == "none" else "receipt",
     }
     if "prompt" in form:
@@ -83,7 +85,7 @@ def _failure(code):
 class DictationEngine:
     """Shared execution policy for dictation surfaces."""
 
-    def __init__(self, *, request_usd, daily_usd, transport):
+    def __init__(self, *, request_usd=None, daily_usd=None, transport):
         self.request_usd = request_usd
         self.exposure = DailyExposure(daily_usd)
         self.transport = transport
@@ -114,16 +116,20 @@ class DictationEngine:
     def run(self, request, policy, *, surface, mark_exposed=None, **seams):
         def guard(estimate):
             if request[RETENTION] == "none":
-                # A cloud response can report a charge despite a zero quote. A write-free request
-                # cannot reserve or record that possible exposure.
-                raise ProviderFailure(Problem.make(ErrorCode.COST_UNVERIFIABLE,
-                                                   "Cloud dispatch cannot be accounted for with retention none"))
-            settle = self.exposure.reserve(estimate)
+                if self.exposure.ceiling is not None:
+                    # A cloud response can report a charge despite a zero quote. A write-free request
+                    # cannot reserve or record that possible exposure.
+                    raise ProviderFailure(Problem.make(ErrorCode.COST_UNVERIFIABLE,
+                                                       "Cloud dispatch cannot be accounted for with retention none"))
+                settle = None
+            else:
+                settle = self.exposure.reserve(estimate)
             if mark_exposed is not None:
                 try:
                     mark_exposed()
                 except Exception:
-                    settle(0, unsent=True)
+                    if settle is not None:
+                        settle(0, unsent=True)
                     raise ProviderFailure(Problem.make(ErrorCode.COST_UNVERIFIABLE,
                         "Possible cloud exposure could not be recorded", field="source.exposure")) from None
             return settle
@@ -135,7 +141,7 @@ class DictationEngine:
 
 
 class Dictation(DictationEngine):
-    def __init__(self, *, request_usd, daily_usd, transport, recovery=None):
+    def __init__(self, *, request_usd=None, daily_usd=None, transport, recovery=None):
         super().__init__(request_usd=request_usd, daily_usd=daily_usd, transport=transport)
         self.recovery = recovery or Recovery()
 
@@ -259,7 +265,7 @@ def _service(recovery=None):
 
 def service_options(configured):
     limits = configured.service_limits
-    return {"request_usd": limits.get("request_usd", 0.02), "daily_usd": limits.get("daily_usd", 0.20),
+    return {"request_usd": limits.get("request_usd"), "daily_usd": limits.get("daily_usd"),
             "transport": HTTPTransport(trust_env=False)}
 
 

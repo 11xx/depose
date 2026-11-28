@@ -348,7 +348,7 @@ def select(groups, fixed, minimum, required, preferred, optional, ceiling, *, pr
                 if count >= minimum and primary_ok and required <= coverage for cost, passes in values]
     if not feasible:
         return None, False
-    affordable = [item for item in feasible if item[0] <= Fraction(str(ceiling))]
+    affordable = feasible if ceiling is None else [item for item in feasible if item[0] <= Fraction(str(ceiling))]
     if not affordable:
         return min(feasible, key=lambda item: (item[0], len(item[1]), tuple(c.rank for c in item[1])))[1], False
     return min(affordable, key=lambda item: (len(item[1]), -len(item[2] & preferred),

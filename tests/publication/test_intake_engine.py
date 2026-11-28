@@ -365,3 +365,39 @@ def test_long_recording_uses_real_chunks_and_requires_complete_pass(recording, t
     (row,) = receipt()
     assert row["audio_seconds"] > 259 and row["cloud_posts"] == len(payloads)
     assert row["outcome"] == ("partial" if incomplete else "succeeded")
+
+
+def test_native_dictation_limits_are_opt_in_and_ignore_evidence_usage(recording, transport):
+    from datetime import datetime, timezone
+
+    path = recording()
+    config = settings.settings_path()
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f'[cloud]\nmax_cost_usd = 0.0\n[setups.dictation.routing]\nmodel = "{ROUTE}"\n')
+    usage._append({"time": datetime.now(timezone.utc).isoformat(), "surface": "run", "outcome": "succeeded",
+                   "estimated_usd": 15.0, "reported_usd": 15.0, "cloud_posts": 15, "reused": False})
+    posts = []
+
+    def handle(request):
+        posts.append(uploaded(request))
+        return response(200, {"text": CONTENT, "usage": {"cost": 0.0007}})
+
+    transport(handle)
+    engine = NativeEngine()
+    try:
+        assert engine.transcribe(path, lambda: None) == CONTENT
+    finally:
+        engine.close()
+    assert len(posts) == 1
+
+    # Opt-in daily_usd tracks dictation only, not the $15 evidence receipt.
+    configure(request=0.02, daily=0.0014)
+    engine = NativeEngine()
+    try:
+        assert engine.transcribe(path, lambda: None) == CONTENT
+        with pytest.raises(NativeTranscriptionError) as failure:
+            engine.transcribe(path, lambda: None)
+        assert failure.value.code == "cost-ceiling-exceeded"
+    finally:
+        engine.close()
+    assert len(posts) == 2

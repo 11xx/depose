@@ -16,7 +16,7 @@ BUILT_IN: dict[str, dict] = {
     "evidence": {"routing.setup_order": "evidence"},
     "notes": {"routing.setup_order": "protected", RETENTION: "receipt", "routing.zdr": True, "regions.mode": "observe"},
     "dictation": {"routing.setup_order": "protected", RETENTION: "receipt", "routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False,
-                  "regions.mode": "off", "regions.requires_regions": False},
+                  "cloud.max_cost_usd": None, "regions.mode": "off", "regions.requires_regions": False},
 }
 SUMMARIES = {
     "cli": "What the bare command uses.",
@@ -113,7 +113,8 @@ def reference() -> str:
     """The built-in setups as the reference documentation prints them."""
     lines = ["| Setup | For | Sets |", "|---|---|---|"]
     for name, fields in BUILT_IN.items():
-        sets = ", ".join(f"`{key} = {str(value).lower() if TABLE[key].kind == 'boolean' else value}`"
-                         for key, value in fields.items()) or "nothing"
+        sets = ", ".join(
+            f"`{key} = {'unset' if value is None else str(value).lower() if TABLE[key].kind == 'boolean' else value}`"
+            for key, value in fields.items()) or "nothing"
         lines.append(f"| `{name}` | {SUMMARIES[name]} | {sets} |")
     return "\n".join(lines) + "\n"

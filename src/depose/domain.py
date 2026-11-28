@@ -414,7 +414,7 @@ class CostEstimate(Wire):
     duration_seconds: float
     usd_per_minute: float | None
     estimated_usd: float | None
-    ceiling_usd: float = 0.20
+    ceiling_usd: float | None = None
     price_evidence: Reference | None = None
 
     def __post_init__(self):

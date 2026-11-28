@@ -31,25 +31,9 @@ def _amount(value):
     return amount
 
 
-def _recorded_exposure(day, state):
-    total = Decimal(0)
-    with usage.read_ledger(enriched=False, path=state) as lines:
-        for line in lines:
-            row = json.loads(line, parse_float=Decimal)
-            if not line.endswith(b"\n"):
-                raise ValueError("Incomplete usage receipt")
-            stamp = datetime.fromisoformat(row["time"])
-            if (stamp.astimezone().date().isoformat() != day or row.get("surface") in usage.EXPOSURE_SURFACES
-                    or row.get("reused") is True or row.get("cloud_posts") == 0):
-                continue
-            values = [row[k] for k in ("estimated_usd", "reported_usd") if row.get(k) is not None]
-            total += max(_amount(value) for value in values)
-    return total
-
-
 class DailyExposure:
-    def __init__(self, ceiling):
-        self.ceiling = _amount(ceiling)
+    def __init__(self, ceiling=None):
+        self.ceiling = None if ceiling is None else _amount(ceiling)
 
     def reserve(self, estimate):
         state = usage._directory()
@@ -82,7 +66,7 @@ class DailyExposure:
                 updated = total + change
                 if updated < 0:
                     raise ValueError("Negative exposure")
-                if admit and updated + _recorded_exposure(day, state) > self.ceiling:
+                if admit and self.ceiling is not None and updated > self.ceiling:
                     raise ProviderFailure(Problem.make(ErrorCode.COST_CEILING_EXCEEDED, "Local daily ceiling reached"))
                 _durability.replace_bytes_at(fd, day, str(updated).encode("ascii"))
         except (OSError, ValueError, KeyError, TypeError, OverflowError, InvalidOperation, RecursionError) as exc:

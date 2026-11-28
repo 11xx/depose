@@ -8,7 +8,7 @@ text so a recording can be checked, compared and transcribed again.
 
 The command acquires URL or local media, retains native Opus or a recorded Opus
 transcode, and tries the configured preferred kind, local by default. Cloud execution requires a dated
-price estimate within the job's cost ceiling, $0.20 by default. Transcription
+price estimate and enforces a job cost ceiling when `cloud.max_cost_usd` (`--max-cost`) is configured. Transcription
 never installs an engine or downloads a model.
 
 Local media needs an audio stream that ffprobe reads. Its duration comes from

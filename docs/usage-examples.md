@@ -86,11 +86,9 @@ retention; it does not request unsupported speaker or event tracks.
 
 ## Cloud cost
 
-The ceiling, `cloud.max_cost_usd`, defaults to $0.20 per job, shared by all passes, uploads, padding and
-fallback attempts. Every cloud request rechecks price evidence and remaining
-budget. `--max-cost` changes the ceiling; `--price-max-age-days` defaults to 90.
+`cloud.max_cost_usd` is unset by default. Set `--max-cost` or `[cloud] max_cost_usd` to enforce a per-job ceiling shared by all passes, uploads, padding and fallback attempts. Every cloud request checks price evidence and, when a ceiling is configured, remaining budget; `--price-max-age-days` defaults to 90.
 Missing, future-dated or stale prices produce `cost-unverifiable`; excessive
-estimates produce `cost-ceiling-exceeded`. Recovery is to raise the ceiling or
+estimates produce `cost-ceiling-exceeded`. Recovery is to raise or unset the ceiling or
 make the local route available; cloud-preferred requests can fall back to local.
 Fallback-disabled refusals also offer allowing fallback or using the other kind.
 Provider-reported charges may exceed estimates;

@@ -90,11 +90,12 @@ same admission rules. TCP delivery is observed through the response write. Recov
 has no callback from the client's paste step.
 
 Explicit `retention=none`, or a setup's `output.retention = "none"`, leaves no receipt,
-daily reservation or recovery recording on success or failure. Paid work is refused
-in this mode because the service cannot persist its exposure. A verified explicit local
-route remains usable in write-free mode.
+daily reservation or recovery recording on success or failure. When `[service] daily_usd`
+is configured, paid cloud work is refused in write-free mode because the service cannot
+persist its daily exposure; a verified explicit local route remains usable.
 
-Set shared service and replay limits in the token-free settings table.
+Optional dictation spend limits live in the token-free `[service]` settings table and are
+unset by default:
 
 ```toml
 [service]
@@ -102,18 +103,20 @@ request_usd = 0.02
 daily_usd = 0.20
 ```
 
-The request cap is further limited by the setup's `cloud.max_cost_usd`. The service reads
-its limits at startup. Before every cloud POST it checks the current catalog price and
-atomically reserves the conservative quote against the local calendar day's exposure.
-State is shared across service processes and replay and survives a restart. A verified
-connection refusal releases its reservation. A submitted POST counts its quote until the
-day ends, or a greater reported USD charge when known. This includes retries and
-fallbacks. A catalog quote bounds admission. Provider billing can still exceed a quote.
-Unknown billing stays reserved. Ambiguous failures do not trigger another automatic
-upload. The usage report distinguishes client wall time from observed provider time
-and leaves the actual USD amount absent when it is unavailable.
+Dictation limits are independent of top-level `[cloud] max_cost_usd` and of CLI or evidence
+runs. The per-request cap combines `[service] request_usd` with any setup-specific
+`[setups.NAME.cloud] max_cost_usd` when either is set. The service reads its limits at
+startup. Before every cloud POST it checks the current catalog price and, outside write-free
+mode, atomically reserves the conservative quote against the local calendar day's dictation
+exposure. State is shared across dictation service processes, desktop dictation, and replay,
+and survives a restart. A verified connection refusal releases its reservation. A submitted
+POST counts its quote until the day ends, or a greater reported USD charge when known. This
+includes retries and fallbacks. A catalog quote bounds admission when a cap is configured.
+Provider billing can still exceed a quote. Unknown billing stays reserved. Ambiguous
+failures do not trigger another automatic upload. The usage report distinguishes client wall
+time from observed provider time and leaves the actual USD amount absent when it is
+unavailable.
 
-The daily check also counts existing usage receipts from other commands for that day,
-using the greater of the estimated and reported amounts when available. The service
-does not govern in-flight CLI jobs or unrecorded spend by other clients. Unreadable or
-unverifiable accounting prevents a new paid service request.
+The daily counter tracks dictation surfaces (`serve`, `replay`, and desktop `dictation`)
+only; CLI and evidence runs recorded in `usage.jsonl` do not count toward `[service] daily_usd`.
+Unreadable or unverifiable dictation exposure accounting prevents a new paid service request.

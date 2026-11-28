@@ -136,7 +136,7 @@ Retained evidence preserves the underlying observations in either mode.
 | `cli` | What the bare command uses. | `routing.setup_order = evidence` |
 | `evidence` | A bundle for a program that reads evidence. | `routing.setup_order = evidence` |
 | `notes` | The user's own speech, kept as notes. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.zdr = true`, `regions.mode = observe` |
-| `dictation` | The user's own speech, typed where the cursor is. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off`, `regions.requires_regions = false` |
+| `dictation` | The user's own speech, typed where the cursor is. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `cloud.max_cost_usd = unset`, `regions.mode = off`, `regions.requires_regions = false` |
 
 `depose setup list` names every setup and `depose setup show NAME` prints the
 request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named.
@@ -272,7 +272,7 @@ a list as `KEY=a,b`.
 
 | Key | Takes | Default | Flag | Meaning |
 |---|---|---|---|---|
-| `cloud.max_cost_usd` | a number at least 0 | `0.2` | `--max-cost` | Ceiling in US dollars shared by every cloud pass of a run |
+| `cloud.max_cost_usd` | a number at least 0 | unset | `--max-cost` | Optional ceiling in US dollars shared by every cloud pass of a run |
 | `cloud.price_max_age_days` | a whole number at least 0 | `90` | `--price-max-age-days` | Age in days past which an observed price no longer verifies a cost |
 | `cloud.mai_diarization` | true or false | true | `--mai-diarization`, `--no-mai-diarization` | Ask MAI routes for chunk-local speakers, which regroup their text into turns |
 | `cloud.regroup_max_gap_seconds` | a number from 0 to 10 | `2.0` |  | Longest silence between fragments regrouped into one turn |

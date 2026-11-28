@@ -35,7 +35,10 @@ def test_local_first_then_eligible_preset_order(policy, tmp_path):
 
 
 def test_unavailable_local_and_expensive_cloud_candidates_are_skipped(policy):
-    response, resolved = plan(policy.with_values({"routing.preset": "best"}), duration=3600)
+    _, uncapped = plan(policy.with_values({"routing.preset": "best"}), duration=3600)
+    assert "openai:gpt-transcribe" in [entry.route.id for entry in uncapped.routes]
+    capped = policy.with_values({"routing.preset": "best", "cloud.max_cost_usd": 0.20})
+    response, resolved = plan(capped, duration=3600)
     assert [entry.route.id for entry in resolved.routes] == [
         "openrouter:microsoft/mai-transcribe-2", "openrouter:example/steady",
         "openai:example-mini",
@@ -48,7 +51,7 @@ def test_unavailable_local_and_expensive_cloud_candidates_are_skipped(policy):
     assert skipped["openai:gpt-transcribe"].reason == "ineligible"
     assert skipped["openai:gpt-transcribe"].eligibility_reasons == ("cost-ceiling-exceeded",)
     assert skipped["openrouter:example/outside"].reason == "outside-preset"
-    listed = provider_list(policy, 3600, bounds=ProviderBounds(100))
+    listed = provider_list(capped, 3600, bounds=ProviderBounds(100))
     assert response.counts["selected"] + response.counts["skipped"] == listed.counts["total"]
 
 
@@ -125,7 +128,7 @@ def test_plan_retains_stable_snapshot_and_selection_evidence(policy):
     _, longer = plan(policy, duration=601)
     assert longer.catalog_sha256 == first.catalog_sha256
     assert longer.scope_sha256 != first.scope_sha256
-    assert first.policy["max_cost_usd"] == 0.20
+    assert first.policy["max_cost_usd"] is None
     assert first.cloud_fallback_triggers == (
         "engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed",
         "local-resources-unavailable",

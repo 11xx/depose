@@ -33,12 +33,13 @@ def test_a_promotion_is_charged_against_the_ceiling_through_its_last_day_and_the
     others = catalog.cloud_candidates()
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(
         PROMOTED if row.model == PROMOTED.model else row for row in others))
-    last = rows(replace(policy, as_of=LAST_DAY), duration=3600)[ROUTE]
+    capped = policy.with_values({"cloud.max_cost_usd": 0.20})
+    last = rows(replace(capped, as_of=LAST_DAY), duration=3600)[ROUTE]
     assert last["eligible"] and last["cost"]["estimated_usd"] == 0.09
     assert last["price_evidence"]["promotion"] == {"usd_per_minute": 0.0015, "last_day": LAST_DAY,
                                                    "sources": list(PROMOTED.promotion.sources), "applied": True}
     assert last["price_evidence"]["sources"] == list(PROMOTED.promotion.sources)
-    after = rows(replace(policy, as_of="2026-10-21"), duration=3600)[ROUTE]
+    after = rows(replace(capped, as_of="2026-10-21"), duration=3600)[ROUTE]
     assert after["reasons"] == ["cost-ceiling-exceeded"] and after["cost"]["estimated_usd"] == 0.36
     assert not after["price_evidence"]["promotion"]["applied"]
     assert after["price_evidence"]["sources"] == list(PROMOTED.price_sources)

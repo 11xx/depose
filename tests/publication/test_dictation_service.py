@@ -433,3 +433,38 @@ def test_named_setup_inherits_local_routing_and_write_free_retention(service, tm
     assert not upstream.requests, "An inherited local-only setup sent audio upstream"
     assert (status, result) == (200, {"text": "Example"})
     assert not usage._directory().exists()
+
+
+def test_service_limits_are_opt_in_and_isolated_from_evidence_spend(service):
+    from datetime import datetime, timezone
+
+    path = dictation.settings.settings_path()
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("[cloud]\nmax_cost_usd = 0.0\n")
+    usage._append({"time": datetime.now(timezone.utc).isoformat(), "surface": "run", "outcome": "succeeded",
+                   "estimated_usd": 12.0, "reported_usd": 12.0, "cloud_posts": 12, "reused": False})
+
+    opts = dictation.service_options(dictation.settings.read())
+    assert opts["request_usd"] is None and opts["daily_usd"] is None
+
+    # Uncapped by default: ignores top-level [cloud] max_cost_usd and evidence usage receipts.
+    uncapped_fake = Fake(success(model=MAI), success(model=MAI))
+    uncapped = dictation.Dictation(request_usd=None, daily_usd=None, transport=uncapped_fake)
+    assert call(uncapped, model="dictation") == (200, {"text": "dictated text"})
+    assert call(uncapped, model=MAI, retention="none") == (200, {"text": "dictated text"})
+    assert len(uncapped_fake.requests) == 2
+
+    # Opt-in daily_usd ignores evidence receipts, enforces dictation's own spend, and blocks write-free paid work.
+    capped_fake = Fake(success(model=MAI, usage={"cost": 0.001}))
+    capped = service(capped_fake, daily=0.001, cost=None)
+    assert call(capped, model=MAI, retention="none")[0] == 402
+    assert call(capped, model="dictation") == (200, {"text": "dictated text"})
+    assert call(service(Fake(), daily=0.001, cost=None), model="dictation")[0] == 402
+
+    # Setup-specific dictation cap applies independently of top-level [cloud] max_cost_usd.
+    path.write_text("[cloud]\nmax_cost_usd = 10.0\n[setups.dictation.cloud]\nmax_cost_usd = 0.0\n")
+    setup_capped = Fake()
+    status, failure = call(dictation.Dictation(request_usd=None, daily_usd=None, transport=setup_capped),
+                           model="dictation")
+    assert (status, failure["error"]) == (402, "cost-ceiling-exceeded")
+    assert not setup_capped.requests

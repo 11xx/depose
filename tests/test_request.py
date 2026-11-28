@@ -93,7 +93,7 @@ def test_each_layer_overrides_the_one_before(monkeypatch):
     """Defaults, the settings file's top level, the built-in setup, `[setups.NAME]`, then the call."""
     key, name = "cloud.max_cost_usd", "probe"
     monkeypatch.setitem(setups.BUILT_IN, name, {key: 0.33})
-    assert resolve()[key] == TABLE[key].default == 0.20
+    assert resolve()[key] is TABLE[key].default is None
     configure("[cloud]\nmax_cost_usd = 0.31\n")
     assert resolve()[key] == 0.31
     assert resolve(setup=name)[key] == 0.33
@@ -101,6 +101,46 @@ def test_each_layer_overrides_the_one_before(monkeypatch):
     assert resolve(setup=name)[key] == 0.34
     assert resolve(setup=name, call={key: 0.35})[key] == 0.35
     assert resolve(setup="cli")[key] == 0.31
+
+
+def test_spend_limits_are_opt_in_and_dictation_limits_stay_separate_from_evidence():
+    from datetime import datetime, timezone
+    from depose import dictation, settings
+    from depose.dictation_state import DailyExposure
+    from depose.pipeline import usage
+
+    assert resolve()["cloud.max_cost_usd"] is None
+    assert assignments(["cloud.max_cost_usd="]) == {"cloud.max_cost_usd": None}
+    assert dictation.service_options(settings.read())["request_usd"] is None
+    assert dictation.service_options(settings.read())["daily_usd"] is None
+
+    # Top-level [cloud] max_cost_usd governs normal CLI/evidence runs, not dictation.
+    configure("[cloud]\nmax_cost_usd = 0.05\n")
+    assert resolve(setup="cli")["cloud.max_cost_usd"] == 0.05
+    assert resolve(setup="evidence")["cloud.max_cost_usd"] == 0.05
+    assert resolve(setup="dictation")["cloud.max_cost_usd"] is None
+    request, _, _ = dictation.resolve({}, None)
+    assert request["cloud.max_cost_usd"] is None
+
+    # Explicit dictation limits apply independently of top-level [cloud] max_cost_usd.
+    configure("[cloud]\nmax_cost_usd = 0.05\n[service]\nrequest_usd = 0.03\ndaily_usd = 0.25\n")
+    opts = dictation.service_options(settings.read())
+    assert (opts["request_usd"], opts["daily_usd"]) == (0.03, 0.25)
+    assert dictation.resolve({}, opts["request_usd"])[0]["cloud.max_cost_usd"] == 0.03
+    configure("[cloud]\nmax_cost_usd = 0.01\n[setups.dictation.cloud]\nmax_cost_usd = 0.07\n")
+    assert resolve(setup="dictation")["cloud.max_cost_usd"] == 0.07
+    assert dictation.resolve({}, None)[0]["cloud.max_cost_usd"] == 0.07
+    assert dictation.resolve({}, 0.04)[0]["cloud.max_cost_usd"] == 0.04
+
+    # Non-dictation CLI/evidence usage receipts do not count against dictation's daily cap.
+    usage._append({"time": datetime.now(timezone.utc).isoformat(), "surface": "run", "outcome": "succeeded",
+                   "estimated_usd": 10.0, "reported_usd": 10.0, "cloud_posts": 10, "reused": False})
+    DailyExposure(None).reserve(0.50)(0.50)
+    capped = DailyExposure(0.60)
+    capped.reserve(0.10)(0.10)
+    with pytest.raises(ProviderFailure) as refused:
+        capped.reserve(0.01)
+    assert refused.value.problem.code is ErrorCode.COST_CEILING_EXCEEDED
 
 
 def test_every_flag_run_accepts_is_generated_from_the_table():

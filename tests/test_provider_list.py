@@ -30,9 +30,12 @@ def test_cloud_credentials_policy_and_input_checks_stay_independent(policy):
 def test_cost_duration_ceiling_and_exact_boundary(policy):
     cloud = rows(policy)["openai:gpt-transcribe"]
     assert cloud["cost"]["estimated_usd"] == 0.045
-    assert cloud["cost"]["ceiling_usd"] == 0.20
+    assert cloud["cost"]["ceiling_usd"] is None
     assert cloud["price_evidence"]["observed_on"] == "2026-10-05"
-    assert "cost-ceiling-exceeded" in rows(policy, duration=3600)[cloud["id"]]["reasons"]
+    assert rows(policy, duration=3600)[cloud["id"]]["eligible"]
+    capped = policy.with_values({"cloud.max_cost_usd": 0.20})
+    assert rows(capped)[cloud["id"]]["cost"]["ceiling_usd"] == 0.20
+    assert "cost-ceiling-exceeded" in rows(capped, duration=3600)[cloud["id"]]["reasons"]
     boundary = rows(policy.with_values({"cloud.max_cost_usd": 0.045}))[cloud["id"]]
     assert boundary["eligible"]
 

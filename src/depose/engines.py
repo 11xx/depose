@@ -61,6 +61,8 @@ class CloudBudget:
         return float(sum(Decimal(str(c)) for c in self.reported_costs))
 
     def exceeds(self, estimate, ceiling):
+        if ceiling is None:
+            return not math.isfinite(estimate)
         return not math.isfinite(estimate) or self.committed_usd + Fraction(str(estimate)) > Fraction(str(ceiling))
 
     def commit(self, estimate):

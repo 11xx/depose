@@ -230,7 +230,7 @@ def test_load_resource_failure_preserves_cause_and_requested_settings(context, t
     changes = [r.arguments["request_changes"] for r in problem.recovery if r.operation == "submit"]
     assert any(c.get("routing.compute_type") == "int8_float16" for c in changes)
     assert not any(c.get("routing.profile") == "cpu" for c in changes)
-    assert any(c.get("routing.preset") == "balanced" and c["cloud.max_cost_usd"] == .2 for c in changes)
+    assert any(c.get("routing.preset") == "balanced" and c["cloud.max_cost_usd"] is None for c in changes)
     action = "free system memory" if error_type == "MemoryError" else "free GPU memory"
     assert any(r.operation == "manual" and r.arguments["action"] == action for r in problem.recovery)
     directory = Path(request["output.bundle_dir"])

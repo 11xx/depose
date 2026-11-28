@@ -222,7 +222,7 @@ def _price(rate: float | None, description: str, local: bool, query: Audio,
                 "sources": list(sources),
                 "usd_per_minute": rate, "freshness": "invariant" if local else
                 ("unknown" if not known else "fresh" if fresh else "stale")}
-    within = verifiable and estimate <= policy.max_cost_usd
+    within = verifiable and (policy.max_cost_usd is None or estimate <= policy.max_cost_usd)
     reason = "cost-ceiling-exceeded" if verifiable else "cost-unverifiable"
     return evidence, cost, _check("price", within, reason)
 

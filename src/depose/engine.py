@@ -284,9 +284,11 @@ def _plan(request, policy, runner, custodian_runner=None):
     total = None
     if estimates and None not in estimates:
         total = cost_upper_bound(sum(Fraction(str(value)) for value in estimates))
-    if total is not None and total > policy.max_cost_usd:
-        if not math.isfinite(total):
-            total = None
+    if total is not None and not math.isfinite(total):
+        total = None
+        problems.append(Problem.make(ErrorCode.COST_UNVERIFIABLE, "Combined cloud passes exceed finite cost bounds"))
+        planned = False
+    elif total is not None and policy.max_cost_usd is not None and total > policy.max_cost_usd:
         problems.append(Problem.make(ErrorCode.COST_CEILING_EXCEEDED, "Combined cloud passes exceed --max-cost",
                                      arguments={"estimated_usd": total, "max_cost_usd": policy.max_cost_usd}))
         planned = False

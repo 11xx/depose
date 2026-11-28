@@ -348,7 +348,7 @@ FIELDS: tuple[Field, ...] = (
     Field("audio.chunk_seconds", "number", 60.0, "Width of the fixed regions the audio is cut into", minimum=2,
           flag="--chunk-seconds"),
 
-    Field("cloud.max_cost_usd", "number", 0.20, "Ceiling in US dollars shared by every cloud pass of a run", minimum=0,
+    Field("cloud.max_cost_usd", "number", None, "Optional ceiling in US dollars shared by every cloud pass of a run", minimum=0,
           flag="--max-cost"),
     Field("cloud.price_max_age_days", "integer", 90, "Age in days past which an observed price no longer verifies a "
           "cost", minimum=0, flag="--price-max-age-days"),
