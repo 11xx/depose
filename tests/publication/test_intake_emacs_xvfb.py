@@ -31,12 +31,18 @@ def child(argv, env, **kwargs):
 
 
 @pytest.fixture
-def sandbox(monkeypatch):
-    for command in ("emacs", "emacsclient", "Xvfb", "xauth", "xdotool"):
+def sandbox(monkeypatch, tmp_path):
+    for command in ("bwrap", "emacs", "emacsclient", "Xvfb", "xauth", "xdotool"):
         if shutil.which(command) is None:
             pytest.skip(f"{command} is needed for the isolated Emacs fixture")
 
-    # Keep the Unix socket path short and put every editor resource in private state.
+    x11_tmp = tmp_path / "x11-tmp"
+    x11_tmp.mkdir()
+    os.chmod(x11_tmp, 0o1777)
+    (x11_tmp / ".X11-unix").mkdir()
+    os.chmod(x11_tmp / ".X11-unix", 0o1777)
+
+    # Keep the Unix socket path short and isolate Xvfb's /tmp and network namespace from the host.
     with tempfile.TemporaryDirectory(prefix="depose-emacs-", dir="/tmp") as directory, ExitStack() as stack:
         root = Path(directory)
         env = {
@@ -59,14 +65,28 @@ def sandbox(monkeypatch):
             Path(env[key]).mkdir(mode=0o700)
         monkeypatch.setenv("XDG_RUNTIME_DIR", env["XDG_RUNTIME_DIR"])
 
+        def boxed(*argv):
+            return [
+                "bwrap",
+                "--die-with-parent",
+                "--unshare-net",
+                "--ro-bind", "/", "/",
+                "--dev", "/dev",
+                "--proc", "/proc",
+                "--bind", str(x11_tmp), "/tmp",
+                "--bind", str(root), str(root),
+                "--",
+                *argv,
+            ]
+
         def run(*argv):
-            return subprocess.check_output(argv, env=env, stderr=subprocess.PIPE,
+            return subprocess.check_output(boxed(*argv), env=env, stderr=subprocess.PIPE,
                                            timeout=5, text=True).strip()
 
         cookie = secrets.token_hex(16)
         run("xauth", "add", ":0", "MIT-MAGIC-COOKIE-1", cookie)
         display = stack.enter_context(child(
-            ["Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-auth", env["XAUTHORITY"]],
+            boxed("Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-extension", "GLX", "-auth", env["XAUTHORITY"]),
             env, stdout=subprocess.PIPE,
         ))
         assert select.select([display.stdout], [], [], 5)[0], "private Xvfb failed to start"
@@ -77,14 +97,15 @@ def sandbox(monkeypatch):
 
         def daemon(name):
             process = stack.enter_context(child(
-                ["emacs", "-Q", f"--fg-daemon={name}"], env, stdout=subprocess.DEVNULL,
+                boxed("emacs", "-Q", f"--fg-daemon={name}"), env, stdout=subprocess.DEVNULL,
             ))
             path = root / "run" / "emacs" / name
             deadline = time.monotonic() + 5
             while not path.is_socket() and time.monotonic() < deadline and process.poll() is None:
                 time.sleep(0.01)
             assert path.is_socket(), "private Emacs failed to create its socket"
-            return process.pid, path
+            pid = int(run("emacsclient", "-a", "false", "-s", str(path), "--eval", "(emacs-pid)"))
+            return pid, path
 
         yield root, run, daemon
 
