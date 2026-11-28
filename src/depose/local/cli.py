@@ -79,7 +79,14 @@ def main(argv: list[str]) -> int:
         elif args.command == "list":
             result = model_status(paths)
         elif args.command == "fetch":
-            result = fetch_model(args.repo, args.revision, paths=paths, name=args.name, engine=args.engine)
+            from ..progress import Progress
+
+            progress = Progress(sys.stderr)
+            try:
+                result = fetch_model(args.repo, args.revision, paths=paths, name=args.name,
+                                     engine=args.engine, progress=progress)
+            finally:
+                progress.finish()
         elif args.command == "borrow":
             result = borrow_snapshot(args.repo, args.revision, engine=args.engine, paths=paths, name=args.name)
         elif args.command == "import":

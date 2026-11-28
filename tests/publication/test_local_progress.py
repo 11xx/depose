@@ -1,6 +1,7 @@
 """Per-chunk progress for local routes, followed from the worker's own output while it runs."""
 import io
 import json
+import re
 import sys
 import time
 
@@ -19,8 +20,17 @@ class TerminalStream(io.StringIO):
         return True
 
 
-PROGRESS = ("Phase:", "Chunk ")
+_ANSI_ESC = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SPINNER_FRAMES = ("◐ ", "◓ ", "◑ ", "◒ ", "- ", "\\ ", "| ", "/ ")
 TORN = b'{"schema":"ai-transcribe-worker-output/1","record":"tr'
+
+
+def _plain_frames(text: str) -> list[str]:
+    return [cleaned for raw in text.splitlines() if (cleaned := _ANSI_ESC.sub("", raw))]
+
+
+def _is_progress_frame(line: str) -> bool:
+    return line.startswith(_SPINNER_FRAMES)
 
 
 def paced_worker(scratch, *, startup=0.0, pause=0.0, reached=None):
@@ -65,8 +75,9 @@ def transcribe(context, root, monkeypatch, worker, stream):
 
 
 def test_terminal_shows_each_local_chunk_while_the_worker_runs(context, tmp_path, monkeypatch):
-    """A terminal sees `Chunk n/N: route` as the worker starts each local chunk, not silence until it exits."""
+    """A terminal sees chunk n/N and route progress as the worker starts each local chunk, not silence until it exits."""
     install_assets(context[1], tmp_path, profile="cpu")
+    monkeypatch.setenv("COLUMNS", "160")
     stream, shown, totals = TerminalStream(), [], []
 
     def reached(n, total):
@@ -75,29 +86,34 @@ def test_terminal_shows_each_local_chunk_while_the_worker_runs(context, tmp_path
             return shown.append(None)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            line = next((line for line in stream.getvalue().splitlines() if line.startswith(f"Chunk {n}/{total}: ")), None)
+            line = next((frame for frame in _plain_frames(stream.getvalue())
+                         if _is_progress_frame(frame) and f"{n}/{total} chunks" in frame), None)
             if line:
                 return shown.append(line)
             time.sleep(.01)
         shown.append(None)
 
     worker = paced_worker(tmp_path, pause=.25, reached=reached)
-    code, lines = transcribe(context, tmp_path / "output", monkeypatch, worker, stream)
+    code, raw_lines = transcribe(context, tmp_path / "output", monkeypatch, worker, stream)
     assert code == 0
-    route = next(line.removeprefix("Phase: transcribe ") for line in lines if line.startswith("Phase: transcribe "))
-    expected = [f"Chunk {n}/{totals[0]}: {route}" for n in range(1, totals[0] + 1)]
-    assert totals[0] > 1 and shown == expected
-    progress = [line for line in lines if line.startswith(PROGRESS)]
-    start = progress.index(f"Phase: transcribe {route}") + 1
-    assert progress[start:start + len(expected)] == expected
+    assert not any("\u2800" <= ch <= "\u28ff" for ch in stream.getvalue())
+    frames = _plain_frames(stream.getvalue())
+    progress_frames = [line for line in frames if _is_progress_frame(line)]
+    transcribe_frame = next(line for line in progress_frames if "transcribe " in line and "chunks" not in line)
+    route = transcribe_frame.split(" · ")[-1].split(" | ")[-1]
+    assert totals[0] > 1 and all(line is not None and route in line for line in shown)
+    assert len(shown) == totals[0]
+    start = progress_frames.index(transcribe_frame) + 1
+    for n, frame in enumerate(progress_frames[start:start + totals[0]], 1):
+        assert f"{n}/{totals[0]} chunks" in frame and route in frame
 
 
 def test_redirected_stderr_carries_no_local_chunk_progress(context, tmp_path, monkeypatch):
-    """Local chunk progress is terminal-only: a redirected stderr gets no `Chunk` or `Phase` line."""
+    """Local chunk progress is terminal-only: a redirected stderr gets no spinner or chunk progress."""
     install_assets(context[1], tmp_path, profile="cpu")
     code, lines = transcribe(context, tmp_path / "output", monkeypatch, paced_worker(tmp_path, pause=.15), io.StringIO())
     assert code == 0
-    assert not [line for line in lines if line.startswith(PROGRESS)]
+    assert not [line for line in lines if _is_progress_frame(line) or "chunks" in line]
 
 
 def test_following_leaves_the_parsed_worker_output_unchanged(context, tmp_path, monkeypatch):

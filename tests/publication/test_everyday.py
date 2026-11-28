@@ -102,7 +102,16 @@ class TerminalStream(io.StringIO):
         return True
 
 
-PROGRESS = ("Phase:", "Chunk ")
+_ANSI_ESC = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SPINNER_FRAMES = ("◐ ", "◓ ", "◑ ", "◒ ", "- ", "\\ ", "| ", "/ ")
+
+
+def _plain_frames(text: str) -> list[str]:
+    return [cleaned for raw in text.splitlines() if (cleaned := _ANSI_ESC.sub("", raw))]
+
+
+def _is_progress_frame(line: str) -> bool:
+    return line.startswith(_SPINNER_FRAMES)
 
 
 CHUNKED_CLOUD = ["--model", "openai:gpt-transcribe", "--chunk-seconds", "2"]
@@ -114,17 +123,27 @@ def test_terminal_stderr_shows_each_phase_and_cloud_chunk_as_it_starts(command, 
     tools.duration = 5
     stream, at_request = TerminalStream(), []
     def transport(payload):
-        at_request.append(stream.getvalue().splitlines()[-1])
+        at_request.append(_plain_frames(stream.getvalue())[-1])
         return HTTPResponse(200, b'{"text":"A different example","usage":{"cost":0.001}}')
     run_with(monkeypatch, store=store, policy=policy, runner=tools, worker=fake_worker, http_transport=transport)
     monkeypatch.setattr(sys, "stderr", stream)
     assert cli.main([*argv, *CHUNKED_CLOUD]) == 0
     route = "openai:gpt-transcribe"
-    assert at_request == [f"Chunk 1/2: {route}", f"Chunk 2/2: {route}"]
-    lines = stream.getvalue().splitlines()
-    assert [line for line in lines if line.startswith(PROGRESS)] == ["Phase: acquire", "Phase: prepare",
-        f"Phase: transcribe {route}", *at_request, "Phase: reconcile", "Phase: publish", "Phase: export"]
-    assert lines.index("Phase: export") < next(i for i, line in enumerate(lines) if line.startswith("Routes tried:"))
+    assert not any("\u2800" <= ch <= "\u28ff" for ch in stream.getvalue())
+    assert len(at_request) == 2
+    assert "1/2 chunks" in at_request[0] and route in at_request[0]
+    assert "2/2 chunks" in at_request[1] and route in at_request[1]
+    frames = _plain_frames(stream.getvalue())
+    progress_frames = [line for line in frames if _is_progress_frame(line)]
+    expected_markers = ["acquire ", "prepare ", "transcribe ", "1/2 chunks", "2/2 chunks", "reconcile ", "publish ", "export "]
+    cursor = 0
+    for marker in expected_markers:
+        found = next((i for i in range(cursor, len(progress_frames)) if marker in progress_frames[i]), None)
+        assert found is not None, (marker, progress_frames)
+        cursor = found + 1
+    export_idx = next(i for i, line in enumerate(frames) if _is_progress_frame(line) and "export " in line)
+    routes_idx = next(i for i, line in enumerate(frames) if line.startswith("Routes tried:"))
+    assert export_idx < routes_idx
 
 
 def test_redirected_stderr_adds_nothing_and_stdout_matches_a_terminal_run(command, tmp_path, capsys, monkeypatch):
@@ -138,13 +157,14 @@ def test_redirected_stderr_adds_nothing_and_stdout_matches_a_terminal_run(comman
             patched.setattr(sys, "stderr", stream)
             assert cli.main([argv[0], "--output-dir", str(root), *CHUNKED_CLOUD]) == 0
         out = capsys.readouterr().out
-        runs.append((out.replace(str(root), "ROOT"), re.sub(r"job-[0-9a-f]+", "JOB", stream.getvalue()).splitlines(),
+        runs.append((out.replace(str(root), "ROOT"), _plain_frames(re.sub(r"job-[0-9a-f]+", "JOB", stream.getvalue())),
                      read_bytes(Path(out.splitlines()[-1]))))
     (terminal_out, terminal_err, terminal_md), (redirected_out, redirected_err, redirected_md) = runs
     assert redirected_out == terminal_out and redirected_md == terminal_md
-    assert any(line.startswith(PROGRESS) for line in terminal_err)
+    assert any(_is_progress_frame(line) for line in terminal_err)
+    assert not any(_is_progress_frame(line) for line in redirected_err)
     def stable(lines):
-        return [line for line in lines if line and not line.startswith((*PROGRESS, "Bundle:", "Timings:"))]
+        return [line for line in lines if line and not _is_progress_frame(line) and not line.startswith(("Bundle:", "Timings:"))]
 
     assert stable(redirected_err) == stable(terminal_err)
 

@@ -231,7 +231,7 @@ def _set_name(paths: LocalPaths, name: str, model_digest: str) -> None:
 
 def fetch_model(repo: str, revision: str, *, paths: LocalPaths | None = None,
                 name: str | None = None, fetcher: ModelFetcher | None = None,
-                engine: str = "faster-whisper") -> dict:
+                engine: str = "faster-whisper", progress=None) -> dict:
     paths = paths or LocalPaths()
     recovery = f"depose local model fetch --engine {engine} --repo {repo} --revision {revision}"
     try:
@@ -241,11 +241,18 @@ def fetch_model(repo: str, revision: str, *, paths: LocalPaths | None = None,
         paths.models.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".fetch-", dir=paths.models) as directory:
             stage = Path(directory)
+            if progress is not None:
+                progress("fetch", repo=repo)
             files = fetcher.files(repo, revision)
             names = [file.path for file in files]
             if len(names) != len(set(names)) or {MODEL_MANIFEST, MODEL_ACQUISITION}.intersection(names):
                 raise ValueError("duplicate or reserved model file")
-            for file in files:
+            total_bytes = sum(max(0, file.size) for file in files)
+            done_bytes = 0
+            for index, file in enumerate(files, 1):
+                if progress is not None:
+                    progress("file", index=index, total=len(files),
+                             bytes_done=done_bytes, bytes_total=total_bytes, item=file.path)
                 target = contained(stage, file.path)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 fetcher.download(repo, revision, file, target)
@@ -258,6 +265,9 @@ def fetch_model(repo: str, revision: str, *, paths: LocalPaths | None = None,
                     blob = hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
                     if blob != file.git_blob:
                         raise ValueError(f"download Git blob mismatch: {file.path}")
+                done_bytes += max(0, file.size)
+            if progress is not None:
+                progress("verify", repo=repo)
             manifest = build_manifest(stage, repo=repo, revision=revision, engine=engine,
                                       metadata=getattr(fetcher, "metadata", None))
             return _publish(stage, manifest, paths, name, "hub-verified")
