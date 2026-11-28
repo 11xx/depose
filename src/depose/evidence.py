@@ -161,6 +161,8 @@ class EvidenceWriter:
 
 
 def _projection(data: bytes):
+    from .domain import _decode_trusted_json, _invalid_constant, _unique_object
+
     lines = data.splitlines()
     if not lines:
         raise SchemaError("header", "missing transcript header")
@@ -169,10 +171,12 @@ def _projection(data: bytes):
     types = {"utterance": Utterance, "coverage": Coverage, "review-flag": ReviewFlag}
     for index, line in enumerate(lines[1:], 1):
         try:
-            kind = json.loads(line).get("kind")
-            record_type = types[kind]
-            rows.append(record_type.from_bytes(line))
-        except (ValueError, KeyError, AttributeError, TypeError, RecursionError) as exc:
+            raw = json.loads(line, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+            if not isinstance(raw, dict):
+                raise ValueError("expected object")
+            record_type = types[raw.get("kind")]
+            rows.append(_decode_trusted_json(record_type, raw, "$"))
+        except (ValueError, KeyError, AttributeError, TypeError, UnicodeError, RecursionError) as exc:
             if isinstance(exc, SchemaError):
                 raise SchemaError(f"line[{index}]{exc.field}", exc.reason) from exc
             raise SchemaError(f"line[{index}].kind", "invalid transcript record") from exc
@@ -284,6 +288,7 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
     problems, entries, gaps, contents = [], {}, set(), {}
     decoded = {} if projections is None else projections
     decoded.clear()
+    catalogue_cache: dict = {}
 
     def projection(path):
         if path not in decoded:
@@ -291,7 +296,7 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
             from .word_observations import verify as verify_observations
             header, rows = _projection(contents[path])
             try:
-                rows = hydrate(header, rows, contents.__getitem__)
+                rows = hydrate(header, rows, contents.__getitem__, catalogue_cache=catalogue_cache)
             except (ValueError, KeyError, TypeError) as exc:
                 raise SchemaError("header.region_attribution", str(exc)) from exc
             try:
@@ -594,6 +599,7 @@ def _check_selection(record, contents, problems, *, projection=None):
         units = record.data["units"]
         if len(units) != len(utterances) or {u["utterance_id"] for u in units} != utterances.keys():
             raise ValueError("Layer selection must describe every projected utterance")
+        record_refs = set(record.references)
         for unit in units:
             suppliers = [unit[k] for k in ("text", "timing", "language") if unit.get(k)]
             suppliers.extend(unit[k]["source"] for k in ("speaker", "region_labels") if unit.get(k))
@@ -609,7 +615,7 @@ def _check_selection(record, contents, problems, *, projection=None):
                 if word["index"] != index:
                     raise ValueError("Layer selection word indexes differ")
                 suppliers.extend((word["text"], word["timing"]))
-            if any(Reference.from_dict(s) not in record.references for s in suppliers):
+            if any(Reference.from_dict(s) not in record_refs for s in suppliers):
                 raise ValueError("Layer suppliers must be closure references")
     except (KeyError, ValueError, TypeError, AttributeError) as exc:
         problems.append(_invalid(f"records/{record.id}.json.selection", str(exc)))

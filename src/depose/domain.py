@@ -106,7 +106,7 @@ class Wire:
                                parse_constant=_invalid_constant)
         except (ValueError, UnicodeError, RecursionError) as exc:
             raise SchemaError("$", "invalid JSON") from exc
-        return cls.from_dict(value)
+        return _decode_trusted_json(cls, value, "$")
 
 
 def _unique_object(pairs):
@@ -129,31 +129,54 @@ def json_bytes(value: Any) -> bytes:
 
 
 def _json_value(value):
-    if isinstance(value, dict):
+    value_type = type(value)
+    if value_type is str:
+        value.encode("utf-8")
+        return
+    if value_type is int or value_type is bool or value is None:
+        return
+    if value_type is float:
+        if not math.isfinite(value):
+            raise ValueError("non-finite JSON number")
+        return
+    if value_type is dict or isinstance(value, dict):
         for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError("JSON object keys must be strings")
+            if type(key) is not str:
+                if not isinstance(key, str):
+                    raise ValueError("JSON object keys must be strings")
+            key.encode("utf-8")
             _json_value(item)
-    elif isinstance(value, list):
+        return
+    if value_type is list or isinstance(value, list):
         for item in value:
             _json_value(item)
-    elif value is not None and type(value) not in (str, int, float, bool):
-        raise ValueError("value is not a JSON value")
+        return
+    raise ValueError("value is not a JSON value")
+
+
+@cache
+def _wire_encode_fields(cls):
+    return tuple((f.name, bool(f.metadata.get("absent_when_none"))) for f in _wire_fields(cls))
 
 
 def _encode(value):
-    if value is None or type(value) in (str, int, float, bool):
+    value_type = type(value)
+    if value is None or value_type is str or value_type is int or value_type is float or value_type is bool:
         return value
-    if isinstance(value, (OpaqueId, Sha256)):
+    if value_type is OpaqueId or value_type is Sha256 or isinstance(value, (OpaqueId, Sha256)):
         return value.value
     if isinstance(value, Enum):
         return value.value
-    if is_dataclass(value):
-        return {f.name: _encode(getattr(value, f.name)) for f in _wire_fields(type(value))
-                if getattr(value, f.name) is not None or not f.metadata.get("absent_when_none")}
-    if isinstance(value, dict):
+    if is_dataclass(value_type):
+        out = {}
+        for name, omit_none in _wire_encode_fields(value_type):
+            item = getattr(value, name)
+            if item is not None or not omit_none:
+                out[name] = _encode(item)
+        return out
+    if value_type is dict or isinstance(value, dict):
         return {key: _encode(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list)):
+    if value_type is tuple or value_type is list or isinstance(value, (tuple, list)):
         return [_encode(item) for item in value]
     return value
 
@@ -169,62 +192,180 @@ def _wire_schema(annotation):
     return members, frozenset(f.name for f in members), get_type_hints(annotation)
 
 
-def _decode(annotation, value, path):
+_DECODERS: dict[tuple[Any, bool], Any] = {}
+
+
+def _decoder(annotation, *, trusted_json: bool = False):
+    key = (annotation, trusted_json)
+    cached = _DECODERS.get(key)
+    if cached is not None:
+        return cached
+    dec = _build_decoder(annotation, trusted_json=trusted_json)
+    _DECODERS[key] = dec
+    return dec
+
+
+def _build_decoder(annotation, *, trusted_json: bool = False):
+    if annotation is Any:
+        if trusted_json:
+            def _dec_any_trusted(value, path):
+                return value
+            return _dec_any_trusted
+        def _dec_any(value, path):
+            try:
+                _json_value(value)
+                return value
+            except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError) as exc:
+                raise SchemaError(path, str(exc)) from exc
+        return _dec_any
+    if annotation is str:
+        def _dec_str(value, path):
+            if type(value) is not str:
+                raise SchemaError(path, "expected str")
+            return value
+        return _dec_str
+    if annotation is int:
+        def _dec_int(value, path):
+            if type(value) is not int:
+                raise SchemaError(path, "expected int")
+            return value
+        return _dec_int
+    if annotation is bool:
+        def _dec_bool(value, path):
+            if type(value) is not bool:
+                raise SchemaError(path, "expected bool")
+            return value
+        return _dec_bool
+    if annotation is types.NoneType:
+        def _dec_none(value, path):
+            if value is not None:
+                raise SchemaError(path, "expected NoneType")
+            return None
+        return _dec_none
+    if annotation is float:
+        def _dec_float(value, path):
+            vt = type(value)
+            if (vt is not float and vt is not int) or not math.isfinite(value):
+                raise SchemaError(path, "expected finite number")
+            return float(value)
+        return _dec_float
+    if annotation is OpaqueId or annotation is Sha256:
+        parse = annotation.parse
+        def _dec_parsed(value, path):
+            try:
+                return parse(value)
+            except (ValueError, TypeError) as exc:
+                raise SchemaError(path, str(exc)) from exc
+        return _dec_parsed
+
     origin, args = get_origin(annotation), get_args(annotation)
-    try:
-        if origin is Literal:
-            if value not in args or type(value) is not type(args[0]):
-                raise ValueError("unsupported discriminator")
+    if origin is Literal:
+        expected_type = type(args[0])
+        allowed = args
+        def _dec_literal(value, path):
+            if value not in allowed or type(value) is not expected_type:
+                raise SchemaError(path, "unsupported discriminator")
             return value
-        if annotation is Any:
-            json_bytes(value)
-            return value
-        if origin in (Union, types.UnionType):
-            for member in args:
+        return _dec_literal
+    if origin in (Union, types.UnionType):
+        if len(args) == 2 and types.NoneType in args:
+            other = args[0] if args[1] is types.NoneType else args[1]
+            other_dec = _decoder(other, trusted_json=trusted_json)
+            def _dec_optional(value, path):
+                if value is None:
+                    return None
                 try:
-                    return _decode(member, value, path)
+                    return other_dec(value, path)
+                except SchemaError:
+                    raise SchemaError(path, "value has an incompatible type") from None
+            return _dec_optional
+        member_decs = tuple(_decoder(member, trusted_json=trusted_json) for member in args)
+        def _dec_union(value, path):
+            for dec in member_decs:
+                try:
+                    return dec(value, path)
                 except SchemaError:
                     pass
-            raise ValueError("value has an incompatible type")
-        if origin is tuple:
-            if not isinstance(value, list):
-                raise ValueError("expected array")
-            return tuple(_decode(args[0], item, f"{path}[{i}]") for i, item in enumerate(value))
-        if origin is dict:
-            if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
-                raise ValueError("expected object with string keys")
-            return {k: _decode(args[1], v, f"{path}.{k}") for k, v in value.items()}
-        if annotation in (OpaqueId, Sha256):
-            return annotation.parse(value)
-        if isinstance(annotation, type) and issubclass(annotation, Enum):
-            return annotation(value)
-        if is_dataclass(annotation):
-            if hasattr(annotation, "_wire_input"):
-                value = annotation._wire_input(value)
-            if not isinstance(value, dict):
-                raise ValueError("expected object")
-            members, names, hints = _wire_schema(annotation)
-            for name in sorted(value.keys() - names):
-                raise SchemaError(f"{path}.{name}", "unknown field")
-            kwargs = {}
-            for f in members:
-                if f.name not in value:
-                    if f.default is MISSING and f.default_factory is MISSING:
-                        raise SchemaError(f"{path}.{f.name}", "required field")
-                    continue
-                kwargs[f.name] = _decode(hints[f.name], value[f.name], f"{path}.{f.name}")
-            return annotation(**kwargs)
-        if annotation is float:
-            if type(value) not in (int, float) or not math.isfinite(value):
-                raise ValueError("expected finite number")
-            return float(value)
+            raise SchemaError(path, "value has an incompatible type")
+        return _dec_union
+    if origin is tuple:
+        item_dec = _decoder(args[0], trusted_json=trusted_json)
+        def _dec_tuple(value, path):
+            if type(value) is not list and not isinstance(value, list):
+                raise SchemaError(path, "expected array")
+            return tuple(item_dec(item, f"{path}[{i}]") for i, item in enumerate(value))
+        return _dec_tuple
+    if origin is dict:
+        if trusted_json and args[1] is Any:
+            def _dec_dict_any_trusted(value, path):
+                if type(value) is not dict and not isinstance(value, dict):
+                    raise SchemaError(path, "expected object with string keys")
+                return dict(value)
+            return _dec_dict_any_trusted
+        val_dec = _decoder(args[1], trusted_json=trusted_json)
+        def _dec_dict(value, path):
+            if type(value) is not dict and not isinstance(value, dict):
+                raise SchemaError(path, "expected object with string keys")
+            out = {}
+            for k, v in value.items():
+                if type(k) is not str and not isinstance(k, str):
+                    raise SchemaError(path, "expected object with string keys")
+                out[k] = val_dec(v, f"{path}.{k}")
+            return out
+        return _dec_dict
+    if isinstance(annotation, type) and issubclass(annotation, Enum):
+        def _dec_enum(value, path):
+            try:
+                return annotation(value)
+            except (ValueError, TypeError) as exc:
+                raise SchemaError(path, str(exc)) from exc
+        return _dec_enum
+    if is_dataclass(annotation):
+        members, names, hints = _wire_schema(annotation)
+        wire_input = getattr(annotation, "_wire_input", None)
+        field_specs: list[tuple[str, bool, Any]] = []
+
+        def _dec_dataclass(value, path):
+            try:
+                if wire_input is not None:
+                    value = wire_input(value)
+                if type(value) is not dict and not isinstance(value, dict):
+                    raise ValueError("expected object")
+                if len(value) > len(names) or not names.issuperset(value):
+                    for name in sorted(value.keys() - names):
+                        raise SchemaError(f"{path}.{name}", "unknown field")
+                kwargs = {}
+                for fname, required, fdec in field_specs:
+                    if fname not in value:
+                        if required:
+                            raise SchemaError(f"{path}.{fname}", "required field")
+                        continue
+                    kwargs[fname] = fdec(value[fname], f"{path}.{fname}")
+                return annotation(**kwargs)
+            except SchemaError:
+                raise
+            except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError) as exc:
+                raise SchemaError(path, str(exc)) from exc
+
+        _DECODERS[(annotation, trusted_json)] = _dec_dataclass
+        for f in members:
+            required = f.default is MISSING and f.default_factory is MISSING
+            field_specs.append((f.name, required, _decoder(hints[f.name], trusted_json=trusted_json)))
+        return _dec_dataclass
+
+    def _dec_exact(value, path):
         if type(value) is not annotation:
-            raise ValueError(f"expected {annotation.__name__}")
+            raise SchemaError(path, f"expected {annotation.__name__}")
         return value
-    except SchemaError:
-        raise
-    except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError) as exc:
-        raise SchemaError(path, str(exc)) from exc
+    return _dec_exact
+
+
+def _decode(annotation, value, path):
+    return _decoder(annotation, trusted_json=False)(value, path)
+
+
+def _decode_trusted_json(annotation, value, path):
+    return _decoder(annotation, trusted_json=True)(value, path)
 
 
 class Processing(str, Enum):

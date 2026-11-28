@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
+import math
 
 from .pipeline.effects import Record
 from ._archive import read_bytes
@@ -58,6 +60,39 @@ def read_map(path, read, cache=None):
     return result
 
 
+_REGION_LABEL_KEYS = frozenset(("label", "detector", "score"))
+
+
+def _decode_region_catalogue(regions):
+    seen: dict[RegionLabel, None] = {}
+    last_det_dict = None
+    last_det_obj = None
+    for region in regions:
+        for raw in region["labels"]:
+            if type(raw) is dict and len(raw) == 3 and _REGION_LABEL_KEYS.issuperset(raw):
+                lbl = raw["label"]
+                score = raw["score"]
+                det = raw["detector"]
+                st = type(score)
+                if type(lbl) is str and lbl and (st is float or st is int) and math.isfinite(score) and 0 <= score <= 1:
+                    if det == last_det_dict and last_det_obj is not None:
+                        det_obj = last_det_obj
+                    else:
+                        det_obj = Producer.from_dict(det)
+                        last_det_dict = det
+                        last_det_obj = det_obj
+                    seen[RegionLabel(lbl, det_obj, float(score))] = None
+                    continue
+            seen[RegionLabel.from_dict(raw)] = None
+    return tuple(seen)
+
+
+def _canonical_json_bytes(value) -> bytes:
+    """Canonical wire JSON bytes for values already verified as plain JSON objects."""
+    return (json.dumps(value, sort_keys=True, ensure_ascii=False,
+                       separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
 def _stored_catalogue(path, read):
     record = EvidenceRecord.from_bytes(read(path))
     wire = unpack(record.data["speech_map"])
@@ -74,20 +109,54 @@ def _stored_catalogue(path, read):
             raise ValueError("Region catalogue source differs")
         shared = {"label_regions": source["regions"], "active_labels": source.get("options", {}).get("active_labels", {}),
                   "disagreements": source.get("options", {}).get("disagreements", [])}
-        if str(Sha256.of(json_bytes({key: shared[key] for key in binding["fields"]}))) != binding["sha256"]:
+        if str(Sha256.of(_canonical_json_bytes({key: shared[key] for key in binding["fields"]}))) != binding["sha256"]:
             raise ValueError("Region catalogue source digest differs")
         regions = shared["label_regions"]
     else:
         regions = options.get("label_regions") or wire["regions"]
-    return tuple(dict.fromkeys(RegionLabel.from_dict(label) for region in regions for label in region["labels"]))
+    return _decode_region_catalogue(regions)
 
 
-def label_key(labels):
-    return str(Sha256.of(json_bytes(_labels_wire(labels))))
+def _label_json(label: RegionLabel, det_cache: dict[Producer, str], lbl_cache: dict[str, str]) -> str:
+    det_json = det_cache.get(label.detector)
+    if det_json is None:
+        det_json = json.dumps(label.detector.to_dict(), sort_keys=True, ensure_ascii=False,
+                              separators=(",", ":"), allow_nan=False)
+        det_cache[label.detector] = det_json
+    lbl_json = lbl_cache.get(label.label)
+    if lbl_json is None:
+        lbl_json = json.dumps(label.label, ensure_ascii=False)
+        lbl_cache[label.label] = lbl_json
+    return f'{{"detector":{det_json},"label":{lbl_json},"score":{repr(float(label.score))}}}'
+
+
+def label_key(labels, *, _item_cache: dict[RegionLabel, str] | None = None,
+              _det_cache: dict[Producer, str] | None = None,
+              _lbl_cache: dict[str, str] | None = None):
+    if _item_cache is None:
+        return str(Sha256.of(json_bytes(_labels_wire(labels))))
+    det_cache = {} if _det_cache is None else _det_cache
+    lbl_cache = {} if _lbl_cache is None else _lbl_cache
+    parts = []
+    for label in labels:
+        encoded = _item_cache.get(label)
+        if encoded is None:
+            encoded = _label_json(label, det_cache, lbl_cache)
+            _item_cache[label] = encoded
+        parts.append(encoded)
+    return str(Sha256.of(("[" + ",".join(parts) + "]\n").encode("utf-8")))
 
 
 def _labels_wire(labels):
-    return [{**label.to_dict(), "score": float(label.score)} for label in labels]
+    det_cache: dict[Producer, dict] = {}
+    out = []
+    for label in labels:
+        det = det_cache.get(label.detector)
+        if det is None:
+            det = label.detector.to_dict()
+            det_cache[label.detector] = det
+        out.append({"detector": det, "label": label.label, "score": float(label.score)})
+    return out
 
 
 def publish_attribution(header, rows, *, catalogue):
@@ -132,12 +201,25 @@ def publish(writer, header, rows, *, catalogue=None):
     return retain(writer, publish_attribution(header, rows, catalogue=catalogue))
 
 
-def hydrate(header, rows, read):
+def hydrate(header, rows, read, *, catalogue_cache=None):
     if header.schema != "ai-transcribe-transcript/2":
         return rows
     reference_sets = header.options.get("reference_sets", {})
-    rows = tuple(replace(row, references=tuple(Reference.from_dict(ref) for ref in reference_sets[row.reference_set]))
-                 if isinstance(row, Utterance) and row.reference_set else row for row in rows)
+    decoded_refs: dict[str, tuple[Reference, ...]] = {}
+    if reference_sets:
+        hydrated_refs = []
+        for row in rows:
+            if isinstance(row, Utterance) and row.reference_set:
+                refs = decoded_refs.get(row.reference_set)
+                if refs is None:
+                    refs = tuple(Reference.from_dict(ref) for ref in reference_sets[row.reference_set])
+                    decoded_refs[row.reference_set] = refs
+                row = replace(row, references=refs)
+            hydrated_refs.append(row)
+        rows = tuple(hydrated_refs)
+    else:
+        rows = tuple(replace(row, references=tuple(Reference.from_dict(ref) for ref in reference_sets[row.reference_set]))
+                     if isinstance(row, Utterance) and row.reference_set else row for row in rows)
     binding = header.options.get("region_attribution")
     if not binding:
         if any(isinstance(row, Utterance) and row.label_set for row in rows):
@@ -152,10 +234,23 @@ def hydrate(header, rows, read):
             or data["segmentation_id"] != str(header.segmentation_id)
             or str(Sha256.of(json_bytes(data))) != binding["data_sha256"]):
         raise ValueError("Region attribution identity or digest differs")
-    catalogue = _stored_catalogue(data["source"]["path"], read) if data.get("source") else ()
+    if data.get("source"):
+        source_path = data["source"]["path"]
+        if catalogue_cache is not None and source_path in catalogue_cache:
+            catalogue = catalogue_cache[source_path]
+        else:
+            catalogue = _stored_catalogue(source_path, read)
+            if catalogue_cache is not None:
+                catalogue_cache[source_path] = catalogue
+    else:
+        catalogue = ()
     sets = {key: (tuple(catalogue[index] for index in value["indices"]) if isinstance(value, dict) else
                   tuple(RegionLabel.from_dict(label) for label in value)) for key, value in data["sets"].items()}
-    if any(label_key(labels) != key for key, labels in sets.items()):
+    item_cache = catalogue_cache.setdefault("_label_json", {}) if catalogue_cache is not None else {}
+    det_cache = catalogue_cache.setdefault("_det_json", {}) if catalogue_cache is not None else {}
+    lbl_cache = catalogue_cache.setdefault("_lbl_json", {}) if catalogue_cache is not None else {}
+    if any(label_key(labels, _item_cache=item_cache, _det_cache=det_cache, _lbl_cache=lbl_cache) != key
+           for key, labels in sets.items()):
         raise ValueError("Region label set digest differs")
     return tuple(replace(row, labels=sets[row.label_set]) if isinstance(row, Utterance) and row.label_set else row
                  for row in rows)
