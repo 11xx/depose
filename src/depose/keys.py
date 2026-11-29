@@ -37,6 +37,7 @@ from .domain import ErrorCode, Problem, ProviderFailure
 SERVICE = "ai-transcribe"
 TIMEOUT_SECONDS = 5.0
 TIMEOUT_MAX_SECONDS = 60.0
+UNLOCK_TIMEOUT_SECONDS = 120.0
 SCHEMA = "ai-transcribe-keys/1"
 STORES = "pass:ENTRY, secret-service, file, command ARGV..."
 UNENCRYPTED = "unencrypted on this disk"
@@ -44,6 +45,17 @@ UNENCRYPTED = "unencrypted on this disk"
 PROMPT_VARIABLES = ("GPG_TTY", "DISPLAY", "WAYLAND_DISPLAY", "SSH_ASKPASS", "SUDO_ASKPASS")
 # Store tools are found through `_tool`, never through the child's own PATH search.
 STORE_TOOLS = ("pass", "secret-tool")
+_STDERR_MAX_BYTES = 4096
+_PASS_LOCKED_MARKERS = (
+    "operation cancelled",
+    "no pinentry",
+    "pinentry",
+    "inappropriate ioctl for device",
+    "bad passphrase",
+    "timeout",
+)
+_PASS_NO_KEY_MARKER = "no secret key"
+_PASS_MISSING_MARKER = "is not in the password store"
 
 
 @dataclass(frozen=True)
@@ -410,8 +422,9 @@ def _tool(name: str) -> str | None:
     return shutil.which(name)
 
 
-def _ask(argv, timeout: float, *, send: str | None = None) -> tuple[int, str]:
-    """Run a store command with no terminal, no prompt and a deadline; its whole process group dies at the deadline."""
+def _ask(argv, timeout: float, *, send: str | None = None, capture_stderr: bool = False,
+         extra_env: dict[str, str] | None = None, allow_prompt: bool = False):
+    """Run a store command under a deadline; non-prompting lookups get no terminal, no display and their own group."""
     from .pipeline.scratch import child_environment
     adopt_environment()
     argv = list(argv)
@@ -420,28 +433,90 @@ def _ask(argv, timeout: float, *, send: str | None = None) -> tuple[int, str]:
         if found is None:
             raise FileNotFoundError(argv[0])
         argv[0] = found
-    environment = {name: value for name, value in os.environ.items() if name not in PROMPT_VARIABLES}
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL if send is None else subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-                               env=child_environment(environment))
+    if allow_prompt:
+        environment = dict(os.environ)
+    else:
+        environment = {name: value for name, value in os.environ.items() if name not in PROMPT_VARIABLES}
+    if extra_env:
+        environment.update(extra_env)
+    use_tty = allow_prompt and send is None and sys.stdin.isatty()
+    stdin_target = None if use_tty else (subprocess.DEVNULL if send is None else subprocess.PIPE)
+    stderr_target = subprocess.PIPE if capture_stderr else subprocess.DEVNULL
+    new_session = not use_tty
+    process = subprocess.Popen(argv, stdin=stdin_target, stdout=subprocess.PIPE, stderr=stderr_target,
+                               start_new_session=new_session, env=child_environment(environment))
     try:
-        output, _ = process.communicate(None if send is None else send.encode(), timeout=timeout)
+        output, err = process.communicate(None if send is None else send.encode(), timeout=timeout)
     except subprocess.TimeoutExpired:
         raise _Timeout from None
     finally:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            if new_session:
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
         except (ProcessLookupError, PermissionError):
             pass
         process.wait()
-        for stream in (process.stdin, process.stdout):
+        for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
-    return process.returncode, output.decode("utf-8", "replace")
+    stdout_text = output.decode("utf-8", "replace")
+    if capture_stderr:
+        stderr_text = (err or b"")[:_STDERR_MAX_BYTES].decode("utf-8", "replace")
+        return process.returncode, stdout_text, stderr_text
+    return process.returncode, stdout_text
 
 
 def _first_line(output: str) -> str:
     return output.strip().split("\n", 1)[0].strip()
+
+
+def _pass_noninteractive_env() -> dict[str, str] | None:
+    existing = os.environ.get("PASSWORD_STORE_GPG_OPTS", "")
+    if "--pinentry-mode" in existing:
+        return None
+    opts = f"{existing} --pinentry-mode cancel".strip()
+    return {"PASSWORD_STORE_GPG_OPTS": opts}
+
+
+def _search_output(backend: Backend, timeout: float) -> str | None:
+    if _tool("secret-tool") is None:
+        return None
+    gdbus = _tool("gdbus")
+    if gdbus is None:
+        return None
+    names = backend.attributes
+    wanted = "{" + ", ".join(f"'{name}': '{value}'" for name, value in zip(names[::2], names[1::2])) + "}"
+    try:
+        status, output = _ask((gdbus, "call", "--session", "--timeout", str(max(1, math.ceil(timeout))),
+                               "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
+                               "--method", "org.freedesktop.Secret.Service.SearchItems", wanted), timeout)
+    except (_Timeout, OSError):
+        return None
+    return output if status == 0 else None
+
+
+def _secret_service_locked(backend: Backend, timeout: float) -> bool:
+    """Whether the matching Secret Service item or default collection reports itself locked."""
+    gdbus = _tool("gdbus")
+    if gdbus is None:
+        return False
+    found = _search_output(backend, timeout)
+    if found is not None:
+        # SearchItems returns (unlocked_paths, locked_paths); a path in the second list means the item is locked.
+        _, _, locked_tail = found.partition("],")
+        if "'/" in locked_tail:
+            return True
+    try:
+        status, output = _ask((gdbus, "call", "--session", "--timeout", str(max(1, math.ceil(timeout))),
+                               "--dest", "org.freedesktop.secrets",
+                               "--object-path", "/org/freedesktop/secrets/aliases/default",
+                               "--method", "org.freedesktop.DBus.Properties.Get",
+                               "org.freedesktop.Secret.Collection", "Locked"), timeout)
+    except (_Timeout, OSError):
+        return False
+    return status == 0 and "true" in output.lower()
 
 
 def _search(backend: Backend, timeout: float) -> str:
@@ -451,18 +526,10 @@ def _search(backend: Backend, timeout: float) -> str:
     """
     if _tool("secret-tool") is None:
         return "unreachable"
-    gdbus = _tool("gdbus")
-    if gdbus is None:
+    if _tool("gdbus") is None:
         return "unknown"
-    names = backend.attributes
-    wanted = "{" + ", ".join(f"'{name}': '{value}'" for name, value in zip(names[::2], names[1::2])) + "}"
-    try:
-        status, output = _ask((gdbus, "call", "--session", "--timeout", str(max(1, math.ceil(timeout))),
-                               "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
-                               "--method", "org.freedesktop.Secret.Service.SearchItems", wanted), timeout)
-    except (_Timeout, OSError):
-        return "unknown"
-    if status != 0:
+    output = _search_output(backend, timeout)
+    if output is None:
         return "unknown"  # a search that failed proves nothing about the item
     return "present" if "'/" in output else "absent"
 
@@ -546,24 +613,52 @@ def configured(backend: str, *, registry: Registry | None = None) -> bool:
     return True
 
 
-def _run(backend: Backend, where: Source, argv, timeout: float, *, send: str | None = None) -> str:
+def _locked(backend: Backend, where: Source) -> KeyUnavailable:
+    return KeyUnavailable(backend.name, "store-locked",
+        f"The key store for {backend.name} is locked ({where}); run `depose key unlock {backend.name}` and retry",
+        where)
+
+
+def _classify_refusal(backend: Backend, where: Source, store_kind: str | None, status: int, stderr: str,
+                      timeout: float, *, verb: str) -> KeyUnavailable:
+    # Diagnostic stderr is matched in memory only and never copied into errors or logs.
+    if verb == "lookup":
+        lower = stderr.lower()
+        if store_kind == "pass":
+            if _PASS_NO_KEY_MARKER not in lower and any(marker in lower for marker in _PASS_LOCKED_MARKERS):
+                return _locked(backend, where)
+            if _PASS_MISSING_MARKER in lower:
+                return KeyUnavailable(backend.name, "store-empty",
+                    f"No entry exists in pass for {backend.name} ({where}); "
+                    f"run `depose key set {backend.name} --store {where}`", where)
+        elif store_kind == "secret-service" and _secret_service_locked(backend, min(timeout, TIMEOUT_SECONDS)):
+            return _locked(backend, where)
+    return KeyUnavailable(backend.name, "store-refused",
+        f"The key store for {backend.name} refused the {verb} with status {status} and may be locked"
+        f"{' or hold no such entry' if verb == 'lookup' else ''} ({where})", where)
+
+
+def _run(backend: Backend, where: Source, argv, timeout: float, *, send: str | None = None,
+         store_kind: str | None = None, allow_prompt: bool = False) -> str:
     verb = "lookup" if send is None else "key"
+    extra_env = _pass_noninteractive_env() if (store_kind == "pass" and send is None and not allow_prompt) else None
     try:
-        status, output = _ask(argv, timeout, send=send)
+        status, output, stderr = _ask(argv, timeout, send=send, capture_stderr=True,
+                                      extra_env=extra_env, allow_prompt=allow_prompt)
     except _Timeout:
+        if verb == "lookup" and store_kind == "secret-service" and _secret_service_locked(backend, min(timeout, TIMEOUT_SECONDS)):
+            raise _locked(backend, where) from None
         raise KeyUnavailable(backend.name, "store-timeout",
             f"The key store for {backend.name} did not answer within {timeout:g} seconds and may be locked "
-            f"({where}); unlock it and retry", where) from None
+            f"({where}); run `depose key unlock {backend.name}` and retry", where) from None
     except OSError:
         raise _missing(backend, where) from None
     if status != 0:
-        raise KeyUnavailable(backend.name, "store-refused",
-            f"The key store for {backend.name} refused the {verb} with status {status} and may be locked"
-            f"{' or hold no such entry' if send is None else ''} ({where})", where)
+        raise _classify_refusal(backend, where, store_kind, status, stderr, timeout, verb=verb)
     return output
 
 
-def _read(backend: Backend, where: Source, kept: Store | None, timeout: float) -> str:
+def _read(backend: Backend, where: Source, kept: Store | None, timeout: float, *, allow_prompt: bool = False) -> str:
     if kept is None:
         return _ONE_OFF[backend.name]
     if kept.kind == "file":
@@ -571,7 +666,7 @@ def _read(backend: Backend, where: Source, kept: Store | None, timeout: float) -
     else:
         argv = {"pass": ("pass", "show", kept.entry), "command": kept.command,
                 "secret-service": ("secret-tool", "lookup", *backend.attributes)}[kept.kind]
-        output = _run(backend, where, argv, timeout)
+        output = _run(backend, where, argv, timeout, store_kind=kept.kind, allow_prompt=allow_prompt)
     value = _first_line(output)
     if not value:
         raise KeyUnavailable(backend.name, "store-empty",
@@ -586,7 +681,21 @@ def resolve(backend: str, *, registry: Registry | None = None) -> Key:
         try:
             return Key(_read(spec, where, kept, registry.timeout_seconds), where)
         except KeyUnavailable as exc:
-            if where.certain or exc.reason == "store-timeout":
+            if where.certain or exc.reason in ("store-timeout", "store-locked"):
+                raise
+    raise _absent(spec)
+
+
+def unlock(backend: str, *, registry: Registry | None = None, timeout: float = UNLOCK_TIMEOUT_SECONDS) -> Source:
+    """Interactively unlock a backend's key store, verify a key resolves, and discard the secret."""
+    spec, registry = _backend(backend), registry or read_registry()
+    deadline = max(timeout, registry.timeout_seconds)
+    for where, kept in _candidates(spec, registry):
+        try:
+            _read(spec, where, kept, deadline if kept is not None else registry.timeout_seconds, allow_prompt=True)
+            return where
+        except KeyUnavailable as exc:
+            if where.certain or exc.reason in ("store-timeout", "store-locked"):
                 raise
     raise _absent(spec)
 
@@ -831,8 +940,45 @@ def _set_timeout(arguments) -> int:
     return 0
 
 
+def _unlock_one(backend: str, registry: Registry) -> str:
+    try:
+        found = resolve(backend, registry=registry)
+        return f"{backend}: already unlocked ({found.source})"
+    except KeyUnavailable as exc:
+        if exc.reason not in ("store-locked", "store-timeout", "store-refused") or exc.source is None:
+            raise
+        if exc.source.kind not in ("pass", "secret-service", "command"):
+            raise
+    where = unlock(backend, registry=registry)
+    return f"{backend}: unlocked ({where})"
+
+
+def _unlock(arguments) -> int:
+    usage = "usage: depose key unlock [BACKEND]"
+    if len(arguments) > 1:
+        raise ValueError(usage)
+    registry = read_registry()
+    if len(arguments) == 1:
+        backend = _one_backend(arguments, usage)
+        print(_unlock_one(backend, registry))
+        return 0
+    targets = [name for name in BACKENDS if source(name, registry=registry) is not None]
+    if not targets:
+        print("no key stores are configured")
+        return 0
+    failed = False
+    for name in targets:
+        try:
+            print(_unlock_one(name, registry))
+        except KeyUnavailable as exc:
+            print(f"depose: {exc.problem.code.value}: {exc.problem.message}", file=sys.stderr)
+            failed = True
+    return 1 if failed else 0
+
+
 VERBS = (
     ("list [--check] [--json]", "List each backend's store and whether its key resolves; --check also asks each provider."),
+    ("unlock [BACKEND]", "Interactively unlock a locked key store without printing any key."),
     ("set BACKEND [--store STORE]", "Take a key from a hidden prompt or standard input and put it in a store."),
     ("use BACKEND STORE", "Point at a key a store already holds; nothing is read or asked for."),
     ("forget BACKEND", "Remove the record, and the key itself only when the store is file."),
@@ -870,7 +1016,7 @@ def _list(arguments, transport) -> int:
 
 
 def main(argv, *, transport=None, stdin=None) -> int:
-    """`depose key`: the group's help when bare, else list, set, use, forget or timeout."""
+    """`depose key`: the group's help when bare, else list, unlock, set, use, forget or timeout."""
     adopt_environment()
     try:
         if not argv or argv[0] in ("-h", "--help"):
@@ -879,6 +1025,8 @@ def main(argv, *, transport=None, stdin=None) -> int:
         verb, arguments = argv[0], list(argv[1:])
         if verb == "list":
             return _list(arguments, transport)
+        if verb == "unlock":
+            return _unlock(arguments)
         if verb == "set":
             return _set(arguments, stdin if stdin is not None else sys.stdin)
         if verb in ("use", "forget", "timeout"):

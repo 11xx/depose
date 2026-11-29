@@ -107,10 +107,20 @@ def serve(listener, controller, shutdown):
 
     themes = None
     indicator = controller.indicator
+    notifier = getattr(controller, "notifier", None)
+    notifier_fds = {}
     with ExitStack() as stack:
         events = stack.enter_context(selectors.DefaultSelector())
         events.register(listener, selectors.EVENT_READ)
         events.register(shutdown, selectors.EVENT_READ)
+        if notifier is not None:
+            stack.callback(notifier.close)
+            if (fd := notifier.fileno()) >= 0:
+                notifier_fds["bus"] = fd
+                events.register(fd, selectors.EVENT_READ, ("notifier", notifier))
+            if (fd := notifier.wake_fileno()) >= 0:
+                notifier_fds["wake"] = fd
+                events.register(fd, selectors.EVENT_READ, ("notifier", notifier))
         if hasattr(indicator, "set_theme"):
             path = config_path().absolute()
             portal = PortalWatcher()
@@ -135,6 +145,21 @@ def serve(listener, controller, shutdown):
                     conn, _ = listener.accept()
                     with conn:
                         _handle(conn, controller)
+                elif isinstance(key.data, tuple) and key.data[0] == "notifier":
+                    target = key.data[1]
+                    try:
+                        target.process()
+                    except OSError as exc:
+                        print(f"Dictation notification watch: {exc}", file=sys.stderr, flush=True)
+                        target.close()
+                    for role, current in (("bus", target.fileno()), ("wake", target.wake_fileno())):
+                        registered = notifier_fds.get(role)
+                        if registered is not None and current != registered:
+                            events.unregister(registered)
+                            del notifier_fds[role]
+                            if current >= 0:
+                                notifier_fds[role] = current
+                                events.register(current, selectors.EVENT_READ, ("notifier", target))
                 else:
                     watch = key.data
                     try:
@@ -157,6 +182,7 @@ def _run_service():
     from .request import RETENTION
     from .intake_audio import Capture, salvage
     from .intake_desktop import Indicator, focused_target, paste_text
+    from .intake_notify import CredentialNotifier
     from . import keys
     from .intake_worker import RecordingEngine
 
@@ -184,11 +210,15 @@ def _run_service():
         history.recover()
         indicator = Indicator()
         engine = RecordingEngine(keys.dictation_worker_credentials(), config=override)
+        notifier = CredentialNotifier()
         def timing(identifier, outcome, milliseconds):
             print(json.dumps({"dictation_take": identifier, "outcome": outcome, **milliseconds}),
                   file=sys.stderr, flush=True)
 
         controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste, keep, timing)
+        controller.notifier = notifier
+        if hasattr(controller, "retry_after_unlock"):
+            notifier.on_unlock_retry = controller.retry_after_unlock
         read, write = pair
         previous = {sig: signal.signal(sig, lambda *_: write.send(b"x")) for sig in (signal.SIGTERM, signal.SIGINT)}
         try:
@@ -196,6 +226,7 @@ def _run_service():
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
+            notifier.close()
             controller.close()
     return 0
 

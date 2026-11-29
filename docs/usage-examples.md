@@ -208,14 +208,23 @@ Secret Service or a command's store.
 `key timeout SECONDS` sets how long a store may take to answer, above 0 and
 at most 60; the default is 5.
 
+`key unlock [BACKEND]` explicitly unlocks a locked key store interactively
+(allowing graphical or terminal passphrase prompts), confirms a key resolves,
+and discards the secret without printing it. Without `BACKEND`, it unlocks any
+configured backend whose store is currently locked.
+
 ### Stores never prompt
 
-`pass`, `secret-tool` and a store command run with no terminal and with
-the display variables removed, under the timeout. At the deadline
-the command and its children are killed. A store that does not answer, exits
-with a failure or prints nothing yields `credential-unavailable`, naming the
-backend and the store; a silent store is reported as possibly locked. Unlock
-the store and repeat the command.
+During normal lookup, `pass`, `secret-tool` and a store command run with no
+terminal and with the display variables removed, under the timeout. Non-interactive
+`pass` lookups also pass `--pinentry-mode cancel` to GnuPG so a locked key fails
+cleanly instead of spawning a displayless pinentry dialog. At the deadline
+the command and its children are killed. A locked `pass` or Secret Service store
+yields `credential-unavailable` with reason `store-locked`, naming the backend,
+the store, and `depose key unlock`. A store that does not answer, exits
+with another failure or prints nothing yields `credential-unavailable` with the
+corresponding reason; only explicit `depose key unlock` or a desktop unlock
+action prompts interactively.
 
 ### Planning
 

@@ -433,3 +433,254 @@ def test_inference_worker_requires_exposure_ack_and_drains_metadata_after_delive
         release.set()
         thread.join(3)
     assert not thread.is_alive()
+
+
+def test_worker_forwards_credential_detail_over_socket(tmp_path, monkeypatch):
+    from depose import intake_engine, intake_worker
+    from depose.intake_engine import NativeTranscriptionError
+
+    detail = {"backend": "openrouter", "reason": "store-locked", "store_kind": "pass",
+              "store_label": "pass:ai-transcribe"}
+
+    class LockedBackend:
+        warm_until = 0
+
+        def transcribe(self, path, reserve):
+            raise NativeTranscriptionError("credential-store-locked", detail=detail)
+
+        def finish_metadata(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(intake_engine, "NativeEngine", LockedBackend)
+    parent, child = socket.socketpair()
+
+    def run():
+        with child, child.makefile("rwb") as stream:
+            intake_worker.run(stream)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        with parent, parent.makefile("rwb") as stream:
+            intake_worker._send(stream, {})
+            intake_worker._send(stream, {"path": str(tmp_path / "take.opus")})
+            assert intake_worker._receive(stream) == {"error": "credential-store-locked", "detail": detail}
+    finally:
+        thread.join(3)
+    assert not thread.is_alive()
+
+
+def test_credential_store_locked_notifies_and_unlock_retry_delivers_to_original_window(tmp_path):
+    from depose.intake_notify import CredentialNotifier
+    from depose.intake_worker import WorkerError
+
+    class FakeBus:
+        def __init__(self, on_action, on_closed):
+            self.on_action = on_action
+            self.on_closed = on_closed
+            self.supports_actions = True
+            self.available = True
+            self.next_id = 1
+            self.sent = []
+            self.closed = []
+
+        def fileno(self):
+            return -1
+
+        def notify(self, **kwargs):
+            nid = self.next_id
+            self.next_id += 1
+            self.sent.append((nid, kwargs))
+            return nid
+
+        def close_notification(self, nid):
+            self.closed.append(nid)
+
+        def process(self):
+            pass
+
+        def close(self):
+            self.available = False
+
+    holder = {}
+
+    def make_bus(on_action, on_closed):
+        bus = FakeBus(on_action, on_closed)
+        holder["bus"] = bus
+        return bus
+
+    unlocked_backends = []
+    retry_queued = threading.Event()
+    detail = {"backend": "openrouter", "reason": "store-locked", "store_kind": "pass",
+              "store_label": "pass:ai-transcribe"}
+
+    def unlock_backend(name):
+        unlocked_backends.append(name)
+
+    notifier = CredentialNotifier(unlock_backend=unlock_backend, bus_factory=make_bus)
+    service = controller(tmp_path)
+    service.notifier = notifier
+
+    def tracked_retry(take_id):
+        queued = service.retry_after_unlock(take_id)
+        retry_queued.set()
+        return queued
+
+    notifier.on_unlock_retry = tracked_retry
+    messages, delivered = [], []
+    service.indicator.update = lambda state, **fields: messages.append((state, fields.get("text")))
+    service.paste = lambda text, target: delivered.append((text, target))
+    focus_window = ["original-editor"]
+    service.focus = lambda: focus_window[0]
+
+    locked = [True]
+    original_transcribe = service.engine.transcribe
+
+    def flaky_transcribe(path, mark_exposed):
+        if locked[0]:
+            raise WorkerError("credential-store-locked", detail=detail)
+        return original_transcribe(path, mark_exposed)
+
+    service.engine.transcribe = flaky_transcribe
+    try:
+        identifier = service.start()["id"]
+        service.stop()
+        drain(service)
+        notifier.process()
+
+        take = service.history.read(identifier)
+        assert (take.state, take.issue, take.exposed) == ("failed", "credential-store-locked", False)
+        assert messages[-1] == ("failed", "GPG key locked · audio saved")
+        bus = holder["bus"]
+        assert len(bus.sent) == 1
+        nid, notice = bus.sent[0]
+        assert notice["summary"] == "Depose: GPG key locked"
+        assert "pass:ai-transcribe" in notice["body"] and "depose key unlock openrouter" in notice["body"]
+        assert notice["actions"] == [("unlock-retry", "Unlock & retry"), ("unlock", "Unlock only")]
+
+        # Simulate clicking "Unlock & retry" after switching focus elsewhere; original target is preserved.
+        locked[0] = False
+        focus_window[0] = "other-window"
+        bus.on_action(nid, "unlock-retry")
+        assert retry_queued.wait(3)
+        drain(service)
+        notifier.process()
+
+        assert unlocked_backends == ["openrouter"]
+        assert delivered == [("dictated words", "original-editor")]
+        assert service.history.read(identifier).state == "dispatched"
+        assert nid in bus.closed
+    finally:
+        notifier.close()
+        service.close()
+
+
+def test_unlock_retry_notifies_when_focus_changed_and_handles_rejected_or_cancelled(tmp_path):
+    from depose import keys
+    from depose.intake_notify import CredentialNotifier, format_credential_notice
+    from depose.intake_worker import WorkerError
+
+    icon, summary, body, actions = format_credential_notice(
+        "credential-rejected", {"backend": "openrouter", "http_status": 401})
+    assert icon == "dialog-error" and summary == "Depose: Provider rejected key"
+    assert "HTTP 401" in body and "depose key list --check" in body and actions == []
+
+    icon, summary, body, actions = format_credential_notice(
+        "credential-unavailable", {"backend": "openrouter", "reason": "absent"})
+    assert summary == "Depose: Provider key missing" and "depose key set openrouter" in body and actions == []
+
+    class FakeBus:
+        def __init__(self, on_action, on_closed):
+            self.on_action = on_action
+            self.on_closed = on_closed
+            self.supports_actions = True
+            self.available = True
+            self.sent = []
+
+        def fileno(self):
+            return -1
+
+        def notify(self, **kwargs):
+            nid = len(self.sent) + 1
+            self.sent.append((nid, kwargs))
+            return nid
+
+        def close_notification(self, nid):
+            pass
+
+        def process(self):
+            pass
+
+        def close(self):
+            self.available = False
+
+    holder = {}
+    cancel_once = [True]
+    retry_queued = threading.Event()
+
+    def unlock_backend(name):
+        if cancel_once[0]:
+            cancel_once[0] = False
+            raise keys.KeyUnavailable(name, "store-locked", "still locked")
+
+    notifier = CredentialNotifier(
+        unlock_backend=unlock_backend,
+        bus_factory=lambda a, c: holder.setdefault("bus", FakeBus(a, c)),
+    )
+    service = controller(tmp_path)
+    service.notifier = notifier
+
+    def tracked_retry(take_id):
+        queued = service.retry_after_unlock(take_id)
+        retry_queued.set()
+        return queued
+
+    notifier.on_unlock_retry = tracked_retry
+    messages = []
+    service.indicator.update = lambda state, **fields: messages.append((state, fields.get("text")))
+    locked = [True]
+    original_transcribe = service.engine.transcribe
+    detail = {"backend": "openrouter", "reason": "store-locked", "store_kind": "secret-service",
+              "store_label": "secret-service"}
+
+    def flaky_transcribe(path, mark_exposed):
+        if locked[0]:
+            raise WorkerError("credential-store-locked", detail=detail)
+        return original_transcribe(path, mark_exposed)
+
+    service.engine.transcribe = flaky_transcribe
+    service.paste = lambda *_: (_ for _ in ()).throw(intake_desktop.PasteError("paste-focus-changed", "changed"))
+    try:
+        identifier = service.start()["id"]
+        service.stop()
+        drain(service)
+        notifier.process()
+        assert messages[-1] == ("failed", "Keyring locked · audio saved")
+
+        bus = holder["bus"]
+        first_id = bus.sent[-1][0]
+        # Cancelled unlock re-posts a retryable notice.
+        bus.on_action(first_id, "unlock-retry")
+        deadline = threading.Event()
+        for _ in range(300):
+            notifier.process()
+            if len(bus.sent) >= 2 and not notifier._unlocking:
+                break
+            deadline.wait(0.01)
+        assert bus.sent[-1][1]["summary"] == "Depose: Key store still locked"
+
+        # Second attempt succeeds, transcribes, saves transcript, and notifies because focus changed.
+        locked[0] = False
+        bus.on_action(bus.sent[-1][0], "unlock-retry")
+        assert retry_queued.wait(3)
+        drain(service)
+        notifier.process()
+        take = service.history.read(identifier)
+        assert (take.state, take.issue, take.text()) == ("ready", "paste-focus-changed", "dictated words")
+        assert any(notice["summary"] == "Depose: Transcript ready to paste" for _, notice in bus.sent)
+    finally:
+        notifier.close()
+        service.close()

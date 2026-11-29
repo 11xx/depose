@@ -40,6 +40,29 @@ _CAPTURE_FAILURES = {
 }
 
 
+_CREDENTIAL_ISSUES = frozenset({
+    "credential-unavailable",
+    "credential-store-locked",
+    "credential-rejected",
+})
+
+
+def _credential_pill_text(issue, detail):
+    info = detail if isinstance(detail, dict) else {}
+    if issue == "credential-store-locked":
+        kind = info.get("store_kind")
+        if kind == "pass":
+            return "GPG key locked · audio saved"
+        if kind == "secret-service":
+            return "Keyring locked · audio saved"
+        return "Key store locked · audio saved"
+    if issue == "credential-rejected":
+        return "Provider rejected key · audio saved"
+    if info.get("reason") in ("absent", "store-empty"):
+        return "Provider key missing · audio saved"
+    return "Provider credential unavailable · audio saved"
+
+
 @dataclass(frozen=True)
 class _RetiredTranscript:
     id: str
@@ -47,7 +70,7 @@ class _RetiredTranscript:
 
 
 class Controller:
-    def __init__(self, history, capture, salvage, engine, indicator, focus, paste, keep, timing=None):
+    def __init__(self, history, capture, salvage, engine, indicator, focus, paste, keep, timing=None, notifier=None):
         self.history = history
         self.capture = capture
         self.salvage = salvage
@@ -59,8 +82,10 @@ class Controller:
         self.active = None
         self.visible_take = None
         self.timing = timing
+        self.notifier = notifier
         self.clocks = {}
         self.jobs = set()
+        self.failed_targets = {}
         self.retired_transcript = None
         self.last_paste = None
         self.lock = threading.RLock()
@@ -262,8 +287,48 @@ class Controller:
                 else:
                     self._show("delivered", text=text)
 
-    def _work(self, take, target, sealing, checkpoint=None):
+    def retry_after_unlock(self, identifier):
+        """Retry an unexposed failed take against its original window after the user unlocked a key store."""
+        with self.lock:
+            if identifier in self.jobs or (self.active and identifier == self.active[0].id):
+                return False
+            try:
+                take = self.history.read(identifier)
+                text = take.text()
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+            if text or take.exposed or take.state not in ("failed", "interrupted"):
+                return False
+            original = self.failed_targets.pop(identifier, None)
+            target = original if original is not None else self.focus()
+            self._begin_delivery(identifier)
+            self.processing.submit(self._work, take, target, None, None, True)
+            return True
+
+    def _notify_credential(self, identifier, issue, detail):
+        if self.notifier is not None:
+            try:
+                self.notifier.credential_failed(identifier, issue, detail)
+            except Exception:
+                pass
+
+    def _clear_credential_notice(self):
+        if self.notifier is not None:
+            try:
+                self.notifier.clear_credential()
+            except Exception:
+                pass
+
+    def _notify_unlocked_saved(self):
+        if self.notifier is not None:
+            try:
+                self.notifier.unlocked_saved_for_paste()
+            except Exception:
+                pass
+
+    def _work(self, take, target, sealing, checkpoint=None, from_unlock=False):
         issue = "recording-incomplete"
+        detail = None
         clock = self.clocks[take.id]
         try:
             audio = sealing.result() if sealing is not None else None
@@ -300,14 +365,19 @@ class Controller:
             self.paste(text, target)
             clock["paste"] = time.monotonic_ns()
             issue = "paste-dispatched"
+            with self.lock:
+                self.failed_targets.pop(take.id, None)
+            self._clear_credential_notice()
             self._show_delivered(take.id, text)
             self._record_delivery(take, text)
         except Exception as exc:
             # A committed transcript always takes precedence over another inference attempt.
             code = getattr(exc, "code", None)
+            detail = getattr(exc, "detail", None)
             allowed = {"empty", "silence", "partial", "exposure", "cancelled", "settings",
                        "dispatch-indeterminate", "cost-ceiling-exceeded", "cost-unverifiable",
-                       "worker-interrupted", "authority-missing", "credential-unavailable", "storage-failure", "invalid-request"}
+                       "worker-interrupted", "authority-missing", "credential-unavailable",
+                       "credential-store-locked", "credential-rejected", "storage-failure", "invalid-request"}
             if issue == "transcription-failed" and (code in allowed or str(exc) == "empty-transcript"):
                 issue = code if code in allowed else "empty-transcript"
             if issue == "recording-incomplete" and code in _CAPTURE_FAILURES:
@@ -319,20 +389,33 @@ class Controller:
                 take.update(state=state, issue=issue)
             finally:
                 with self.lock:
+                    if issue in _CREDENTIAL_ISSUES and target is not None:
+                        self.failed_targets[take.id] = target
+                        while len(self.failed_targets) > 16:
+                            oldest = next(iter(self.failed_targets))
+                            del self.failed_targets[oldest]
                     if not self.active and self.visible_take == take.id:
-                        self._show("failed", text={**_PASTE_FAILURES, **_CAPTURE_FAILURES,
-                                   "recording-incomplete": "Capture interrupted · audio saved",
-                                   "capture-checkpoint-failed": "Recording storage failed · inspect audio",
-                                   "paste-dispatched": "Pasted · archive update failed",
-                                   "worker-interrupted": "Transcription interrupted · audio saved",
-                                   "transcription-failed": "Transcription failed · audio saved",
-                                   "transcript-storage-failed": "Transcript save failed · inspect take",
-                                   "credential-unavailable": "Provider credential unavailable · audio saved",
-                                   "dispatch-indeterminate": "Provider reply missing · audio saved",
-                                   "settings": "Check dictation settings · audio saved", "text-ready-to-paste": "Transcript saved · paste again",
-                                   "empty": "No words returned · audio saved",
-                                   "silence": "Silent take · audio saved", "partial": "Incomplete · audio saved",
-                                   "cost-ceiling-exceeded": "Spend limit · audio saved"}.get(issue, "Check saved take"))
+                        if issue in _CREDENTIAL_ISSUES:
+                            message = _credential_pill_text(issue, detail)
+                        else:
+                            message = {**_PASTE_FAILURES, **_CAPTURE_FAILURES,
+                                       "recording-incomplete": "Capture interrupted · audio saved",
+                                       "capture-checkpoint-failed": "Recording storage failed · inspect audio",
+                                       "paste-dispatched": "Pasted · archive update failed",
+                                       "worker-interrupted": "Transcription interrupted · audio saved",
+                                       "transcription-failed": "Transcription failed · audio saved",
+                                       "transcript-storage-failed": "Transcript save failed · inspect take",
+                                       "dispatch-indeterminate": "Provider reply missing · audio saved",
+                                       "settings": "Check dictation settings · audio saved",
+                                       "text-ready-to-paste": "Transcript saved · paste again",
+                                       "empty": "No words returned · audio saved",
+                                       "silence": "Silent take · audio saved", "partial": "Incomplete · audio saved",
+                                       "cost-ceiling-exceeded": "Spend limit · audio saved"}.get(issue, "Check saved take")
+                        self._show("failed", text=message)
+                if issue in _CREDENTIAL_ISSUES:
+                    self._notify_credential(take.id, issue, detail)
+                elif from_unlock and issue == "paste-focus-changed":
+                    self._notify_unlocked_saved()
         finally:
             self._finish(take.id, clock, issue)
 

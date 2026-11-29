@@ -5,13 +5,23 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-from . import settings
+from . import keys, settings
 from .dictation import DictationEngine, resolve, service_options
 from .domain import ErrorCode, ProviderFailure
 from .pipeline.usage import NATIVE_DICTATION
 from .stage_tools import invalid, run
 
 _PEAK = re.compile(rb"max_volume: (-?[0-9.]+) dB")
+_STORE_KINDS = frozenset({"pass", "secret-service", "file", "command", "environment"})
+_KEY_REASONS = frozenset({
+    "store-locked",
+    "store-timeout",
+    "absent",
+    "store-missing",
+    "store-empty",
+    "store-refused",
+    "store-mismatch",
+})
 _MESSAGES = {
     "settings": "Check the dictation setup and service limits",
     "closed": "The dictation engine is closed",
@@ -24,6 +34,8 @@ _MESSAGES = {
     ErrorCode.COST_CEILING_EXCEEDED.value: "The dictation spend limit was reached",
     ErrorCode.COST_UNVERIFIABLE.value: "Dictation spend could not be verified",
     ErrorCode.CREDENTIAL_UNAVAILABLE.value: "Check the dictation provider credential",
+    "credential-store-locked": "Unlock the dictation key store and retry",
+    "credential-rejected": "The dictation provider rejected the configured credential",
     ErrorCode.DISPATCH_INDETERMINATE.value: "The cloud attempt may have been sent without a usable response",
     ErrorCode.STORAGE_FAILURE.value: "Dictation could not store its usage receipt or use private scratch",
 }
@@ -32,9 +44,60 @@ _MESSAGES = {
 class NativeTranscriptionError(Exception):
     """A dictation failure safe to report without recording input or provider details."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, detail: dict | None = None):
         self.code = code
+        self.detail = dict(detail) if detail else None
         super().__init__(_MESSAGES.get(code, "The dictation route could not transcribe the recording"))
+
+
+def _store_label(source: dict) -> str | None:
+    kind = source.get("kind")
+    detail = source.get("detail")
+    if kind not in _STORE_KINDS or not isinstance(detail, str) or not detail or keys.looks_like_key(detail):
+        return None
+    if kind == "pass":
+        return f"pass:{detail}"
+    if kind == "command":
+        return f"command: {detail}"
+    if kind == "environment":
+        return f"environment: {detail}"
+    if kind == "file":
+        return "file"
+    return "secret-service"
+
+
+def _credential_failure(problem) -> tuple[str, dict | None]:
+    args = problem.recovery[0].arguments if problem.recovery else {}
+    if not isinstance(args, dict):
+        return ErrorCode.CREDENTIAL_UNAVAILABLE.value, None
+    detail = {}
+    backend = args.get("backend")
+    if backend not in keys.BACKENDS:
+        route = args.get("route")
+        if isinstance(route, str) and ":" in route:
+            prefix = route.split(":", 1)[0]
+            backend = prefix if prefix in keys.BACKENDS else None
+        else:
+            backend = None
+    if backend:
+        detail["backend"] = backend
+    source = args.get("source")
+    if isinstance(source, dict):
+        if source.get("kind") in _STORE_KINDS:
+            detail["store_kind"] = source["kind"]
+        if label := _store_label(source):
+            detail["store_label"] = label
+    reason = args.get("reason")
+    http_status = args.get("http_status")
+    if reason in _KEY_REASONS:
+        detail["reason"] = reason
+    if reason in ("store-locked", "store-timeout"):
+        return "credential-store-locked", detail or None
+    if http_status in (401, 403):
+        detail["reason"] = f"http-{http_status}"
+        detail["http_status"] = http_status
+        return "credential-rejected", detail
+    return ErrorCode.CREDENTIAL_UNAVAILABLE.value, detail or None
 
 
 def _check_audio(path, runner):
@@ -48,23 +111,33 @@ def _check_audio(path, runner):
         raise invalid("source.silence", "The recording is silent")
 
 
-def _failure(result):
+def _failure_info(result) -> tuple[str, dict | None]:
     if result.status == "cancelled":
-        return "cancelled"
+        return "cancelled", None
     for problem in result.problems:
         if problem.field == "source.exposure":
-            return "exposure"
+            return "exposure", None
         if problem.field == "source.silence":
-            return "silence"
+            return "silence", None
         if problem.field == "result.text":
-            return "empty"
+            return "empty", None
     if not result.text and result.problems:
-        return result.problems[0].code.value
+        problem = result.problems[0]
+        if problem.code is ErrorCode.CREDENTIAL_UNAVAILABLE:
+            return _credential_failure(problem)
+        return problem.code.value, None
     if result.partial or result.status == "partial":
-        return "partial"
+        return "partial", None
     if result.problems:
-        return result.problems[0].code.value
-    return "empty" if result.status == "succeeded" else "failed"
+        problem = result.problems[0]
+        if problem.code is ErrorCode.CREDENTIAL_UNAVAILABLE:
+            return _credential_failure(problem)
+        return problem.code.value, None
+    return ("empty" if result.status == "succeeded" else "failed"), None
+
+
+def _failure(result):
+    return _failure_info(result)[0]
 
 
 class NativeEngine:
@@ -99,7 +172,8 @@ class NativeEngine:
         except Exception:
             raise NativeTranscriptionError("failed") from None
         if result.status != "succeeded" or result.partial or not (result.text or "").strip():
-            raise NativeTranscriptionError(_failure(result))
+            code, detail = _failure_info(result)
+            raise NativeTranscriptionError(code, detail=detail)
         return result.text
 
     @property

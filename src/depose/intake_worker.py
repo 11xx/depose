@@ -12,9 +12,10 @@ from functools import partial
 
 
 class WorkerError(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, detail=None):
         super().__init__(code)
         self.code = code
+        self.detail = detail if isinstance(detail, dict) else None
 
 
 def _send(stream, data):
@@ -85,7 +86,7 @@ class RecordingEngine:
                 if "reserve" not in reply:
                     self.warm_until = reply.get("warm_until", 0)
                 if "error" in reply:
-                    raise WorkerError(reply["error"])
+                    raise WorkerError(reply["error"], detail=reply.get("detail"))
                 if "text" in reply:
                     return reply["text"]
                 if reply != {"reserve": True}:
@@ -176,6 +177,8 @@ def run(stream):
                 text = engine.transcribe(Path(request["path"]), reserve)
             except NativeTranscriptionError as exc:
                 reply = {"error": exc.code}
+                if exc.detail:
+                    reply["detail"] = exc.detail
             else:
                 reply = {"text": text}
             if engine.warm_until:

@@ -1353,3 +1353,94 @@ def test_a_withheld_generation_answer_keeps_fixed_fields_only(tmp_path):
     assert attempt["response"] is None and attempt["response_headers"] == {} and attempt["retry_after_seconds"] == 2
     for part in (suffix, MASKED):
         assert part not in json.dumps(found) and holding(tmp_path, part) == []
+
+
+def test_pass_lookup_sets_pinentry_cancel_and_classifies_locked_and_missing(stores):
+    # Claim: non-interactive pass lookups prevent pinentry crashes and distinguish locked keys from missing entries.
+    assert keys.main(["use", "openai", f"pass:{ENTRY}"]) == 0
+    secret_noise = "sk-noise-NEVER-ECHO-0123456789abcdefgh"
+    stores.script("pass", stores.prelude + f"""
+case "$PASSWORD_STORE_GPG_OPTS" in
+  *"--pinentry-mode cancel"*) ;;
+  *) echo "missing pinentry-mode cancel" >&2; exit 9 ;;
+esac
+echo "gpg: public key decryption failed: Operation cancelled ({secret_noise})" >&2
+exit 2
+""")
+    with pytest.raises(keys.KeyUnavailable) as locked:
+        keys.resolve("openai")
+    assert locked.value.reason == "store-locked"
+    assert "depose key unlock openai" in locked.value.problem.message
+    assert secret_noise not in locked.value.problem.message
+
+    # Missing private key is not classified as a locked passphrase cache.
+    stores.script("pass", stores.prelude + 'echo "gpg: decryption failed: No secret key" >&2\nexit 2\n')
+    with pytest.raises(keys.KeyUnavailable) as no_key:
+        keys.resolve("openai")
+    assert no_key.value.reason == "store-refused"
+
+    # A nonexistent pass entry reports store-empty with a `key set` hint.
+    stores.script("pass", stores.prelude + f'echo "Error: {ENTRY} is not in the password store." >&2\nexit 1\n')
+    with pytest.raises(keys.KeyUnavailable) as missing:
+        keys.resolve("openai")
+    assert missing.value.reason == "store-empty"
+    assert "depose key set openai" in missing.value.problem.message
+
+
+def test_secret_service_locked_collection_is_classified_as_store_locked(stores):
+    assert keys.main(["use", "openai", "secret-service"]) == 0
+    stores.script("secret-tool", stores.prelude + "exit 1\n")
+    stores.script("gdbus", stores.prelude + """
+case "$*" in
+  *SearchItems*) echo "(@ao [], [objectpath '/org/freedesktop/secrets/collection/default/1'])" ;;
+  *Locked*) echo "(<true>,)" ;;
+esac
+""")
+    with pytest.raises(keys.KeyUnavailable) as locked:
+        keys.resolve("openai")
+    assert locked.value.reason == "store-locked"
+    assert "depose key unlock openai" in locked.value.problem.message
+
+
+def test_key_unlock_allows_prompt_and_never_prints_secret(stores, monkeypatch, capsys):
+    # Claim: `key unlock` is the sole prompting lookup, unlocks locked stores, and never prints the secret.
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-example")
+    marker = stores.root / "unlocked"
+    assert keys.main(["use", "openai", f"pass:{ENTRY}"]) == 0
+    assert keys.main(["use", "openrouter", "pass:example/openrouter-key"]) == 0
+    stores.script("pass", stores.prelude + f"""
+if [ -f "{marker}" ]; then
+  echo "{SENTINEL}"
+  exit 0
+fi
+case "$PASSWORD_STORE_GPG_OPTS" in
+  *"--pinentry-mode cancel"*)
+    echo "gpg: public key decryption failed: Operation cancelled" >&2
+    exit 2
+    ;;
+esac
+if [ -n "$WAYLAND_DISPLAY" ]; then
+  touch "{marker}"
+  echo "{SENTINEL}"
+  exit 0
+fi
+echo "gpg: public key decryption failed: No pinentry" >&2
+exit 2
+""")
+    with pytest.raises(keys.KeyUnavailable) as locked:
+        keys.resolve("openai")
+    assert locked.value.reason == "store-locked"
+
+    capsys.readouterr()
+    assert keys.main(["unlock"]) == 0
+    captured = capsys.readouterr()
+    assert "openai: unlocked (pass:example/openai-key)" in captured.out
+    assert "openrouter: already unlocked (pass:example/openrouter-key)" in captured.out
+    assert SENTINEL not in captured.out + captured.err
+    assert keys.resolve("openai").value == SENTINEL
+
+    # Unlocking an already-unlocked backend reports status cleanly without prompting again.
+    assert keys.main(["unlock", "openai"]) == 0
+    again = capsys.readouterr()
+    assert "openai: already unlocked (pass:example/openai-key)" in again.out
+    assert SENTINEL not in again.out + again.err

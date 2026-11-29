@@ -401,3 +401,50 @@ def test_native_dictation_limits_are_opt_in_and_ignore_evidence_usage(recording,
     finally:
         engine.close()
     assert len(posts) == 2
+
+
+def test_locked_store_never_marks_exposure_and_401_reports_rejected(recording, transport, monkeypatch, tmp_path):
+    path = recording()
+    configure()
+    keys.forget_environment()
+    monkeypatch.delenv(keys.BACKENDS["openrouter"].variable, raising=False)
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    fake_pass = bin_dir / "pass"
+    fake_pass.write_text('#!/bin/sh\necho "gpg: public key decryption failed: Operation cancelled" >&2\nexit 2\n')
+    fake_pass.chmod(0o755)
+    monkeypatch.setattr(keys, "_tool", lambda name: str(fake_pass) if name == "pass" else None)
+    assert keys.main(["use", "openrouter", "pass:ai-transcribe"]) == 0
+
+    transport(lambda request: pytest.fail("locked key store must never reach HTTP POST"))
+    engine = NativeEngine()
+    try:
+        with pytest.raises(NativeTranscriptionError) as failure:
+            engine.transcribe(path, lambda: pytest.fail("locked key store must never mark exposure"))
+        assert failure.value.code == "credential-store-locked"
+        assert failure.value.detail == {
+            "backend": "openrouter",
+            "reason": "store-locked",
+            "store_kind": "pass",
+            "store_label": "pass:ai-transcribe",
+        }
+    finally:
+        engine.close()
+    assert not (usage._directory() / "dictation-exposure").exists()
+    assert receipt()[-1]["cloud_posts"] == 0
+
+    # A provider HTTP 401/403 is distinguished from a local locked key store.
+    assert keys.main(["forget", "openrouter"]) == 0
+    monkeypatch.setenv(keys.BACKENDS["openrouter"].variable, KEY)
+    keys.adopt_environment()
+    marks = []
+    transport(lambda request: response(401, {"error": "unauthorized"}))
+    engine = NativeEngine()
+    try:
+        with pytest.raises(NativeTranscriptionError) as rejected:
+            engine.transcribe(path, lambda: marks.append("mark"))
+        assert rejected.value.code == "credential-rejected"
+        assert rejected.value.detail == {"backend": "openrouter", "reason": "http-401", "http_status": 401}
+    finally:
+        engine.close()
+    assert marks == ["mark"]

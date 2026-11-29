@@ -231,7 +231,7 @@ class HTTPTransport:
         finally:
             session.client.cookies.clear()
 
-    def __call__(self, request: HTTPRequest) -> HTTPResponse:
+    def _authorize(self, request: HTTPRequest) -> tuple[str, dict[str, str]]:
         authorization = getattr(cloud_adapter(request.backend), "authorization", None)
         secret = None
 
@@ -244,6 +244,16 @@ class HTTPTransport:
             auth = authorization(request.url, key) if authorization else {"Authorization": f"Bearer {key()}"}
         except ValueError as exc:
             raise TransportUnavailable() from exc
+        if secret is None:
+            secret = self.key(request.backend)
+        return secret, auth
+
+    def prepare(self, request: HTTPRequest) -> None:
+        """Resolve and validate request credentials before any dispatch reservation."""
+        self._authorize(request)
+
+    def __call__(self, request: HTTPRequest) -> HTTPResponse:
+        secret, auth = self._authorize(request)
         headers = {"Content-Type": request.content_type, "Accept-Encoding": "identity", **auth}
         timeout = httpx.Timeout(120, connect=30)
         body_sent = self.transport is not None
@@ -533,6 +543,10 @@ class CloudEngine:
                     if context.budget.exceeds(estimate, context.policy.max_cost_usd):
                         raise ProviderFailure(Problem.make(ErrorCode.COST_CEILING_EXCEEDED,
                                                           "Cloud dispatch exceeds the request ceiling"))
+                    # Resolve local credentials before marking durable exposure so a locked or missing
+                    # store never flags an unsent recording as possibly charged.
+                    if prepare := getattr(self.transport, "prepare", None):
+                        prepare(request)
                     settle = guard(estimate)
                     request_data["estimated_cost_usd"] = estimate
                 except OSError as exc:
@@ -727,7 +741,13 @@ class CloudEngine:
                                      self.adapter, "retry_unverified", lambda _: False)(response.status))
                     if context.budget.dispatch_guard and treatment != "documented-unbilled":
                         retryable = False
-                        if response.status in TRANSIENT or response.status in (401, 403, 404):
+                        if response.status in (401, 403):
+                            return AttemptOutcome(Status(Processing.FAILED), kept, (
+                                Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE,
+                                             f"Cloud transcription returned HTTP {response.status}",
+                                             arguments={"route": route.id, "http_status": response.status},
+                                             remaining_capabilities=(route.id,)),))
+                        if response.status in TRANSIENT or response.status == 404:
                             return AttemptOutcome(Status(Processing.FAILED), kept, (
                                 Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud dispatch outcome is uncertain"),))
                     request_data.update(self.adapter.refusal(candidate, response.status, request.provider_options))
