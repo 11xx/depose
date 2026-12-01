@@ -400,6 +400,37 @@ def test_synthesis_v2_model_effort_cross_bundle_export_and_deposit(context, tmp_
                                    synthesis="authoritative", custodian_runner=case_hold)
     assert repeated.data["receipt"] == env.data["receipt"]
 
+    # Verified no-speech v2 synthesis requires empty text/segments + nonempty notes, and exports/deposits cleanly.
+    ns_bad = {**base_payload, "no_speech": True, "text": "", "segments": []}
+    ns_bad.pop("notes", None)
+    doc.write_bytes(json_bytes(ns_bad))
+    ns_out = tmp_path / "synth-no-speech"
+    assert main(["evidence", "synthesize", str(b1), "--input", str(doc), "--bundle-dir", str(ns_out)]) == 2
+    capsysbinary.readouterr()
+    ns_ok = {
+        "schema": "ai-transcribe-synthesis/2",
+        "producer": "example-harness:example-model#xhigh",
+        "authoritative": True,
+        "no_speech": True,
+        "readings": [base_payload["readings"][0]],
+        "text": "",
+        "notes": "Ambient audio only; discarded hallucinated output.",
+    }
+    doc.write_bytes(json_bytes(ns_ok))
+    assert main(["evidence", "synthesize", str(b1), "--input", str(doc), "--bundle-dir", str(ns_out)]) == 0
+    capsysbinary.readouterr()
+    ns_view = _view(ns_out, capsysbinary)
+    assert ns_view["authoritative_synthesis"]["no_speech"] is True
+    assert ns_view["authoritative_synthesis"]["text"] == ""
+    ns_vtt = tmp_path / "ns.vtt"
+    assert main(["evidence", "export", str(ns_out), "--synthesis", "--format", "vtt", "--output", str(ns_vtt), "--json"]) == 0
+    capsysbinary.readouterr()
+    assert "no_speech=true" in ns_vtt.read_text()
+    ns_env = deposit_transcripts(ns_out, hold_root=case_hold.root, archive_id=ARCHIVE_ID,
+                                 synthesis="authoritative", custodian_runner=case_hold)
+    assert ns_env.status.processing is Processing.SUCCEEDED
+    assert ns_env.data["synthesis_descriptor"]["synthesis"]["no_speech"] is True
+
     # Tampering with an extra source's retained reading digest is rejected on view.
     synth_rec_path = out / receipt["record"]["path"]
     synth_rec = EvidenceRecord.from_bytes(read_bytes(synth_rec_path))

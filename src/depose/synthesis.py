@@ -90,6 +90,7 @@ class Synthesis(Wire):
     model: str | None = None
     effort: str | None = None
     authoritative: bool | None = None
+    no_speech: bool = False
     segments: tuple[SynthesisSegment, ...] = ()
     notes: str | None = None
 
@@ -114,20 +115,26 @@ class Synthesis(Wire):
                     data["effort"] = effort
         if data.get("authoritative") is None:
             data["authoritative"] = True
+        if data.get("no_speech") is True and "text" not in data:
+            data["text"] = ""
         return data
 
     def __post_init__(self):
-        if not self.producer.strip() or not self.text.strip():
-            raise ValueError("Synthesis requires a named producer and nonempty text")
+        if not self.producer.strip():
+            raise ValueError("Synthesis requires a named producer")
+        if not isinstance(self.no_speech, bool):
+            raise ValueError("Synthesis no_speech flag must be a boolean")
         if not self.readings:
             raise ValueError("Synthesis requires one or more distinct reading references")
         keys = [(reading.bundle_id, reading.id) for reading in self.readings]
         if len(set(keys)) != len(keys):
             raise ValueError("Synthesis requires one or more distinct reading references")
         if self.schema == SYNTHESIS_SCHEMA_V1:
+            if not self.text.strip():
+                raise ValueError("Synthesis requires a named producer and nonempty text")
             if (self.harness is not None or self.model is not None or self.effort is not None
-                    or self.authoritative is not None or self.segments or self.notes is not None
-                    or any(r.bundle_id is not None for r in self.readings)):
+                    or self.authoritative is not None or self.no_speech or self.segments
+                    or self.notes is not None or any(r.bundle_id is not None for r in self.readings)):
                 raise ValueError("ai-transcribe-synthesis/1 does not support v2 synthesis fields")
             return
         harness, model, effort = parse_producer_coordinate(self.producer)
@@ -135,6 +142,14 @@ class Synthesis(Wire):
             raise ValueError("Synthesis harness, model, and effort must match producer harness:model#effort")
         if not isinstance(self.authoritative, bool):
             raise ValueError("Synthesis authoritative flag must be a boolean")
+        if self.no_speech:
+            if self.text.strip() or self.segments:
+                raise ValueError("No-speech synthesis must have empty text and no segments")
+            if self.notes is None or not self.notes.strip():
+                raise ValueError("No-speech synthesis requires nonempty reconciliation notes")
+        else:
+            if not self.text.strip():
+                raise ValueError("Synthesis requires a named producer and nonempty text")
         for previous, current in zip(self.segments, self.segments[1:]):
             if current.start < previous.start:
                 raise ValueError("Synthesis segments must have non-decreasing start times")
@@ -147,6 +162,8 @@ class Synthesis(Wire):
         for optional in ("harness", "model", "effort", "authoritative", "notes"):
             if value.get(optional) is None:
                 value.pop(optional, None)
+        if not self.no_speech:
+            value.pop("no_speech", None)
         if not self.segments:
             value.pop("segments", None)
         return value
@@ -490,7 +507,7 @@ def render_synthesis(synthesis: Synthesis, synthesis_id: str, fmt: str, *,
         fmt = "segments-jsonl"
     if fmt not in SYNTHESIS_FORMATS:
         raise invalid("format", f"Unsupported synthesis export format: {fmt}")
-    if fmt in ("vtt", "srt") and not synthesis.segments:
+    if fmt in ("vtt", "srt") and not synthesis.segments and not synthesis.no_speech:
         raise invalid("format", f"Timed synthesis segments are required for {fmt} export")
 
     if fmt == "md":
@@ -500,6 +517,8 @@ def render_synthesis(synthesis: Synthesis, synthesis_id: str, fmt: str, *,
             lines.append(f"- Coordinate: harness=`{synthesis.harness}`, model=`{synthesis.model}`, effort=`{synthesis.effort}`")
         lines.append(f"- Synthesis record: `{synthesis_id}`")
         lines.append(f"- Bundle: `{bundle_id}` (`sha256:{manifest_sha256}`)")
+        if synthesis.no_speech:
+            lines.append("- Result: `no-speech`")
         readings_list = ", ".join(
             f"`{r.id}` (`{str(r.sha256)[:12]}`)" for r in synthesis.readings
         )
@@ -507,6 +526,8 @@ def render_synthesis(synthesis: Synthesis, synthesis_id: str, fmt: str, *,
         if synthesis.notes:
             lines.append(f"- Notes: {synthesis.notes.strip()}")
         lines.append("")
+        if synthesis.no_speech:
+            return ("\n".join(lines)).encode("utf-8")
         if synthesis.segments:
             for seg in synthesis.segments:
                 lines.append(f"**[{_format_hms(seg.start)}–{_format_hms(seg.end)}]** {seg.text.strip()}")
@@ -517,10 +538,14 @@ def render_synthesis(synthesis: Synthesis, synthesis_id: str, fmt: str, *,
         return ("\n".join(lines)).encode("utf-8")
 
     if fmt == "vtt":
+        note_parts = [f"synthesis={synthesis_id}", f"producer={synthesis.producer}"]
+        if synthesis.no_speech:
+            note_parts.append("no_speech=true")
+        note_parts.append(f"manifest_sha256={manifest_sha256}")
         lines = [
             "WEBVTT",
             "",
-            f"NOTE synthesis={synthesis_id} producer={synthesis.producer} manifest_sha256={manifest_sha256}",
+            "NOTE " + " ".join(note_parts),
             "",
         ]
         for seg in synthesis.segments:
@@ -549,10 +574,13 @@ def render_synthesis(synthesis: Synthesis, synthesis_id: str, fmt: str, *,
         **({"harness": synthesis.harness, "model": synthesis.model, "effort": synthesis.effort}
            if synthesis.harness else {}),
         "authoritative": bool(synthesis.authoritative),
+        **({"no_speech": True} if synthesis.no_speech else {}),
         "readings": [r.to_dict() for r in synthesis.readings],
         **({"notes": synthesis.notes} if synthesis.notes else {}),
     }
     rows = [json_bytes(header)]
+    if synthesis.no_speech:
+        return b"".join(rows)
     if synthesis.segments:
         for idx, seg in enumerate(synthesis.segments):
             rows.append(json_bytes({
