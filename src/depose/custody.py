@@ -1650,15 +1650,16 @@ def deposit_transcripts(
     hold_root: Path | str,
     archive_id: str | None = None,
     projection: str | None = None,
+    synthesis: str | None = None,
     formats=None,
     custodian_runner=None,
     store=None,
 ):
-    """Verify an evidence bundle and opt-in deposit deterministic transcript exports into `--hold`.
+    """Verify an evidence bundle and opt-in deposit deterministic transcript or synthesis exports into `--hold`.
 
     Completely independent of global/config `[custody]` source-custody settings. Deposits
-    `.vtt`/`.srt` (`role: "subtitle"`), `.md`/`.jsonl` (`role: "sidecar"`), and an
-    `ai-transcribe-conversion/1` descriptor (`role: "sidecar"`) in one structured capture under
+    `.vtt`/`.srt` (`role: "subtitle"`), `.md`/`.jsonl` (`role: "sidecar"`), and a deterministic
+    descriptor (`role: "sidecar"`) in one structured capture under
     `depose/transcripts/<consumed-input-sha256>` with `caller_id: "depose"`.
     """
     import fcntl
@@ -1672,11 +1673,13 @@ def deposit_transcripts(
         TRANSCRIPT_NAMESPACE,
         Client,
         WriteIdentity,
+        format_subject,
         read_archive,
         transcript_subject,
     )
 
-    selected_formats = _parse_transcript_formats(formats)
+    if projection is not None and synthesis is not None:
+        raise invalid("synthesis", "--synthesis cannot be combined with --projection")
     if hold_root is None or (isinstance(hold_root, str) and not hold_root.strip()):
         raise invalid("hold", "Transcript deposit requires an explicit --hold archive directory")
     directory = Path(bundle).expanduser().absolute()
@@ -1684,28 +1687,6 @@ def deposit_transcripts(
     manifest_bytes, manifest = inspect_bundle(directory, records=records)
     manifest_sha256 = Sha256.of(manifest_bytes)
     viewed = evidence_view.view(directory, manifest_sha256=manifest_sha256)
-
-    if projection is not None:
-        try:
-            proj_id = projection if isinstance(projection, OpaqueId) else OpaqueId.parse(str(projection))
-            if proj_id.kind is not IdKind.PROJECTION:
-                raise ValueError("expected projection identifier")
-        except (ValueError, TypeError) as exc:
-            raise invalid("projection", "Expected a projection ID") from exc
-        reading_id = str(proj_id)
-    else:
-        reading_id = viewed.get("primary_reading_id")
-        if not reading_id:
-            raise invalid("bundle", "Bundle has no primary reading to deposit")
-
-    reading = next((r for r in viewed.get("readings", ()) if r["id"] == reading_id), None)
-    if reading is None:
-        raise invalid("projection", "Selected projection is absent from the verified bundle")
-    bundle_processing = (viewed.get("status") or {}).get("processing")
-    reading_status = reading.get("status")
-    reading_processing = reading_status.get("processing") if isinstance(reading_status, dict) else bundle_processing
-    if bundle_processing != Processing.SUCCEEDED.value or reading_processing != Processing.SUCCEEDED.value:
-        raise invalid("bundle", "Transcript deposit requires a succeeded reading")
 
     acquisitions = [r for r in records if r.kind == "acquisition"]
     if len(acquisitions) != 1:
@@ -1717,21 +1698,6 @@ def deposit_transcripts(
 
     resolved_hold_root, archive = read_archive(hold_root, expected_archive_id=archive_id)
     resolved_archive_id = archive["archive_id"]
-    client = Client(
-        {"custodian": "mediahold", "root": str(resolved_hold_root), "archive_id": resolved_archive_id},
-        invoke=custodian_runner,
-        caller_id=CANONICAL_CALLER_ID,
-    )
-
-    conv_source, conv_header, conv_rows = convert_mod._load(directory, reading_id)
-    if conv_source.manifest_sha256 != manifest_sha256:
-        raise invalid("bundle", "Bundle manifest changed during transcript export")
-
-    rendered_exports = []
-    for fmt in selected_formats:
-        convert_fmt, filename, artifact_id, role, container = _TRANSCRIPT_FORMAT_SPECS[fmt]
-        body, export_desc = convert_mod._render(conv_source, conv_header, conv_rows, convert_fmt, filename)
-        rendered_exports.append((fmt, convert_fmt, filename, artifact_id, role, container, body, export_desc))
 
     target_subject = transcript_subject(consumed_sha256)
     derived_from = [consumed_sha256]
@@ -1741,39 +1707,177 @@ def deposit_transcripts(
         if parent_sha not in derived_from:
             derived_from.append(parent_sha)
 
-    preparation = next((r for r in records if r.kind == "preparation"), None)
-    retained_audio_rec = next((r for r in records if r.kind == "retained-audio"), None)
-    observed_language = _reading_language(reading, conv_header, viewed, records)
-    attribution = _transcript_attribution(reading, str(manifest_sha256), hold_source if isinstance(hold_source, dict) else None)
-    provenance = {"attribution": attribution, **({"language": observed_language} if observed_language else {})}
+    reading_id = None
+    synthesis_id = None
+    synthesis_obj = None
+    if synthesis is not None:
+        from .synthesis import (
+            SYNTHESIS_DESCRIPTOR_SCHEMA,
+            render_synthesis,
+            select_synthesis,
+        )
 
-    descriptor = _build_transcript_conversion_descriptor(
-        conv_source=conv_source,
-        manifest=manifest,
-        manifest_sha256=manifest_sha256,
-        reading=reading,
-        observed_language=observed_language,
-        acquisition=acquisition,
-        captured_at=captured_at,
-        preparation=preparation,
-        retained_audio_rec=retained_audio_rec,
-        target_subject=target_subject,
-        derived_from=derived_from,
-        selected_formats=selected_formats,
-        rendered_exports=rendered_exports,
-    )
-    descriptor_bytes = descriptor.to_bytes()
-    if convert_mod.ConversionDescriptor.from_bytes(descriptor_bytes) != descriptor:
-        raise invalid("conversion", "Generated transcript conversion descriptor failed schema verification")
+        synth_rec, synthesis_obj = select_synthesis(records, synthesis)
+        synthesis_id = str(synth_rec.id)
+        if formats is None:
+            selected_formats = TRANSCRIPT_EXPORT_FORMATS if synthesis_obj.segments else ("md", "jsonl")
+        else:
+            selected_formats = _parse_transcript_formats(formats)
 
-    scope_digest = str(Sha256.of(json_bytes({
-        "bundle_id": str(manifest.id),
-        "manifest_sha256": str(manifest_sha256),
-        "reading_id": reading_id,
-        "formats": list(selected_formats),
-    })))
-    operation_key = f"deposit-transcripts:1:{scope_digest}"
-    intent_key = f"transcript-{scope_digest}"
+        staged_items = []
+        artifact_rows = []
+        for fmt in selected_formats:
+            convert_fmt, _, _, role, container = _TRANSCRIPT_FORMAT_SPECS[fmt]
+            filename = f"synthesis.{fmt}"
+            artifact_id = f"synthesis-{fmt}"
+            body = render_synthesis(
+                synthesis_obj, synthesis_id, convert_fmt,
+                bundle_id=str(manifest.id), manifest_sha256=str(manifest_sha256),
+            )
+            staged_items.append((filename, artifact_id, role, container, body))
+            artifact_rows.append({
+                "artifact_id": artifact_id,
+                "path": filename,
+                "format": fmt,
+                "role": role,
+                "container": container,
+                "sha256": str(Sha256.of(body)),
+                "bytes": len(body),
+            })
+
+        parent_note = ""
+        if isinstance(hold_source, dict) and isinstance(hold_source.get("subject"), dict):
+            parent_note = f" from {format_subject(hold_source['subject'])}"
+        auth_label = "authoritative synthesis" if synthesis_obj.authoritative else "synthesis"
+        attribution = (
+            f"depose {auth_label} {synthesis_obj.producer} "
+            f"({synthesis_id}; manifest {manifest_sha256}){parent_note}"
+        )
+        primary_reading = next(
+            (r for r in viewed.get("readings", ()) if r["id"] == viewed.get("primary_reading_id")),
+            None,
+        )
+        observed_language = None
+        if primary_reading is not None:
+            try:
+                _, conv_header, _ = convert_mod._load(directory, primary_reading["id"])
+                observed_language = _reading_language(primary_reading, conv_header, viewed, records)
+            except ProviderFailure:
+                observed_language = None
+        provenance = {"attribution": attribution, **({"language": observed_language} if observed_language else {})}
+
+        descriptor_dict = {
+            "schema": SYNTHESIS_DESCRIPTOR_SCHEMA,
+            "subject": dict(target_subject),
+            "derived_from": list(derived_from),
+            "formats": list(selected_formats),
+            "artifacts": artifact_rows,
+            "bundle": {
+                "bundle_id": str(manifest.id),
+                "job_id": str(manifest.job_id),
+                "manifest_sha256": str(manifest_sha256),
+                "status": manifest.status.to_dict(),
+            },
+            "synthesis": {
+                "id": synthesis_id,
+                **synthesis_obj.to_dict(),
+                "source_manifest_sha256": synth_rec.data["source"]["manifest_sha256"],
+                **({"extra_sources": synth_rec.data["extra_sources"]}
+                   if synth_rec.data.get("extra_sources") else {}),
+            },
+            "consumed_input": {
+                "acquisition_id": str(acquisition.id),
+                "captured_at": captured_at,
+                "sha256": consumed_sha256,
+                "bytes": consumed_obs.bytes,
+            },
+            **({"parent_hold": hold_source} if isinstance(hold_source, dict) else {}),
+        }
+        descriptor_bytes = json_bytes(descriptor_dict)
+        staged_items.append(("synthesis.json", "synthesis-descriptor", "sidecar", "json", descriptor_bytes))
+
+        scope_digest = str(Sha256.of(json_bytes({
+            "bundle_id": str(manifest.id),
+            "manifest_sha256": str(manifest_sha256),
+            "synthesis_id": synthesis_id,
+            "formats": list(selected_formats),
+        })))
+        operation_key = f"deposit-synthesis:1:{scope_digest}"
+        intent_key = f"synthesis-{scope_digest}"
+    else:
+        selected_formats = _parse_transcript_formats(formats)
+        if projection is not None:
+            try:
+                proj_id = projection if isinstance(projection, OpaqueId) else OpaqueId.parse(str(projection))
+                if proj_id.kind is not IdKind.PROJECTION:
+                    raise ValueError("expected projection identifier")
+            except (ValueError, TypeError) as exc:
+                raise invalid("projection", "Expected a projection ID") from exc
+            reading_id = str(proj_id)
+        else:
+            reading_id = viewed.get("primary_reading_id")
+            if not reading_id:
+                raise invalid("bundle", "Bundle has no primary reading to deposit")
+
+        reading = next((r for r in viewed.get("readings", ()) if r["id"] == reading_id), None)
+        if reading is None:
+            raise invalid("projection", "Selected projection is absent from the verified bundle")
+        bundle_processing = (viewed.get("status") or {}).get("processing")
+        reading_status = reading.get("status")
+        reading_processing = reading_status.get("processing") if isinstance(reading_status, dict) else bundle_processing
+        if bundle_processing != Processing.SUCCEEDED.value or reading_processing != Processing.SUCCEEDED.value:
+            raise invalid("bundle", "Transcript deposit requires a succeeded reading")
+
+        conv_source, conv_header, conv_rows = convert_mod._load(directory, reading_id)
+        if conv_source.manifest_sha256 != manifest_sha256:
+            raise invalid("bundle", "Bundle manifest changed during transcript export")
+
+        rendered_exports = []
+        for fmt in selected_formats:
+            convert_fmt, filename, artifact_id, role, container = _TRANSCRIPT_FORMAT_SPECS[fmt]
+            body, export_desc = convert_mod._render(conv_source, conv_header, conv_rows, convert_fmt, filename)
+            rendered_exports.append((fmt, convert_fmt, filename, artifact_id, role, container, body, export_desc))
+
+        preparation = next((r for r in records if r.kind == "preparation"), None)
+        retained_audio_rec = next((r for r in records if r.kind == "retained-audio"), None)
+        observed_language = _reading_language(reading, conv_header, viewed, records)
+        attribution = _transcript_attribution(reading, str(manifest_sha256), hold_source if isinstance(hold_source, dict) else None)
+        provenance = {"attribution": attribution, **({"language": observed_language} if observed_language else {})}
+
+        descriptor = _build_transcript_conversion_descriptor(
+            conv_source=conv_source,
+            manifest=manifest,
+            manifest_sha256=manifest_sha256,
+            reading=reading,
+            observed_language=observed_language,
+            acquisition=acquisition,
+            captured_at=captured_at,
+            preparation=preparation,
+            retained_audio_rec=retained_audio_rec,
+            target_subject=target_subject,
+            derived_from=derived_from,
+            selected_formats=selected_formats,
+            rendered_exports=rendered_exports,
+        )
+        descriptor_bytes = descriptor.to_bytes()
+        if convert_mod.ConversionDescriptor.from_bytes(descriptor_bytes) != descriptor:
+            raise invalid("conversion", "Generated transcript conversion descriptor failed schema verification")
+        descriptor_dict = descriptor.to_dict()
+
+        staged_items = [
+            (filename, artifact_id, role, container, body)
+            for _, _, filename, artifact_id, role, container, body, _ in rendered_exports
+        ]
+        staged_items.append(("conversion.json", "conversion-descriptor", "sidecar", "json", descriptor_bytes))
+
+        scope_digest = str(Sha256.of(json_bytes({
+            "bundle_id": str(manifest.id),
+            "manifest_sha256": str(manifest_sha256),
+            "reading_id": reading_id,
+            "formats": list(selected_formats),
+        })))
+        operation_key = f"deposit-transcripts:1:{scope_digest}"
+        intent_key = f"transcript-{scope_digest}"
 
     existing_intents = []
     if store is not None:
@@ -1803,16 +1907,16 @@ def deposit_transcripts(
             archive_id=resolved_archive_id,
         )
 
+    client = Client(
+        {"custodian": "mediahold", "root": str(resolved_hold_root), "archive_id": resolved_archive_id},
+        invoke=custodian_runner,
+        caller_id=CANONICAL_CALLER_ID,
+    )
+
     active_identity = persist_write_intent(
         acquisition, candidate_intent, store=store,
         intent_key=intent_key, allowed_namespaces=(TRANSCRIPT_NAMESPACE,),
     )
-
-    staged_items = [
-        (filename, artifact_id, role, container, body)
-        for _, _, filename, artifact_id, role, container, body, _ in rendered_exports
-    ]
-    staged_items.append(("conversion.json", "conversion-descriptor", "sidecar", "json", descriptor_bytes))
 
     staging = transcript_staging_directory(scope_digest)
     dir_fd = disk.open_directory(staging, create=True)
@@ -1898,7 +2002,13 @@ def deposit_transcripts(
                 "job_id": str(manifest.job_id),
                 "manifest_sha256": str(manifest_sha256),
             },
-            "reading_id": reading_id,
+            **({"synthesis_id": synthesis_id, "producer": synthesis_obj.producer,
+                "authoritative": bool(synthesis_obj.authoritative),
+                "synthesis_descriptor": descriptor_dict}
+               if synthesis_id is not None else {
+                "reading_id": reading_id,
+                "conversion_descriptor": descriptor_dict,
+            }),
             "formats": list(selected_formats),
             "derived_from": list(derived_from),
             "write_identity": active_identity.to_dict(),
@@ -1906,7 +2016,6 @@ def deposit_transcripts(
             "receipt": receipt,
             "verification": verification,
             "artifacts": receipt["artifacts"],
-            "conversion_descriptor": descriptor.to_dict(),
         },
     )
 
@@ -1975,6 +2084,8 @@ def main(argv, *, prog="depose evidence custody"):
     transcripts.add_argument("--archive-id", metavar="UUID", help="Expected target mediahold archive UUID")
     transcripts.add_argument("--projection", metavar="ID",
                              help="Projection ID to export (defaults to verified primary reading)")
+    transcripts.add_argument("--synthesis", nargs="?", const="authoritative", default=None, metavar="ID",
+                             help="Deposit a verified transcript synthesis (defaults to latest authoritative synthesis)")
     transcripts.add_argument("--formats", action="append", metavar="FORMATS",
                              help="Comma-separated export formats: vtt, srt, md, jsonl (default: vtt,srt,md,jsonl)")
     transcripts.add_argument("--setup", metavar="NAME",
@@ -2016,12 +2127,12 @@ def main(argv, *, prog="depose evidence custody"):
                 with JobStore(default_job_directory(setup=args.setup, jobs_dir=args.jobs_dir)) as owned:
                     result = deposit_transcripts(
                         bundle_path, hold_root=args.hold, archive_id=args.archive_id,
-                        projection=args.projection, formats=args.formats, store=owned,
+                        projection=args.projection, synthesis=args.synthesis, formats=args.formats, store=owned,
                     )
             else:
                 result = deposit_transcripts(
                     bundle_path, hold_root=args.hold, archive_id=args.archive_id,
-                    projection=args.projection, formats=args.formats,
+                    projection=args.projection, synthesis=args.synthesis, formats=args.formats,
                 )
         else:
             result = (unregister_attachment(args.job, args.attachment, confirm=args.confirm,

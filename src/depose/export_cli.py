@@ -19,6 +19,8 @@ def main(argv, *, prog="depose evidence export"):
     parser.description = "Convert a retained projection or regenerate the transcript directory's exports."
     add_flags(parser, only={"source.location", "source.info_json", "output.dir", "output.primary"})
     parser.add_argument("--projection", help="Projection ID; defaults to the primary or latest contribution")
+    parser.add_argument("--synthesis", nargs="?", const="authoritative", default=None, metavar="ID",
+                        help="Export a verified transcript synthesis (defaults to latest authoritative synthesis)")
     parser.add_argument("--format", choices=FORMATS)
     parser.add_argument("--compare", action="append", default=[], help="Additional projection ID for diff-md")
     parser.add_argument("--output", type=Path)
@@ -28,7 +30,7 @@ def main(argv, *, prog="depose evidence export"):
         flags = flag_values(args)
         source = flags.get("source.location")
         if args.format is None:
-            if args.output or args.compare or args.projection or args.json:
+            if args.output or args.compare or args.projection or args.synthesis or args.json:
                 raise invalid("arguments", "Conversion needs --format and --output")
             from . import settings, setups
             from .everyday import render_only, transcripts_directory
@@ -41,6 +43,18 @@ def main(argv, *, prog="depose evidence export"):
                                info_json=flags.get("source.info_json"), promote=flags.get("output.primary", False))
         if args.output is None or not source or set(flags) != {"source.location"}:
             raise invalid("arguments", "Conversion needs a bundle and --output")
+        if args.synthesis is not None:
+            if args.projection or args.compare:
+                raise invalid("arguments", "--synthesis cannot be combined with --projection or --compare")
+            from .domain import json_bytes
+            from .synthesis import export_synthesis
+
+            descriptor = export_synthesis(Path(source), selector=args.synthesis, format=args.format, output=args.output)
+            if args.json:
+                print(json_bytes(descriptor).decode("utf-8"), end="")
+            else:
+                print(f"Wrote {args.output} and {descriptor_path(args.output)}")
+            return 0
         result = convert(Path(source), projection=args.projection, format=args.format, output=args.output,
                          comparisons=tuple(args.compare))
     except ProviderFailure as exc:

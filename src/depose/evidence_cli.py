@@ -144,7 +144,8 @@ def _synthesize(args):
         if len(body) > limit:
             raise ValueError("Document exceeds 8 MiB")
         synthesis = Synthesis.from_bytes(body)
-        return publish_synthesis(Path(args.bundle), args.bundle_dir, synthesis)
+        return publish_synthesis(Path(args.bundle), args.bundle_dir, synthesis,
+                                 extra_sources=tuple(args.source))
     except ValueError as exc:
         raise invalid("synthesis", str(exc)) from exc
 
@@ -168,7 +169,10 @@ def main(argv):
         command.add_argument("--manifest-sha256", type=_digest, help="Require this logical manifest digest")
         _add_store_selector(command)
     synthesis = _path_parser(commands, "synthesize", "Publish a supplied external synthesis")
-    synthesis.add_argument("--input", type=Path, required=True, help="ai-transcribe-synthesis/1 JSON document")
+    synthesis.add_argument("--source", type=Path, action="append", default=[],
+                           help="Additional verified source bundle sharing the same input audio SHA-256 (repeatable)")
+    synthesis.add_argument("--input", type=Path, required=True,
+                           help="ai-transcribe-synthesis/2 (or legacy /1) JSON document")
     synthesis.add_argument("--bundle-dir", type=Path, required=True, help="Separate destination for the contribution")
 
     try:

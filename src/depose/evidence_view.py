@@ -394,10 +394,21 @@ def view(bundle, *, manifest_sha256=None):
             if output["path"] not in source_paths:
                 contributions[output["path"]] = record
         elif record.kind == "transcript-synthesis":
-            syntheses.append({**record.data["synthesis"], "id": str(record.id),
-                              "source_bundle_id": record.data["source"]["bundle_id"],
-                              "source_manifest_sha256": record.data["source"]["manifest_sha256"],
-                              "record": _ref(record)})
+            entry = {**record.data["synthesis"], "id": str(record.id),
+                     "source_bundle_id": record.data["source"]["bundle_id"],
+                     "source_manifest_sha256": record.data["source"]["manifest_sha256"],
+                     "record": _ref(record)}
+            if record.data.get("extra_sources"):
+                entry["extra_sources"] = [
+                    {
+                        "bundle_id": item["bundle_id"],
+                        "job_id": item["job_id"],
+                        "manifest_sha256": item["manifest_sha256"],
+                        "readings": item["readings"],
+                    }
+                    for item in record.data["extra_sources"]
+                ]
+            syntheses.append(entry)
     readings = []
     summary = next((r for r in records if r.kind == "transcription-summary"), None)
     for artifact in manifest.projections:
@@ -428,6 +439,7 @@ def view(bundle, *, manifest_sha256=None):
         "readings": readings,
         **layer_members,
         "syntheses": syntheses,
+        "authoritative_synthesis": next((item for item in reversed(syntheses) if item.get("authoritative") is True), None),
         "cost": {**_fields(cost_data, "estimated_cost_usd actual_cost_usd confirmed_cost_usd "
                            "conservative_cost_usd reserved_unconfirmed_cost_usd"),
                  "currency": "USD", "evidence": _ref(outcome), "attempts": attempts},

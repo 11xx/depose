@@ -551,15 +551,10 @@ def _check_contribution(root, record, entries, problems):
 
 
 def _check_synthesis(root, manifest, record, entries, problems):
-    from .synthesis import Synthesis, reading_references
+    from .synthesis import verify_synthesis_record
 
     try:
-        synthesis = Synthesis.from_dict(record.data["synthesis"])
-        source, _, source_ref = _contribution_source(root, record, entries)
-        if source.job_id != manifest.job_id or source.id == manifest.id:
-            raise ValueError("Synthesis must identify a separate source bundle for the same job")
-        if (source_ref, *reading_references(source, synthesis)) != record.references:
-            raise ValueError("Synthesis readings must be bound closure references")
+        verify_synthesis_record(root, manifest, record, entries, _contribution_source)
     except (KeyError, ValueError, TypeError, OSError) as exc:
         problems.append(_invalid(f"records/{record.id}.json.synthesis", str(exc)))
 

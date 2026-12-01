@@ -99,7 +99,8 @@ references with a `path` identify records available through `read`.
   reservation, leaves actual cost null. A confirmed zero stays zero.
   A local reading uses the amounts recorded for its own inference.
 - `syntheses` holds supplied, attributed synthesis records in manifest order.
-  Selecting one for use is the consumer's decision. Every source reading
+  `authoritative_synthesis` exposes the latest synthesis marked
+  `authoritative: true`, or `null` when none is present. Every source reading
   retains its own ID and provenance.
 - `layer_plan` and `layer_observations` list the corresponding retained record
   members when present. Use each member's `path` with `evidence read` and the
@@ -111,40 +112,58 @@ references with a `path` identify records available through `read`.
 ## External synthesis
 
 ```sh
-depose evidence synthesize BUNDLE --input synthesis.json --bundle-dir NEW_BUNDLE
+depose evidence synthesize BUNDLE [--source OTHER_BUNDLE ...] --input synthesis.json --bundle-dir NEW_BUNDLE
 ```
 
-Supply an `ai-transcribe-synthesis/1` document (up to 8 MiB).
+Supply an `ai-transcribe-synthesis/2` document (up to 8 MiB); legacy
+`ai-transcribe-synthesis/1` documents remain accepted for single-bundle inputs.
 
 ```json
 {
-  "schema": "ai-transcribe-synthesis/1",
-  "producer": "example/synthesis-model-v2",
+  "schema": "ai-transcribe-synthesis/2",
+  "producer": "example-harness:example-model#high",
+  "authoritative": true,
   "readings": [
     {
       "id": "projection-00000000000000000000000000000001",
-      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "bundle_id": "bundle-00000000000000000000000000000001",
+      "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
     }
   ],
-  "text": "The supplied synthesis text."
+  "text": "The supplied synthesis text.",
+  "segments": [
+    {"start": 0.0, "end": 4.5, "text": "The supplied synthesis text."}
+  ],
+  "notes": "Optional reconciliation summary."
 }
 ```
 
-Use each reading's `id` and `member.sha256` from the source view.
-A contribution requires a nonempty producer name, nonempty text and at
-least one distinct reading reference with a matching ID and digest. The
-producer is a caller assertion. The command verifies the source and
-references before writing, copies the source closure, binds its manifest
-and publishes a new manifest last. Failures have the inspection exit codes.
-An interrupted publication can leave an incomplete destination without a
-verified manifest. Use a fresh destination for another contribution. An
-existing completed bundle is protected from replacement.
+Use each reading's `id` and `member.sha256` from the source view (plus
+`bundle_id` and `manifest_sha256` when binding readings across separate source
+bundles passed with `--source`). In `ai-transcribe-synthesis/2`, `producer`
+must carry a canonical `harness:model#effort` coordinate (with matching optional
+`harness`, `model`, and `effort` fields), and `"unknown"` placeholders are
+refused. When `--source` is used, every source bundle must verify independently
+and share the exact same acquired input audio SHA-256; each extra bundle's
+manifest, acquisition record, and referenced reading bytes are copied into the
+new bundle so verification remains self-contained offline.
+
+The command verifies every source and reference before writing, copies the
+primary source closure, binds its manifest and publishes a new manifest last.
+Failures have the inspection exit codes. An interrupted publication can leave
+an incomplete destination without a verified manifest. Use a fresh destination
+for another contribution. An existing completed bundle is protected from
+replacement.
 
 The success receipt names the new `bundle` reference and `record.path`.
-Use `view` to get its synthesis text and reading references, or `read` to copy
-the exact synthesis record. To accumulate syntheses, use the previous
-contribution bundle as the next source. A synthesis contributes no new
-projection, timing, or speaker observations.
+Use `view` to get its synthesis text, `authoritative_synthesis`, and reading
+references, `read` to copy the exact synthesis record, `evidence export
+--synthesis` to render deterministic `.md`/`.vtt`/`.srt`/`.jsonl` exports, or
+`evidence custody deposit-transcripts --synthesis --hold DIR` to deposit them
+into mediahold custody. To accumulate syntheses, use the previous contribution
+bundle as the next source. A synthesis contributes no new ASR projection,
+timing, or speaker observations.
 
 ## Operations
 

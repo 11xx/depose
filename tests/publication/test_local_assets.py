@@ -224,10 +224,33 @@ def test_packaged_worker_drift_refuses_assets_and_reinstall_repairs(paths, monke
     assert error.value.code == "engine-not-installed"
     assert "local runtime install" in error.value.recovery
     assert not runtime_status(paths)[0]["verified"]
-    repaired = install_runtime("cpu", paths=paths, installer=fake_installer)
+    reinstall_calls = []
+    repaired = install_runtime("cpu", paths=paths,
+                               installer=lambda *args: (reinstall_calls.append(args), fake_installer(*args))[1])
+    assert reinstall_calls == []
     assert repaired["path"] == installed["path"]
     assert repaired["record"]["worker_digest"] == "b" * 64
     assert asset_identity(preflight("cpu", model["manifest_digest"], paths=paths).runtime) == asset_identity(repaired)
+
+
+def test_worker_package_excludes_host_only_modules(paths):
+    installed = install_runtime("cpu", paths=paths, installer=fake_installer)
+    package = Path(installed["path"]) / installed["record"]["site_packages"] / "depose/local"
+    assert (package / "worker.py").is_file()
+    assert (package / "transformer_worker.py").is_file()
+    for host_only in ("cli.py", "runtime.py", "launch.py", "preflight.py"):
+        assert not (package / host_only).exists()
+
+
+def test_worker_refresh_falls_back_to_full_install_when_venv_corrupt(paths, monkeypatch):
+    installed = install_runtime("cpu", paths=paths, installer=fake_installer)
+    Path(installed["python"]).write_bytes(b"corrupt executable")
+    monkeypatch.setattr("depose.local.runtime._worker_digest", lambda: "c" * 64)
+    calls = []
+    repaired = install_runtime("cpu", paths=paths,
+                               installer=lambda *args: (calls.append(args), fake_installer(*args))[1])
+    assert len(calls) == 1
+    assert repaired["record"]["worker_digest"] == "c" * 64
 
 
 def test_lock_hash_mismatch_never_calls_installer(paths, tmp_path):

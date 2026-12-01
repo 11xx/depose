@@ -126,21 +126,105 @@ def uv_installer(root: Path, lock: dict, requirements: Path) -> dict:
     return observed
 
 
+# Modules executed inside the isolated local worker environment. Host-only
+# command, admission, and installation modules stay outside the worker digest
+# so UI or management edits do not invalidate verified runtimes.
+WORKER_MODULES = (
+    "__init__.py",
+    "assets.py",
+    "families.py",
+    "gpu.py",
+    "hypotheses.py",
+    "key_variables.py",
+    "licensing.py",
+    "models.py",
+    "snapshot.py",
+    "transformer_worker.py",
+    "worker.py",
+)
+
+
 def _install_worker(root: Path, site_packages: str) -> None:
     package = root / safe_relative(site_packages) / "depose"
     package.mkdir(parents=True, exist_ok=True)
     (package / "__init__.py").write_text('"""Owned local transcription worker."""\n', encoding="utf-8")
     destination = package / "local"
     destination.mkdir()
-    for source in Path(__file__).parent.glob("*.py"):
-        shutil.copyfile(source, destination / source.name)
-    shutil.copytree(Path(__file__).parent / "licenses", destination / "licenses")
+    source_root = Path(__file__).parent
+    for name in WORKER_MODULES:
+        shutil.copyfile(source_root / name, destination / name)
+    shutil.copytree(source_root / "licenses", destination / "licenses")
 
 
 def _worker_digest() -> str:
     root = Path(__file__).parent
-    sources = [*root.glob("*.py"), *(root / "licenses").glob("*")]
+    sources = [*(root / name for name in WORKER_MODULES), *(root / "licenses").glob("*")]
     return digest({path.relative_to(root).as_posix(): file_digest(path) for path in sorted(sources)})
+
+
+def _refresh_worker_in_place(root: Path, lock: dict, lock_digest: str, *,
+                             verification_dir: Path | None = None) -> dict | None:
+    """Refresh only the packaged worker when the locked environment is otherwise intact."""
+    try:
+        record = read_json(contained(root, "runtime.json"))
+        identity = {key: value for key, value in record.items() if key != "identity_digest"}
+        if (record["schema"] != RUNTIME_SCHEMA or record["kind"] != "installed"
+                or record["lock_digest"] != lock_digest or record["lock"] != lock
+                or record["identity_digest"] != digest(identity)
+                or record["python_version"] != lock["python"]["version"]
+                or record["versions"] != lock["distributions"]):
+            return None
+        executable = root / safe_relative(record["python_path"])
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            return None
+        site_rel = safe_relative(record["site_packages"]).as_posix().rstrip("/")
+        worker_prefixes = (f"{site_rel}/depose/", f"{site_rel}/ai_transcribe/")
+        recorded_non_worker = [entry for entry in record["files"]
+                               if not entry["path"].startswith(worker_prefixes)]
+        actual_non_worker = [entry for entry in inventory(root, runtime=True)
+                             if not entry["path"].startswith(worker_prefixes)]
+        if actual_non_worker != recorded_non_worker:
+            return None
+    except (OSError, ValueError, KeyError, TypeError, LocalError):
+        return None
+
+    site_dir = root / site_rel
+    depose_dir = site_dir / "depose"
+    legacy_dir = site_dir / "ai_transcribe"
+    runtime_json = root / "runtime.json"
+    backup = Path(tempfile.mkdtemp(prefix=".worker-refresh-", dir=root.parent))
+    try:
+        if depose_dir.exists():
+            depose_dir.rename(backup / "depose")
+        if legacy_dir.exists():
+            legacy_dir.rename(backup / "ai_transcribe")
+        shutil.copyfile(runtime_json, backup / "runtime.json")
+        _install_worker(root, record["site_packages"])
+        worker_entries = [
+            {**entry, "path": f"{site_rel}/depose/{entry['path']}"}
+            for entry in inventory(depose_dir, runtime=True)
+        ]
+        updated = {
+            **identity,
+            "worker_digest": _worker_digest(),
+            "files": sorted([*actual_non_worker, *worker_entries], key=lambda item: item["path"]),
+        }
+        updated["identity_digest"] = digest(updated)
+        write_json(runtime_json, updated)
+        result = _verify_root(root, lock, lock_digest, verification_dir=verification_dir)
+        shutil.rmtree(backup)
+        return result
+    except BaseException:
+        if depose_dir.exists():
+            shutil.rmtree(depose_dir)
+        if (backup / "depose").exists():
+            (backup / "depose").rename(depose_dir)
+        if (backup / "ai_transcribe").exists() and not legacy_dir.exists():
+            (backup / "ai_transcribe").rename(legacy_dir)
+        if (backup / "runtime.json").exists():
+            shutil.copyfile(backup / "runtime.json", runtime_json)
+        shutil.rmtree(backup, ignore_errors=True)
+        return None
 
 
 def install_runtime(profile: str, *, paths: LocalPaths | None = None,
@@ -161,6 +245,9 @@ def install_runtime(profile: str, *, paths: LocalPaths | None = None,
                         return installed
                 except LocalError:
                     pass
+                refreshed = _refresh_worker_in_place(root, lock, lock_digest, verification_dir=paths.verifications)
+                if refreshed is not None:
+                    return refreshed
                 backup = Path(tempfile.mkdtemp(prefix=".replaced-", dir=parent))
                 backup.rmdir()
                 root.rename(backup)

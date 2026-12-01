@@ -275,3 +275,141 @@ def test_historical_summary_binds_only_its_reading_and_corresponding_media(bundl
             assert (identity["engine"], identity["model"], identity["evidence"]) == (
                 "archive-engine", "archive-model", summary.to_dict())
             assert primary["producer"]["engine"] == identity["engine"]
+
+
+def test_synthesis_v2_model_effort_cross_bundle_export_and_deposit(context, tmp_path, capsysbinary):
+    """Cross-bundle v2 synthesis requires harness:model#effort, matching audio SHA-256, and supports export/deposit."""
+    import shutil
+    from depose.custody import deposit_transcripts
+
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    audio_a = tmp_path / "sample-a.wav"
+    audio_b = tmp_path / "sample-b.wav"
+    audio_a.write_bytes(b"RIFF" + b"\x00" * 64 + b"same-audio-bytes")
+    audio_b.write_bytes(b"RIFF" + b"\x00" * 64 + b"different-audio-bytes")
+
+    def run_bundle(name, source_file):
+        bdir = tmp_path / name
+        req = request.with_values({
+            "source.location": str(source_file),
+            "output.bundle_dir": str(bdir),
+            "routing.model": "faster-whisper:large-v3",
+            "routing.offline": True,
+            "output.operation_key": f"op-{name}",
+        })
+        outcome = engine.execute(req, store=store, policy=policy, runner=FakeTools(duration=2), worker=fake_worker)
+        assert engine.result("run", outcome).status == "succeeded"
+        return bdir, _view(bdir, capsysbinary)
+
+    b1, v1 = run_bundle("bundle-1", audio_a)
+    b2, v2 = run_bundle("bundle-2", audio_a)
+    b3, v3 = run_bundle("bundle-other-audio", audio_b)
+    r1, r2, r3 = v1["readings"][0], v2["readings"][0], v3["readings"][0]
+
+    doc = tmp_path / "synth-v2.json"
+    out = tmp_path / "synth-bundle"
+    base_payload = {
+        "schema": "ai-transcribe-synthesis/2",
+        "producer": "example-harness:example-model#xhigh",
+        "authoritative": True,
+        "readings": [
+            {"id": r1["id"], "sha256": r1["member"]["sha256"],
+             "bundle_id": v1["bundle"]["bundle_id"], "manifest_sha256": v1["bundle"]["manifest_sha256"]},
+            {"id": r2["id"], "sha256": r2["member"]["sha256"],
+             "bundle_id": v2["bundle"]["bundle_id"], "manifest_sha256": v2["bundle"]["manifest_sha256"]},
+        ],
+        "text": "Authoritative reconciled line one. Line two.",
+        "segments": [
+            {"start": 0.0, "end": 1.0, "text": "Authoritative reconciled line one."},
+            {"start": 1.0, "end": 2.0, "text": "Line two."},
+        ],
+        "notes": "Reconciled reading 1 and reading 2.",
+    }
+
+    # Reject invalid harness:model#effort coordinates and mismatched fields.
+    for bad in (
+        {**base_payload, "producer": "example-model-no-effort"},
+        {**base_payload, "producer": "example-model#xhigh"},
+        {**base_payload, "producer": "example-harness:unknown#xhigh"},
+        {**base_payload, "producer": "example-harness:example-model#high", "effort": "xhigh"},
+        {**base_payload, "segments": [{"start": 2.0, "end": 3.0, "text": "a"}, {"start": 1.0, "end": 2.0, "text": "b"}]},
+    ):
+        doc.write_bytes(json_bytes(bad))
+        assert main(["evidence", "synthesize", str(b1), "--source", str(b2), "--input", str(doc), "--bundle-dir", str(out)]) == 2
+        assert capsysbinary.readouterr().out == b""
+        assert not out.exists()
+
+    # Reject cross-bundle synthesis over different input audio digests.
+    diff_payload = {
+        **base_payload,
+        "readings": [
+            base_payload["readings"][0],
+            {"id": r3["id"], "sha256": r3["member"]["sha256"],
+             "bundle_id": v3["bundle"]["bundle_id"], "manifest_sha256": v3["bundle"]["manifest_sha256"]},
+        ],
+    }
+    doc.write_bytes(json_bytes(diff_payload))
+    assert main(["evidence", "synthesize", str(b1), "--source", str(b3), "--input", str(doc), "--bundle-dir", str(out)]) == 2
+    assert b"same verified input audio SHA-256" in capsysbinary.readouterr().err
+    assert not out.exists()
+
+    # Publish valid cross-bundle v2 authoritative synthesis.
+    doc.write_bytes(json_bytes(base_payload))
+    assert main(["evidence", "synthesize", str(b1), "--source", str(b2), "--input", str(doc), "--bundle-dir", str(out)]) == 0
+    receipt = json.loads(capsysbinary.readouterr().out)
+
+    # Verification remains self-contained even after removing the extra source bundle directory.
+    shutil.rmtree(b2)
+    view = _view(out, capsysbinary)
+    assert view["bundle"]["manifest_sha256"] == receipt["bundle"]["manifest_sha256"]
+    auth = view["authoritative_synthesis"]
+    assert auth is not None
+    assert auth["producer"] == "example-harness:example-model#xhigh"
+    assert (auth["harness"], auth["model"], auth["effort"]) == ("example-harness", "example-model", "xhigh")
+    assert auth["authoritative"] is True
+    assert len(auth["readings"]) == 2
+    assert len(auth["extra_sources"]) == 1
+    assert auth["extra_sources"][0]["bundle_id"] == v2["bundle"]["bundle_id"]
+
+    # Export authoritative synthesis to md and vtt.
+    md_out = tmp_path / "exported.md"
+    vtt_out = tmp_path / "exported.vtt"
+    assert main(["evidence", "export", str(out), "--synthesis", "--format", "md", "--output", str(md_out), "--json"]) == 0
+    md_desc = json.loads(capsysbinary.readouterr().out)
+    assert md_desc["source"]["producer"] == "example-harness:example-model#xhigh"
+    assert "example-harness:example-model#xhigh" in md_out.read_text()
+    assert main(["evidence", "export", str(out), "--synthesis", "--format", "vtt", "--output", str(vtt_out), "--json"]) == 0
+    capsysbinary.readouterr()
+    assert vtt_out.read_text().startswith("WEBVTT")
+    assert "00:00:00.000 --> 00:00:01.000" in vtt_out.read_text()
+
+    # Deposit authoritative synthesis into a verified mediahold archive and check idempotency.
+    from support.hold_deposit import ARCHIVE_ID, HoldCLI
+
+    case_hold = HoldCLI(tmp_path / "hold")
+    env = deposit_transcripts(out, hold_root=case_hold.root, archive_id=ARCHIVE_ID,
+                              synthesis="authoritative", custodian_runner=case_hold)
+    assert env.status.processing is Processing.SUCCEEDED
+    assert env.data["producer"] == "example-harness:example-model#xhigh"
+    assert env.data["authoritative"] is True
+    assert env.data["formats"] == ["vtt", "srt", "md", "jsonl"]
+    assert env.data["write_identity"]["operation_key"].startswith("deposit-synthesis:1:")
+    assert "example-harness:example-model#xhigh" in env.data["request"]["deposit"][0]["artifacts"][0]["provenance"]["attribution"]
+    repeated = deposit_transcripts(out, hold_root=case_hold.root, archive_id=ARCHIVE_ID,
+                                   synthesis="authoritative", custodian_runner=case_hold)
+    assert repeated.data["receipt"] == env.data["receipt"]
+
+    # Tampering with an extra source's retained reading digest is rejected on view.
+    synth_rec_path = out / receipt["record"]["path"]
+    synth_rec = EvidenceRecord.from_bytes(read_bytes(synth_rec_path))
+    synth_rec.data["extra_sources"][0]["readings"][0]["sha256"] = "0" * 64
+    tampered = synth_rec.to_bytes()
+    synth_rec_path.write_bytes(tampered)
+    mpath = out / "manifest.json"
+    mdata = json.loads(read_bytes(mpath))
+    rec_entry = next(item for item in mdata["records"] if item["path"] == receipt["record"]["path"])
+    rec_entry.update(bytes=len(tampered), sha256=str(Sha256.of(tampered)))
+    mpath.write_bytes(json_bytes(mdata))
+    assert main(["evidence", "view", str(out)]) == 1
+    assert b"bundle-invalid" in capsysbinary.readouterr().err
