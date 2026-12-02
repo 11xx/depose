@@ -570,19 +570,133 @@ def test_summary_keeps_language_text_totals_whole_and_timing_per_basis(tmp_path)
     group, = bench.language_totals(reports)
     assert group["eligible_clips"] == 3 and group["wer"]["rate"] == pytest.approx(1 / 4)
     assert group["timing_basis"] == group["timestamps"]["basis"] == "mixed-reference-differences"
+    assert group["timestamps"]["p50_seconds"] is None and group["timestamps"]["p95_seconds"] is None
+    assert sorted(group["timestamps"]["boundary_errors_seconds"]) == pytest.approx([.1, .1, .2, .2])
     assert {basis: (c["matched_units"], c["reference_units"], c["p50_seconds"])
             for basis, c in group["timestamps"]["comparisons"].items()} == {
         "provisional-agreement-with-qwen3-align": (1, 1, pytest.approx(.2)),
         "unverified-reference-difference": (1, 1, pytest.approx(.1))}
     bench.write_summary(tmp_path / "summary.md", reports)
-    totals = read_bytes(tmp_path / "summary.md").decode("utf-8").split("## Per-language totals")[1].split("\n## ")[0]
+    markdown = read_bytes(tmp_path / "summary.md").decode("utf-8")
+    totals = markdown.split("## Per-language totals")[1].split("\n## ")[0]
     row, = [line for line in totals.splitlines() if line.startswith("| en |")]
     assert "| 0.2500 |" in row
     assert "| provisional-agreement-with-qwen3-align; unverified-reference-difference | 1/1; 1/1 | 0.2000/0.2000; 0.1000/0.1000 |" in row
+    recording_rows = {line.split("|")[1].strip(): line for line in markdown.split("## Per-language totals")[0].splitlines() if line.startswith("| ")}
+    assert "| unverified-reference-difference | 0.1000/0.1000 |" in recording_rows["legacy"]
+    assert "| provisional-agreement-with-qwen3-align | 0.2000/0.2000 |" in recording_rows["aligned"]
+    assert "| none | unavailable/unavailable |" in recording_rows["unlabelled"]
     summary = json.loads(read_bytes(tmp_path / "summary.json").decode("utf-8"))
     assert [g["wer"]["rate"] for g in summary["languages"]] == [pytest.approx(1 / 4)]
+    assert summary["languages"][0]["timestamps"]["p50_seconds"] is None
+    assert summary["languages"][0]["timestamps"]["p95_seconds"] is None
     assert list(summary["languages"][0]["timestamps"]["comparisons"]) == [
         "provisional-agreement-with-qwen3-align", "unverified-reference-difference"]
+
+
+def test_summary_keeps_language_text_totals_withholds_mixed_recording_unmatched_and_cloud_timing(tmp_path):
+    """Mixed non-excluded bases withhold top-level percentiles in recording, language and cloud JSON while
+    rendering per-basis pairs side by side in Markdown and preserving pure, unmatched and cloud latency controls."""
+    base_ref = {"producer": {"engine": "qwen3-align", "model": "Qwen", "revision": "pinned"},
+                "text_source": {"sha256": "a" * 64, "kind": "creator-subtitles", "divergent": False}}
+    checked = {**base_ref, "confidence": "hand-checked", "checked_by": "fixture"}
+    provisional = {**base_ref, "confidence": "provisional"}
+
+    def attempt(name, text, boundaries, hypothesis, *, producer="faster-whisper", variant=None, cloud=None):
+        clip = {"language": "en", "reference_segments": [{"start": 0, "end": 2, "text": text}], "word_boundaries": boundaries}
+        record = {"recording": {"id": name, "language": "en"}, "status": "complete", "identity_matches_request": True,
+                  "variant": variant or {"arm": "whisper", "engine": "faster-whisper", "model": "large-v3",
+                                         "route": "local:faster-whisper", "compute_type": "float16", "repeat": 1,
+                                         "region_policy": {"mode": "off"}},
+                  "qualification_eligible": True, "wall_seconds": {"load": 0., "decode": 0., "inference": 0.},
+                  "rtf": {"worker": None}, "resources": {"vram": {"devices": {}}, "rss": {"peak_bytes": None}},
+                  "scores": score(clip, hypothesis, timing_producer=producer)}
+        if cloud is not None:
+            record["cloud"] = cloud
+        return record
+
+    mixed = attempt("mixed", "one two", [{"start": 0, "end": 2, "words": [
+        {**word("one", .1875, .5625), "reference": checked},
+        {**word("two", 1.0, 1.375), "reference": provisional}]}],
+        [word("one", .25, .625), word("two", 1.25, 1.625)])
+    mixed_timing = mixed["scores"]["timestamps"]
+    assert mixed_timing["basis"] == "mixed-reference-differences"
+    assert mixed_timing["p50_seconds"] is None and mixed_timing["p95_seconds"] is None
+    assert mixed_timing["matched_units"] == mixed_timing["reference_units"] == 2
+    assert mixed_timing["unmatched_units"] == 0
+    assert sorted(mixed_timing["boundary_errors_seconds"]) == pytest.approx([.0625, .0625, .25, .25])
+    assert list(mixed_timing["comparisons"]) == ["hand-checked-boundary-error", "provisional-agreement-with-qwen3-align"]
+    assert mixed_timing["comparisons"]["hand-checked-boundary-error"]["p50_seconds"] == pytest.approx(.0625)
+    assert mixed_timing["comparisons"]["provisional-agreement-with-qwen3-align"]["p95_seconds"] == pytest.approx(.25)
+
+    # Counting bases still withholds top-level percentiles when one represented basis has zero matched units.
+    one_unmatched = attempt("one-unmatched", "one two", [{"start": 0, "end": 2, "words": [
+        {**word("one", .1875, .5625), "reference": checked},
+        {**word("two", 1.0, 1.375), "reference": provisional}]}],
+        [word("one", .25, .625)])
+    unmatched_timing = one_unmatched["scores"]["timestamps"]
+    assert unmatched_timing["basis"] == "mixed-reference-differences"
+    assert unmatched_timing["p50_seconds"] is None and unmatched_timing["p95_seconds"] is None
+    assert unmatched_timing["comparisons"]["hand-checked-boundary-error"]["p50_seconds"] == pytest.approx(.0625)
+    assert unmatched_timing["comparisons"]["provisional-agreement-with-qwen3-align"]["matched_units"] == 0
+    assert unmatched_timing["comparisons"]["provisional-agreement-with-qwen3-align"]["p50_seconds"] is None
+
+    # Excluding one basis leaves a pure single-basis recording with intact percentiles.
+    for producer, reason in (("qwen3-align", "self-reference-excluded"), (None, "producer-unattributed-excluded")):
+        excluded = attempt("excluded", "one two", [{"start": 0, "end": 2, "words": [
+            {**word("one", .1875, .5625), "reference": checked},
+            {**word("two", 1.0, 1.375), "reference": provisional}]}],
+            [word("one", .25, .625), word("two", 1.25, 1.625)], producer=producer)["scores"]["timestamps"]
+        assert excluded["basis"] == "hand-checked-boundary-error"
+        assert excluded["excluded_reference_units"] == {reason: 1}
+        assert excluded["p50_seconds"] == pytest.approx(.0625) and excluded["p95_seconds"] == pytest.approx(.0625)
+
+    # Cross-recording unmatched basis also withholds top-level language percentiles.
+    pure_checked = attempt("pure-checked", "one", [{"start": 0, "end": 2, "words": [
+        {**word("one", .1875, .5625), "reference": checked}]}], [word("one", .25, .625)])
+    unmatched_provisional = attempt("unmatched-provisional", "two", [{"start": 0, "end": 2, "words": [
+        {**word("two", 1.0, 1.375), "reference": provisional}]}], [])
+    cross_unmatched, = bench.language_totals([pure_checked, unmatched_provisional])
+    assert cross_unmatched["timing_basis"] == cross_unmatched["timestamps"]["basis"] == "mixed-reference-differences"
+    assert cross_unmatched["timestamps"]["p50_seconds"] is None and cross_unmatched["timestamps"]["p95_seconds"] is None
+    assert cross_unmatched["timestamps"]["comparisons"]["hand-checked-boundary-error"]["p50_seconds"] == pytest.approx(.0625)
+    assert cross_unmatched["timestamps"]["comparisons"]["provisional-agreement-with-qwen3-align"]["p50_seconds"] is None
+
+    # Retained score without comparisons/basis mixes into both language and cloud JSON totals without pooling percentiles.
+    cloud_variant = {"arm": "cloud-fixture", "engine": "openrouter", "model": "fixture",
+                     "route": "openrouter:fixture", "compute_type": "none", "repeat": 1,
+                     "region_policy": {"mode": "off"}}
+    cloud_legacy = attempt("cloud-legacy", "one two", [{"start": 0, "end": 2, "words": [word("one", .125, .5)]}],
+                           [word("one", .25, .625)], variant=cloud_variant,
+                           cloud={"requests": [{"provider_reported_cost_usd": .001, "estimate_usd": .002,
+                                                "audio_seconds": 2, "wall_seconds": .125}]})
+    del cloud_legacy["scores"]["timestamps"]["comparisons"], cloud_legacy["scores"]["timestamps"]["basis"]
+    cloud_provisional = attempt("cloud-provisional", "one", [{"start": 0, "end": 2, "words": [
+        {**word("one", 0.0, .375), "reference": provisional}]}], [word("one", .25, .625)], variant=cloud_variant,
+        cloud={"requests": [{"provider_reported_cost_usd": .001, "estimate_usd": .002,
+                             "audio_seconds": 2, "wall_seconds": .25}]})
+    cloud_unlabelled = attempt("cloud-unlabelled", "one", [], [word("one", .25, .625)], variant=cloud_variant,
+        cloud={"requests": [{"provider_reported_cost_usd": .001, "estimate_usd": .002,
+                             "audio_seconds": 2, "wall_seconds": .375}]})
+
+    bench.write_summary(tmp_path / "summary.md", [mixed, one_unmatched, cloud_legacy, cloud_provisional, cloud_unlabelled])
+    markdown = read_bytes(tmp_path / "summary.md").decode("utf-8")
+    rec_rows = {line.split("|")[1].strip(): line for line in markdown.split("## Per-language totals")[0].splitlines() if line.startswith("| ")}
+    assert "| hand-checked-boundary-error; provisional-agreement-with-qwen3-align | 0.0625/0.0625; 0.2500/0.2500 |" in rec_rows["mixed"]
+    assert "| hand-checked-boundary-error; provisional-agreement-with-qwen3-align | 0.0625/0.0625; unavailable/unavailable |" in rec_rows["one-unmatched"]
+    assert "| unverified-reference-difference | 0.1250/0.1250 |" in rec_rows["cloud-legacy"]
+    summary = json.loads(read_bytes(tmp_path / "summary.json").decode("utf-8"))
+    assert summary["schema"] == "ai-transcribe-local-benchmark-summary/4"
+    cloud_group, = summary["cloud"]
+    cloud_lang, = [g for g in summary["languages"] if g["arm"] == "cloud-fixture"]
+    for group in (cloud_group, cloud_lang):
+        assert group["eligible_clips"] == 3 and group["wer"]["rate"] == pytest.approx(.25)
+        assert group["timing_basis"] == group["timestamps"]["basis"] == "mixed-reference-differences"
+        assert group["timestamps"]["p50_seconds"] is None and group["timestamps"]["p95_seconds"] is None
+        assert group["timestamps"]["comparisons"]["unverified-reference-difference"]["p50_seconds"] == pytest.approx(.125)
+        assert group["timestamps"]["comparisons"]["provisional-agreement-with-qwen3-align"]["p50_seconds"] == pytest.approx(.25)
+    assert cloud_group["latency_p50_seconds"] == pytest.approx(.25)
+    assert cloud_group["latency_p95_seconds"] == pytest.approx(.3625)
 
 
 def test_retained_suppliers_do_not_pool_accuracy_under_one_model():

@@ -378,6 +378,7 @@ def write_summary(path, reports):
         scores, variant, wall = report["scores"], report["variant"], report["wall_seconds"]
         whole = scores.get("whole_recording", {})
         timing, controls = scores["timestamps"], scores["controls"]
+        comparisons = dict(sorted(timing_comparisons(timing).items())) or {"none": timing}
         devices = report["resources"]["vram"]["devices"]
         vram = ", ".join(f"GPU {index}: {(device['peak_bytes'] - device['baseline_bytes']) / 1024**2:.1f}"
                          for index, device in devices.items()) or None
@@ -391,8 +392,8 @@ def write_summary(path, reports):
                   wall["inference"], report["rtf"]["worker"], (scores["wer"] or {}).get("rate"),
                   (scores["cer"] or {}).get("rate"), (whole.get("wer") or {}).get("rate"),
                   (whole.get("cer") or {}).get("rate"), scores["omissions"], scores["insertions"],
-                  controls["repetition_loops"], controls["silence_hallucinations"], timing.get("basis", "unverified-reference-difference"),
-                  f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}", vram,
+                  controls["repetition_loops"], controls["silence_hallucinations"], "; ".join(comparisons),
+                  "; ".join(f"{cell(c['p50_seconds'])}/{cell(c['p95_seconds'])}" for c in comparisons.values()), vram,
                   rss / 1024**2 if rss is not None else None]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
     for report in reports:
@@ -592,11 +593,13 @@ def language_totals(reports):
                 if target[metric] is not None:
                     target[metric]["rate"] = rate(target[metric])
         timing = group["timestamps"]
-        timing["comparisons"] = dict(sorted(timing["comparisons"].items()))
-        for target in (timing, *timing["comparisons"].values()):
-            target["p50_seconds"] = percentile(target["boundary_errors_seconds"], .5)
-            target["p95_seconds"] = percentile(target["boundary_errors_seconds"], .95)
-        comparisons = timing["comparisons"]
+        comparisons = timing["comparisons"] = dict(sorted(timing["comparisons"].items()))
+        for comparison in comparisons.values():
+            comparison["p50_seconds"] = percentile(comparison["boundary_errors_seconds"], .5)
+            comparison["p95_seconds"] = percentile(comparison["boundary_errors_seconds"], .95)
+        mixed = len(comparisons) > 1
+        timing["p50_seconds"] = None if mixed else percentile(timing["boundary_errors_seconds"], .5)
+        timing["p95_seconds"] = None if mixed else percentile(timing["boundary_errors_seconds"], .95)
         group["timing_basis"] = timing["basis"] = (next(iter(comparisons)) if len(comparisons) == 1
             else "mixed-reference-differences" if comparisons else "none")
     return list(groups.values())

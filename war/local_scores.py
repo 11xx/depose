@@ -188,9 +188,11 @@ def score(clip, words, *, timing_producer=None):
                 group = comparisons[reference[i][2]]
                 group["matched_units"] += 1
                 group["boundary_errors_seconds"].extend(difference)
+    comparisons = dict(sorted(comparisons.items()))
     for group in comparisons.values():
         differences = group["boundary_errors_seconds"]
         group["p50_seconds"], group["p95_seconds"] = percentile(differences, .5), percentile(differences, .95)
+    mixed = len(comparisons) > 1
     basis = next(iter(comparisons)) if len(comparisons) == 1 else "mixed-reference-differences" if comparisons else "none"
     tokens = units(" ".join(word["text"] for word in words), language)
     controls = "silence-control" in clip.get("tags", []) or "music" in clip.get("tags", [])
@@ -203,7 +205,8 @@ def score(clip, words, *, timing_producer=None):
             "insertions": (metrics["cer" if language == "zh" else "wer"] or {}).get("insertion"),
             "timestamps": {"basis": basis, "comparisons": comparisons, "excluded_reference_units": excluded, "matched_units": matched, "reference_units": expected,
                            "unmatched_units": expected - matched, "boundary_errors_seconds": errors,
-                           "p50_seconds": percentile(errors, .5), "p95_seconds": percentile(errors, .95)},
+                           "p50_seconds": None if mixed else percentile(errors, .5),
+                           "p95_seconds": None if mixed else percentile(errors, .95)},
             "controls": {"repetition_loops": repetition_loops(tokens) if controls else None,
                          "inserted_characters": len(units(" ".join(w["text"] for w in words), language, characters=True))
                              if empty_control else None,
