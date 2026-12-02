@@ -438,16 +438,15 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             text = "".join(fragments)
         timed_words = [word for word in words if word.start is not None]
         if timed_words:
-            origin = word_origin
-            if origin is TimingOrigin.CLOUD_WORD:
-                start, end = timed_words[0].start, timed_words[-1].end
-                origin = TimingOrigin.CLOUD_WORD_DERIVED
-            else:
-                start, end = min(w.start for w in timed_words), max(w.end for w in timed_words)
+            start, end = min(w.start for w in timed_words), max(w.end for w in timed_words)
+            origin = TimingOrigin.CLOUD_WORD_DERIVED if word_origin is TimingOrigin.CLOUD_WORD else word_origin
             if fragments is None and len(words) != len(native_words):
                 text = native.get("word_joiner", "").join(w.text for w in words)
         elif native.get("start") is not None and native.get("end") is not None:
-            start, end = source(offset + native["start"]), source(offset + native["end"])
+            input_start, input_end = offset + native["start"], offset + native["end"]
+            if native.get("audio_event") and not chunk.owns_word(input_start, input_end):
+                continue
+            start, end = source(input_start), source(input_end)
             origin = TimingOrigin(native.get("segment_timing_origin", "engine"))
         else:
             start, end = source(chunk.core_start), source(chunk.core_end)
@@ -483,7 +482,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             flag(utterance, "empty-output-in-vocal-region: observed vocals have no supplied text")
         if any(word.timing_origin is TimingOrigin.UNTIMED for word in words):
             flag(utterance, "alignment-unmatched-unit: null intervals retain supplied text without inferred timing")
-        if not native_words and (start < source(chunk.core_start) or end > source(chunk.core_end)):
+        if not native_words and not native.get("audio_event") and (start < source(chunk.core_start) or end > source(chunk.core_end)):
             flag(utterance, "unresolved-overlap: segment-only timing cannot establish word ownership")
         if (native.get("no_speech_prob") is not None and native.get("avg_logprob") is not None
                 and _number(native["no_speech_prob"]) > review.no_speech_threshold

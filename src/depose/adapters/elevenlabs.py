@@ -40,22 +40,45 @@ def _string(value):
 def _interval(value, chunk):
     start, end = value.get("start"), value.get("end")
     if (type(start) in (int, float) and type(end) in (int, float)
+            and math.isfinite(start) and math.isfinite(end)
             and 0 <= start <= end <= chunk.input_end - chunk.input_start):
         return {"start": start, "end": end}
     return {}
 
 
-def _segment(text, fragments, chunk, speaker):
-    words = []
-    for token, fragment in fragments:
-        if token["type"] != "word":
+def _ordered_intervals(intervals):
+    previous = None
+    for bounds in intervals:
+        if not bounds:
             continue
-        word = {"word": token["text"], "text_fragment": fragment, **_interval(token, chunk)}
-        score = token.get("logprob")
-        if type(score) in (int, float) and math.isfinite(score) and score <= 0:
-            word["logprob"] = score
-        words.append(word)
-    segment = {"text": text, "words": words, "verbatim_fragments": True, "word_timing_origin": "native-cloud-word"}
+        current = (bounds["start"], bounds["end"])
+        if previous is not None and (current[0] < previous[0] or current[1] < previous[1]):
+            return False
+        previous = current
+    return True
+
+
+def _segment(text, fragments, chunk, speaker):
+    lexical = [(token, fragment, _interval(token, chunk))
+               for token, fragment in fragments if token["type"] == "word"]
+    words = []
+    if _ordered_intervals(bounds for _, _, bounds in lexical):
+        for token, fragment, bounds in lexical:
+            word = {"word": token["text"], "text_fragment": fragment, **bounds}
+            score = token.get("logprob")
+            if type(score) in (int, float) and math.isfinite(score) and score <= 0:
+                word["logprob"] = score
+            words.append(word)
+    segment = {"text": text, "words": words, "verbatim_fragments": True,
+               **({"word_timing_origin": "native-cloud-word"} if words else {})}
+    speaker_label(segment, speaker, chunk, enabled=True)
+    return segment
+
+
+def _event_segment(text, token, chunk, speaker):
+    bounds = _interval(token, chunk)
+    segment = {"text": text, "words": [], "verbatim_fragments": True, "audio_event": True, **bounds,
+               **({"segment_timing_origin": "cloud-segment"} if bounds else {})}
     speaker_label(segment, speaker, chunk, enabled=True)
     return segment
 
@@ -89,15 +112,21 @@ def _segments(text, tokens, chunk, speakers):
     if fragments is None:
         return [_segment(text, (), chunk, None)]
 
-    def attribution(member):
-        token, _ = member
-        return token["type"], _string(token.get("speaker_id")) if speakers else None
+    def attribution(indexed):
+        index, (token, _) = indexed
+        speaker = _string(token.get("speaker_id")) if speakers else None
+        if token["type"] == "audio_event":
+            return "audio_event", index, speaker
+        return token["type"], None, speaker
 
     segments = []
-    for (_, speaker), group in groupby(fragments, key=attribution):
-        members = list(group)
+    for (kind, _, speaker), group in groupby(enumerate(fragments), key=attribution):
+        members = [member for _, member in group]
         piece = "".join(fragment for _, fragment in members)
-        segments.append(_segment(piece, members, chunk, speaker))
+        if kind == "audio_event":
+            segments.append(_event_segment(piece, members[0][0], chunk, speaker))
+        else:
+            segments.append(_segment(piece, members, chunk, speaker))
     return segments
 
 

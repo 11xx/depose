@@ -1070,6 +1070,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             needs_alignment = (policy.timing == "word" and enriched.status is Processing.SUCCEEDED
                 and not any(r["record"] == "truncation" for r in rows)
                 and any(r["record"] == "segment" and r["native"]["text"] and not r["native"].get("words")
+                        and not r["native"].get("audio_event")
                         for r in rows))
             if enriched.rows == result.rows and not needs_alignment:
                 entry["inference"] = inference.to_dict()

@@ -1,6 +1,7 @@
 """The consumer document over a verified logical evidence closure."""
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from decimal import Decimal
 
@@ -278,6 +279,11 @@ def _audio_events(plan, supplied):
             continue
         chunk = chunks[attempt["window"]]
         for event in native.get("audio_events", ()):
+            start, end = event.get("start"), event.get("end")
+            if (type(start) in (int, float) and type(end) in (int, float)
+                    and math.isfinite(start) and math.isfinite(end)
+                    and not chunk.owns_word(chunk.input_start + start, chunk.input_start + end)):
+                continue
             timing = {key: clock.offset + (chunk.input_start + event[key]) * sample_rate * clock.rate
                       for key in ("start", "end") if key in event}
             events.append({"text": event["text"], "speaker_id": event.get("speaker_id"),
