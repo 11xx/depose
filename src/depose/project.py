@@ -139,18 +139,28 @@ def _text_units(text):
     return "".join(char.casefold() for char in text if char.isalnum())
 
 
-def _speaker_units(originals, aligned):
-    if _text_units("".join(u.text for u in originals)) != _text_units("".join(w.text for w in aligned.words)):
+def partition_text_units(texts, items, item_text):
+    if _text_units("".join(texts)) != _text_units("".join(item_text(item) for item in items)):
         return None
-    remaining, results = list(aligned.words), []
-    for original in originals:
-        target, width, words = len(_text_units(original.text)), 0, []
+    remaining, groups = list(items), []
+    for text in texts:
+        target, width, group = len(_text_units(text)), 0, []
         while remaining and width < target:
-            word = remaining.pop(0)
-            width += len(_text_units(word.text))
-            words.append(word)
+            item = remaining.pop(0)
+            width += len(_text_units(item_text(item)))
+            group.append(item)
         if width != target:
             return None
+        groups.append(group)
+    return groups if not remaining else None
+
+
+def _speaker_units(originals, aligned):
+    groups = partition_text_units([u.text for u in originals], aligned.words, lambda w: w.text)
+    if groups is None:
+        return None
+    results = []
+    for original, words in zip(originals, groups):
         timed = [w for w in words if w.start is not None]
         if not timed:
             results.append(original)
@@ -158,7 +168,7 @@ def _speaker_units(originals, aligned):
             results.append(replace(original, id=OpaqueId.mint(IdKind.RECORD),
                 start=min(w.start for w in timed), end=max(w.end for w in timed), words=tuple(words),
                 timing_origin=TimingOrigin.ALIGNED, references=tuple(dict.fromkeys((*original.references, *aligned.references)))))
-    return results if not remaining else None
+    return results
 
 
 def _dedupe_flags(flags):

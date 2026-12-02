@@ -10,13 +10,13 @@ from depose.adapters.elevenlabs import ELEVENLABS
 from depose.catalog import presets
 from depose.catalog.rows import ModelCandidate, ModelCapabilities
 from depose.cloud import HTTPResponse
-from depose.convert import convert, verify_conversion
+from depose.convert import UnrepresentableTimingError, convert, verify_conversion
 from depose.domain import (
     ChunkPlan, Classification, EngineLimits, EvidenceRecord, IdKind, OpaqueId, PlanInterval,
     Producer, Processing, SampleClock, Selection, Sha256, SpeechMap, SpeechRegion, Status,
     TimingOrigin,
 )
-from depose.evidence import EvidenceWriter, verify_bundle
+from depose.evidence import EvidenceWriter, read_bytes, verify_bundle
 from depose.evidence_view import _audio_events, view
 from depose.jobs import JobStore
 from depose.local import transformer_worker
@@ -402,62 +402,20 @@ def test_direct_scribe_oversized_integer_timestamps_preserve_chunk_text(tmp_path
 
 def test_direct_scribe_mixed_alignment_preserves_owned_event_cues(tmp_path, monkeypatch):
     """Speech alignment scopes to lexical runs and preserves valid audio events through reading and subtitles."""
-    _register_example_scribe(monkeypatch)
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("credential resolution was attempted")
-
-    monkeypatch.setattr("depose.keys.resolve", forbidden)
-    root = tmp_path / "mixed"
-    root.mkdir()
-    (root / "models").mkdir()
-    source = root / "synthetic.webm"
-    source.write_bytes(b"example fake input")
-    bundle = root / "bundle"
-    request = resolve(call={
-        "source.location": str(source), "output.bundle_dir": str(bundle),
-        "regions.mode": "off", "routing.model": ROUTE, "routing.zdr": False,
-        "features.timestamps": "word", "hints.languages": ("en",),
-    })
-    policy = ProviderPolicy(request, as_of=OBSERVED_ON, credentials={"elevenlabs": True}, paths=LocalPaths())
-    install(policy, root / "models", "cpu")
-
-    seen_align_texts = []
-
-    class FakeAlignBackend:
-        def infer(self, audio, language, text):
-            seen_align_texts.append((language, text))
-            units = [
-                {"word": "First", "start": 1.0, "end": 1.5, "matched": True, "reason": None},
-                {"word": "Second", "start": 2.0, "end": 2.5, "matched": True, "reason": None},
-            ]
-            return {"text": text, "raw": units, "units": units}
-
-    def fake_worker(request_path, output_path, **options):
-        assets = verify_model(options["model_digest"], paths=policy.paths)
-        cache = root / "align-cache"
-        cache.mkdir(exist_ok=True)
-        return transformer_worker.run_worker(
-            request_path, output_path, engine="qwen3-align", device="cpu", compute_type="float32",
-            model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"], hub_cache=cache)
-
     payload = _response(
         "First Second (laugh)",
         _token("First", 5, 5.5),
         _token("Second", 1, 1.5),
         _token("(laugh)", 6, 7, kind="audio_event"),
     )
-    monkeypatch.setattr(transformer_worker, "load_backend", lambda *args: FakeAlignBackend())
-    with JobStore(root / "jobs") as store:
-        outcome = provide(request, store=store, policy=policy, runner=TransportTools(duration=8),
-                          worker=fake_worker,
-                          http_transport=lambda wire: HTTPResponse(200, json.dumps(payload).encode()))
-    assert outcome.status.processing is Processing.SUCCEEDED
-    assert verify_bundle(bundle) == ()
+    units = [
+        {"word": "First", "start": 1.0, "end": 1.5, "matched": True, "reason": None},
+        {"word": "Second", "start": 2.0, "end": 2.5, "matched": True, "reason": None},
+    ]
+    root, bundle, seen_align_texts, primary, _ = _run_public_aligned_scribe(
+        tmp_path, monkeypatch, "mixed", payload, units,
+    )
     assert seen_align_texts == [("en", "First Second ")]
-
-    doc = view(bundle)
-    primary = next(r for r in doc["readings"] if r["id"] == doc["primary_reading_id"])
     assert primary["text"] == "First Second (laugh)"
     assert [(u["text"], u["start"], u["end"], u["timing_origin"]) for u in primary["utterances"]] == [
         ("First Second ", 1.0, 2.5, "aligned"),
@@ -554,4 +512,263 @@ def test_direct_scribe_mixed_alignment_preserves_owned_event_cues(tmp_path, monk
         ("One Two ", 1.0, 2.5, TimingOrigin.ALIGNED),
         ("(laugh) ", 3.0, 3.5, TimingOrigin.CLOUD_SEGMENT),
         ("Three Four", 4.0, 5.5, TimingOrigin.ALIGNED),
+    ]
+
+
+def _run_public_aligned_scribe(tmp_path, monkeypatch, name, payload, aligned_units):
+    _register_example_scribe(monkeypatch)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("credential resolution was attempted")
+
+    monkeypatch.setattr("depose.keys.resolve", forbidden)
+    root = tmp_path / name
+    root.mkdir()
+    (root / "models").mkdir()
+    source = root / "synthetic.webm"
+    source.write_bytes(b"example fake input")
+    bundle = root / "bundle"
+    request = resolve(call={
+        "source.location": str(source), "output.bundle_dir": str(bundle),
+        "regions.mode": "off", "routing.model": ROUTE, "routing.zdr": False,
+        "features.timestamps": "word", "hints.languages": ("en",),
+    })
+    policy = ProviderPolicy(request, as_of=OBSERVED_ON, credentials={"elevenlabs": True}, paths=LocalPaths())
+    install(policy, root / "models", "cpu")
+    seen = []
+
+    class FakeAlignBackend:
+        def infer(self, audio, language, text):
+            seen.append((language, text))
+            return {"text": text, "raw": aligned_units, "units": aligned_units}
+
+    def fake_worker(request_path, output_path, **options):
+        assets = verify_model(options["model_digest"], paths=policy.paths)
+        cache = root / "align-cache"
+        cache.mkdir(exist_ok=True)
+        return transformer_worker.run_worker(
+            request_path, output_path, engine="qwen3-align", device="cpu", compute_type="float32",
+            model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"], hub_cache=cache)
+
+    monkeypatch.setattr(transformer_worker, "load_backend", lambda *args: FakeAlignBackend())
+    with JobStore(root / "jobs") as store:
+        outcome = provide(request, store=store, policy=policy, runner=TransportTools(duration=8),
+                          worker=fake_worker,
+                          http_transport=lambda wire: HTTPResponse(200, json.dumps(payload).encode()))
+    assert outcome.status.processing is Processing.SUCCEEDED
+    assert verify_bundle(bundle) == ()
+    doc = view(bundle)
+    primary = next(r for r in doc["readings"] if r["id"] == doc["primary_reading_id"])
+    manifest = json.loads(read_bytes(bundle / "manifest.json").decode("utf-8"))
+    passes = next(
+        json.loads(read_bytes(bundle / item["path"]).decode("utf-8"))["data"]["passes"]
+        for item in manifest["records"]
+        if json.loads(read_bytes(bundle / item["path"]).decode("utf-8"))["kind"] == "transcription-passes"
+    )
+    align_pass = next(item for item in passes if item["kind"] == "align")
+    return root, bundle, seen, primary, align_pass
+
+
+def test_direct_scribe_unbindable_interleaved_alignment_preserves_order_text_and_speakers(tmp_path, monkeypatch):
+    """Normalized interleaved aligner units keep original row order, verbatim spacing, speakers, and event."""
+    text = "7  Two? (laugh) Three\u00a0Four!"
+    payload = _response(
+        text,
+        _token("7", 5, 5.5, speaker="speaker_0"),
+        _token("Two?", 1, 1.5, speaker="speaker_0"),
+        _token("(laugh)", 3, 3.5, kind="audio_event"),
+        _token("Three", 7, 7.5, speaker="speaker_1"),
+        _token("Four!", 4, 4.5, speaker="speaker_1"),
+    )
+    units = [
+        {"word": "seven", "start": 1.0, "end": 1.5, "matched": True, "reason": None},
+        {"word": "Two", "start": 2.0, "end": 2.5, "matched": True, "reason": None},
+        {"word": "Three", "start": 4.0, "end": 4.5, "matched": True, "reason": None},
+        {"word": "Four", "start": 5.0, "end": 5.5, "matched": True, "reason": None},
+    ]
+    root, bundle, seen, primary, align_pass = _run_public_aligned_scribe(
+        tmp_path, monkeypatch, "interleaved-normalized", payload, units,
+    )
+    assert seen == [("en", "7  Two? Three\u00a0Four!")]
+    assert primary["text"] == text
+    assert [(u["text"], u["start"], u["end"], u["timing_origin"], u["words"]) for u in primary["utterances"]] == [
+        ("7  Two? ", 0.0, 8.0, "chunk-only", []),
+        ("(laugh) ", 3.0, 3.5, "cloud-segment", []),
+        ("Three\u00a0Four!", 0.0, 8.0, "chunk-only", []),
+    ]
+    event, = primary["audio_events"]
+    assert (event["text"], event["start"], event["end"]) == ("(laugh)", 3.0, 3.5)
+    assert align_pass["alignment"]["matched_units"] == 4
+    assert [u["text"] for u in align_pass["alignment"]["units"]] == ["seven", "Two", "Three", "Four"]
+
+    for fmt in ("srt", "vtt"):
+        out = root / f"out.{fmt}"
+        with pytest.raises(UnrepresentableTimingError):
+            convert(bundle, format=fmt, output=out)
+        assert not out.exists()
+    md_out = root / "out.md"
+    convert(bundle, format="md", output=md_out)
+    assert verify_conversion(bundle, md_out) == ()
+
+    # At merge/project with speakers enabled, both all-degraded and native-then-untimed preserve verbatim rows,
+    # speakers, event ownership, and native confidence under both preserve_native modes.
+    region = SpeechRegion(OpaqueId.mint(IdKind.RECORD), 0, 8, Classification.SPEECH, Selection.SELECTED, "synthetic", ())
+    speech_map = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), 8, P, (), (region,))
+    chunk = PlanInterval("c0", region.id, 0, 8, 0, 8)
+    plan = ChunkPlan(OpaqueId.mint(IdKind.PLAN), speech_map.id, P, (), {}, EngineLimits(P),
+                     Sha256.of(b"synthetic clock"), RATE, 800, SampleClock(0, .01), (chunk,))
+    native_first = _response(
+        text,
+        _token("7", 1.0, 1.5, speaker="speaker_0", score=-.1),
+        _token("Two?", 2.0, 2.5, speaker="speaker_0", score=-.2),
+        _token("(laugh)", 3.0, 3.5, kind="audio_event"),
+        _token("Three", 7.0, 7.5, speaker="speaker_1"),
+        _token("Four!", 4.0, 4.5, speaker="speaker_1"),
+    )
+    align_rows = ({
+        "record": "segment", "chunk": {"id": "c0"}, "segment_index": 0,
+        "native": {"text": "7  Two? Three\u00a0Four!", "start": None, "end": None, "timing_origin": "aligned",
+                   "word_joiner": " ", "words": units},
+    },)
+    for case_payload, first_expected, expected_conf in (
+        (payload, ("7  Two? ", 0.0, 8.0, TimingOrigin.CHUNK_ONLY, "chunk c0 speaker speaker_0"), []),
+        (native_first, ("7  Two? ", 1.0, 2.5, TimingOrigin.CLOUD_WORD_DERIVED, "chunk c0 speaker speaker_0"), [-.1, -.2]),
+    ):
+        reading = ELEVENLABS.read(ROUTE, case_payload, candidate=None, interval=chunk, request_data={},
+                                  context=SimpleNamespace(speakers="optional"))
+        asr_rows = (
+            {"record": "audio", "sample_rate": RATE},
+            {"record": "chunk-start", "chunk": {"id": "c0"}, "bounds": chunk.worker_chunk(),
+             "sample_start": 0, "sample_end": 800},
+            *reading.segment_rows(chunk),
+            {"record": "chunk-end", "chunk": {"id": "c0"}, "status": "complete"},
+        )
+        for preserve_native in (True, False):
+            merged = merge_alignment(asr_rows, align_rows, preserve_native=preserve_native)
+            projected = project(merged, plan, speech_map, job_id=OpaqueId.mint(IdKind.JOB), references=())
+            assert projection_text(projected.header, projected.utterances) == text
+            assert [(u.text, round(u.start, 8), round(u.end, 8), u.timing_origin, u.speaker)
+                    for u in projected.utterances] == [
+                first_expected,
+                ("(laugh) ", 3.0, 3.5, TimingOrigin.CLOUD_SEGMENT, None),
+                ("Three\u00a0Four!", 0.0, 8.0, TimingOrigin.CHUNK_ONLY, "chunk c0 speaker speaker_1"),
+            ]
+            assert [row[-1] for row in projected.word_confidence] == expected_conf
+
+    # Ordinary valid punctuation + NBSP + partial-null alignment still binds cleanly and keeps speakers and event.
+    valid_text = "One,  Two? (laugh) Three\u00a0Four!"
+    valid_payload = _response(
+        valid_text,
+        _token("One,", 5, 5.5, speaker="speaker_0"),
+        _token("Two?", 1, 1.5, speaker="speaker_0"),
+        _token("(laugh)", 3, 3.5, kind="audio_event"),
+        _token("Three", 7, 7.5, speaker="speaker_1"),
+        _token("Four!", 4, 4.5, speaker="speaker_1"),
+    )
+    valid_reading = ELEVENLABS.read(ROUTE, valid_payload, candidate=None, interval=chunk, request_data={},
+                                    context=SimpleNamespace(speakers="optional"))
+    valid_asr = (
+        {"record": "audio", "sample_rate": RATE},
+        {"record": "chunk-start", "chunk": {"id": "c0"}, "bounds": chunk.worker_chunk(),
+         "sample_start": 0, "sample_end": 800},
+        *valid_reading.segment_rows(chunk),
+        {"record": "chunk-end", "chunk": {"id": "c0"}, "status": "complete"},
+    )
+    valid_align = ({
+        "record": "segment", "chunk": {"id": "c0"}, "segment_index": 0,
+        "native": {"text": "One,  Two? Three\u00a0Four!", "start": None, "end": None, "timing_origin": "aligned",
+                   "word_joiner": " ", "words": [
+                       {"word": "One", "start": 1.0, "end": 1.5, "matched": True},
+                       {"word": "Two", "start": None, "end": None, "matched": False},
+                       {"word": "Three", "start": 4.0, "end": 4.5, "matched": True},
+                       {"word": "Four", "start": 5.0, "end": 5.5, "matched": True},
+                   ]},
+    },)
+    valid_proj = project(merge_alignment(valid_asr, valid_align, preserve_native=True),
+                         plan, speech_map, job_id=OpaqueId.mint(IdKind.JOB), references=())
+    assert projection_text(valid_proj.header, valid_proj.utterances) == valid_text
+    assert [(u.text, round(u.start, 8), round(u.end, 8), u.timing_origin, u.speaker)
+            for u in valid_proj.utterances] == [
+        ("One,  Two? ", 1.0, 1.5, TimingOrigin.ALIGNED, "chunk c0 speaker speaker_0"),
+        ("(laugh) ", 3.0, 3.5, TimingOrigin.CLOUD_SEGMENT, None),
+        ("Three\u00a0Four!", 4.0, 5.5, TimingOrigin.ALIGNED, "chunk c0 speaker speaker_1"),
+    ]
+    assert [(w.text, w.start, w.end, w.timing_origin) for w in valid_proj.utterances[0].words] == [
+        ("One", 1.0, 1.5, TimingOrigin.ALIGNED),
+        ("Two", None, None, TimingOrigin.UNTIMED),
+    ]
+
+
+def test_direct_scribe_unbindable_single_run_preserves_verbatim_spacing_and_subtitles(tmp_path, monkeypatch):
+    """Normalized or unbindable single-run aligner units keep verbatim spacing and representable subtitles."""
+    text = "7  Two?(laugh)"
+    payload = _response(
+        text,
+        _token("7", 5, 5.5),
+        _token("Two?", 1, 1.5),
+        _token("(laugh)", 6, 7, kind="audio_event"),
+    )
+    units = [
+        {"word": "seven", "start": 1.0, "end": 1.5, "matched": True, "reason": None},
+        {"word": "Two", "start": 2.0, "end": 2.5, "matched": True, "reason": None},
+    ]
+    root, bundle, seen, primary, align_pass = _run_public_aligned_scribe(
+        tmp_path, monkeypatch, "single-normalized", payload, units,
+    )
+    assert seen == [("en", "7  Two?")]
+    assert primary["text"] == text
+    assert [(u["text"], u["start"], u["end"], u["timing_origin"], u["words"]) for u in primary["utterances"]] == [
+        ("7  Two?", 0.0, 8.0, "chunk-only", []),
+        ("(laugh)", 6.0, 7.0, "cloud-segment", []),
+    ]
+    event, = primary["audio_events"]
+    assert (event["text"], event["start"], event["end"]) == ("(laugh)", 6.0, 7.0)
+    assert align_pass["alignment"]["matched_units"] == 2
+    assert [u["text"] for u in align_pass["alignment"]["units"]] == ["seven", "Two"]
+
+    for fmt, speech_cue, event_cue in (
+        ("srt", "00:00:00,000 --> 00:00:08,000\n7  Two?", "00:00:06,000 --> 00:00:07,000\n(laugh)"),
+        ("vtt", "00:00:00.000 --> 00:00:08.000\n7  Two?", "00:00:06.000 --> 00:00:07.000\n(laugh)"),
+    ):
+        out = root / f"out.{fmt}"
+        descriptor = convert(bundle, format=fmt, output=out)
+        assert verify_conversion(bundle, out) == ()
+        body = out.read_text()
+        assert speech_cue in body and event_cue in body
+        assert "chunk-only" in descriptor.converter.options["timing_quality"]
+
+    # Matching alnum units that cannot bind verbatim (e.g. stripped apostrophe) also preserve no-space verbatim text.
+    region = SpeechRegion(OpaqueId.mint(IdKind.RECORD), 0, 8, Classification.SPEECH, Selection.SELECTED, "synthetic", ())
+    speech_map = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), 8, P, (), (region,))
+    chunk = PlanInterval("c0", region.id, 0, 8, 0, 8)
+    plan = ChunkPlan(OpaqueId.mint(IdKind.PLAN), speech_map.id, P, (), {}, EngineLimits(P),
+                     Sha256.of(b"synthetic clock"), RATE, 800, SampleClock(0, .01), (chunk,))
+    contraction = _response(
+        "I don't(laugh)",
+        _token("I", 5, 5.5),
+        _token("don't", 1, 1.5),
+        _token("(laugh)", 6, 7, kind="audio_event"),
+    )
+    reading = ELEVENLABS.read(ROUTE, contraction, candidate=None, interval=chunk, request_data={})
+    asr_rows = (
+        {"record": "audio", "sample_rate": RATE},
+        {"record": "chunk-start", "chunk": {"id": "c0"}, "bounds": chunk.worker_chunk(),
+         "sample_start": 0, "sample_end": 800},
+        *reading.segment_rows(chunk),
+        {"record": "chunk-end", "chunk": {"id": "c0"}, "status": "complete"},
+    )
+    align_rows = ({
+        "record": "segment", "chunk": {"id": "c0"}, "segment_index": 0,
+        "native": {"text": "I don't", "start": None, "end": None, "timing_origin": "aligned",
+                   "word_joiner": " ", "words": [
+                       {"word": "I", "start": 1.0, "end": 1.2, "matched": True},
+                       {"word": "dont", "start": 1.3, "end": 1.8, "matched": True},
+                   ]},
+    },)
+    projected = project(merge_alignment(asr_rows, align_rows, preserve_native=True),
+                        plan, speech_map, job_id=OpaqueId.mint(IdKind.JOB), references=())
+    assert projection_text(projected.header, projected.utterances) == "I don't(laugh)"
+    assert [(u.text, round(u.start, 8), round(u.end, 8), u.timing_origin) for u in projected.utterances] == [
+        ("I don't", 0.0, 8.0, TimingOrigin.CHUNK_ONLY),
+        ("(laugh)", 6.0, 7.0, TimingOrigin.CLOUD_SEGMENT),
     ]

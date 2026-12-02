@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 
 from ..domain import ErrorCode, Problem
 from ..engines import EngineResult, yield_problems
+from ..project import _text_units, partition_text_units
 from ..segment import bound_plan_stage
 from .families import COHERE_MAX_INPUT_SECONDS
 
@@ -21,10 +22,6 @@ def _has_timed_words(row):
                for w in row["native"].get("words", []))
 
 
-def _text_units(text):
-    return "".join(char.casefold() for char in text if char.isalnum())
-
-
 def _bind_fragments(text, words):
     if not words:
         return None
@@ -33,39 +30,22 @@ def _bind_fragments(text, words):
     fold_ok = len(folded) == len(text)
     for word in words:
         token = word.get("word", "")
-        if not token:
+        if not isinstance(token, str) or not token:
             return None
         pos = text.find(token, cursor)
         if pos < 0 and fold_ok:
             folded_token = token.casefold()
             if len(folded_token) == len(token):
                 pos = folded.find(folded_token, cursor)
-        if pos < 0:
+        if pos < 0 or _text_units(text[cursor:pos]):
             return None
         spans.append((pos, word))
         cursor = pos + len(token)
+    if _text_units(text[cursor:]):
+        return None
     boundaries = [0, *(start for start, _ in spans[1:]), len(text)]
     return [{**word, "text_fragment": text[left:right]}
             for (_, word), left, right in zip(spans, boundaries, boundaries[1:])]
-
-
-def _partition_aligned_words(lexical_rows, aligned_words):
-    if len(lexical_rows) == 1:
-        return [list(aligned_words)]
-    if _text_units("".join(r["native"]["text"] for r in lexical_rows)) != _text_units(
-            "".join(w.get("word", "") for w in aligned_words)):
-        return None
-    remaining, groups = list(aligned_words), []
-    for row in lexical_rows:
-        target, width, words = len(_text_units(row["native"]["text"])), 0, []
-        while remaining and width < target:
-            word = remaining.pop(0)
-            width += len(_text_units(word.get("word", "")))
-            words.append(word)
-        if width != target:
-            return None
-        groups.append(words)
-    return groups if not remaining else None
 
 
 def _apply_aligned_words(row, aligned_row, words):
@@ -73,16 +53,19 @@ def _apply_aligned_words(row, aligned_row, words):
         return row
     native = dict(row["native"])
     aligned_native = aligned_row["native"]
-    bound = _bind_fragments(native["text"], words) if native.get("verbatim_fragments") else None
-    native["words"] = bound if bound is not None else words
+    if native.get("verbatim_fragments"):
+        bound = _bind_fragments(native["text"], words)
+        if bound is None:
+            return row
+        native["words"] = bound
+    else:
+        native["words"] = words
     native["start"] = None
     native["end"] = None
     native["timing_origin"] = aligned_native.get("timing_origin", "aligned")
     native.pop("word_timing_origin", None)
     if "word_joiner" in aligned_native:
         native["word_joiner"] = aligned_native["word_joiner"]
-    if bound is None:
-        native.pop("verbatim_fragments", None)
     return {**row, "native": native}
 
 
@@ -108,15 +91,16 @@ def merge_alignment(asr_rows, alignment_rows, *, preserve_native=True):
         if not has_events and not has_verbatim and not (preserve_native and any(native_flags)):
             chunk_plans[key] = ("replace", aligned_row)
             continue
-        groups = _partition_aligned_words(lexical, aligned_row["native"].get("words", []))
+        aligned_words = aligned_row["native"].get("words", [])
+        groups = (partition_text_units(
+            [row["native"]["text"] for row in lexical], aligned_words, lambda word: word["word"],
+        ) if all(isinstance(word.get("word"), str) for word in aligned_words) else None)
         if groups is not None:
             replaced = [
                 row if preserve_native and is_native else _apply_aligned_words(row, aligned_row, words)
                 for row, is_native, words in zip(lexical, native_flags, groups)
             ]
             chunk_plans[key] = ("per-segment", iter(replaced))
-        elif not (preserve_native and any(native_flags)):
-            chunk_plans[key] = ("replace", aligned_row)
     results, emitted = [], set()
     for row in asr_rows:
         key = row.get("chunk", {}).get("id")
