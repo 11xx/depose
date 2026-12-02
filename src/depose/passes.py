@@ -136,13 +136,25 @@ def plan_pass(observations, kind, route, planned, segmentation, prepared, *, con
          "plan_id": str(planned.plan.id), "segmentation_id": str(segmentation.speech_map.id)})))
 
 
+def _window_text(segments):
+    if segments and all(row["native"].get("verbatim_fragments") for row in segments):
+        text = ""
+        for row in segments:
+            piece = row["native"]["text"]
+            if text and piece and not (text[-1].isspace() or piece[0].isspace()):
+                text += " "
+            text += piece
+        return text
+    return "\n".join(row["native"]["text"] for row in segments)
+
+
 def window_texts(rows, planned):
     texts = {chunk.id: [] for chunk in planned.plan.chunks}
     hypotheses = {row["chunk"]["id"]: row["native"]["text"] for row in rows if row["record"] == "hypothesis"}
     for row in rows:
-        if row["record"] == "segment":
-            texts[row["chunk"]["id"]].append(row["native"]["text"])
-    return {key: hypotheses.get(key, "\n".join(value)) for key, value in texts.items()}
+        if row["record"] == "segment" and not row["native"].get("audio_event"):
+            texts[row["chunk"]["id"]].append(row)
+    return {key: hypotheses.get(key, _window_text(value)) for key, value in texts.items()}
 
 
 def identify_language_stage(observations, planned, segmentation, prepared, *, policy, work, worker,

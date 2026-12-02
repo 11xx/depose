@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from fractions import Fraction
 from itertools import groupby
 
@@ -39,9 +40,10 @@ def _string(value):
 
 def _interval(value, chunk):
     start, end = value.get("start"), value.get("end")
+    duration = chunk.input_end - chunk.input_start
     if (type(start) in (int, float) and type(end) in (int, float)
-            and math.isfinite(start) and math.isfinite(end)
-            and 0 <= start <= end <= chunk.input_end - chunk.input_start):
+            and math.isfinite(duration)
+            and 0 <= start <= end <= duration):
         return {"start": start, "end": end}
     return {}
 
@@ -66,7 +68,7 @@ def _segment(text, fragments, chunk, speaker):
         for token, fragment, bounds in lexical:
             word = {"word": token["text"], "text_fragment": fragment, **bounds}
             score = token.get("logprob")
-            if type(score) in (int, float) and math.isfinite(score) and score <= 0:
+            if type(score) in (int, float) and -sys.float_info.max <= score <= 0:
                 word["logprob"] = score
             words.append(word)
     segment = {"text": text, "words": words, "verbatim_fragments": True,
