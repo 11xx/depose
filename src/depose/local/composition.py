@@ -104,11 +104,12 @@ def merge_alignment(asr_rows, alignment_rows, *, preserve_native=True):
     results, emitted = [], set()
     for row in asr_rows:
         key = row.get("chunk", {}).get("id")
-        if row["record"] == "segment" and not row["native"].get("audio_event") and key in chunk_plans:
+        if row["record"] == "segment" and key in chunk_plans:
             mode, payload = chunk_plans[key]
             if mode == "per-segment":
-                results.append(next(payload))
-            elif key not in emitted:
+                emitted_row = row if row["native"].get("audio_event") else next(payload)
+                results.append({**emitted_row, "_source_partitioned": True})
+            elif not row["native"].get("audio_event") and key not in emitted:
                 results.append(payload)
                 emitted.add(key)
         else:

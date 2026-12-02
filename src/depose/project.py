@@ -55,6 +55,8 @@ class Projection:
     # (utterance ID, word index, window, native field, native value) for each word whose
     # producer timed it and supplied a native confidence; see word_observations.
     word_confidence: tuple[tuple[str, int, str, str, float], ...] = ()
+    segment_positions: tuple[tuple[str, int], ...] = ()
+    structured_windows: tuple[str, ...] = ()
 
     @property
     def records(self):
@@ -183,43 +185,140 @@ def _dedupe_flags(flags):
     return tuple(unique.values())
 
 
+def _source_positions(originals, raw_originals, window_candidates, source_pos, raw_pos, cand_pos):
+    """Map each original utterance in a structured window to its 0-based source segment position."""
+    if all(str(u.id) in source_pos for u in originals):
+        return {source_pos[str(u.id)]: u for u in originals}
+    if not originals:
+        return {}
+    if raw_originals and all(str(r.id) in raw_pos for r in raw_originals):
+        if len(originals) == len(raw_originals) and all(
+            (u.text, u.speaker) == (r.text, r.speaker) for u, r in zip(originals, raw_originals)
+        ):
+            return {raw_pos[str(r.id)]: u for u, r in zip(originals, raw_originals)}
+        if len(originals) <= len(raw_originals):
+            tail = raw_originals[len(raw_originals) - len(originals):]
+            if (originals[0].speaker == tail[0].speaker and tail[0].text.endswith(originals[0].text)
+                    and all((u.text, u.speaker) == (r.text, r.speaker)
+                            for u, r in zip(originals[1:], tail[1:]))):
+                return {raw_pos[str(r.id)]: u for u, r in zip(originals, tail)}
+    if (len(originals) == len(window_candidates) and all(str(c.id) in cand_pos for c in window_candidates)
+            and all((u.text, u.speaker) == (c.text, c.speaker) for u, c in zip(originals, window_candidates))):
+        return {cand_pos[str(c.id)]: u for u, c in zip(originals, window_candidates)}
+    return None
+
+
+def _apply_structured_alignment(original, aligned, original_unit, candidate_unit):
+    identifier = aligned.id if aligned.id != original.id else OpaqueId.mint(IdKind.RECORD)
+    updated = replace(
+        aligned,
+        id=identifier,
+        speaker=original.speaker,
+        references=tuple(dict.fromkeys((*original.references, *aligned.references))),
+    )
+    unit = {
+        **candidate_unit,
+        **{key: original_unit[key] for key in (
+            "fragment_indices", "provider_span_input_seconds", "text_timing_basis",
+            "verbatim_fragments", "segment_index",
+        ) if key in original_unit and candidate_unit.get(key) is None},
+        **{key: original_unit[key] for key in ("speaker_scope", "speaker_id") if key in original_unit},
+        "source_utterance_id": str(original.id),
+    }
+    return updated, unit
+
+
 def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(),
                  raw_source: Projection | None = None, plan: ChunkPlan | None = None,
                  language: str | None = None) -> Projection:
     original_units = source.header.options.get("source_units", {})
     candidate_units = candidate.header.options.get("source_units", {})
+    raw_units = dict(raw_source.header.options.get("source_units", {})) if raw_source else {}
     windows = set(aligned_windows) | {candidate_units[str(u.id)]["window"] for u in candidate.utterances
                if u.timing_origin is TimingOrigin.ALIGNED and str(u.id) in candidate_units}
-    contributed, remap, flags, source_units = [], {}, [], dict(candidate_units)
+    structured = set(candidate.structured_windows)
+    source_pos = dict(source.segment_positions)
+    raw_pos = dict(raw_source.segment_positions) if raw_source else {}
+    cand_pos = dict(candidate.segment_positions)
+    by_window = {}
     for aligned in candidate.utterances:
         window = candidate_units.get(str(aligned.id), {}).get("window")
-        if window not in windows:
-            continue
+        if window in windows:
+            by_window.setdefault(window, []).append(aligned)
+    contributed, remap, flags, source_units = [], {}, [], dict(candidate_units)
+    for window, window_candidates in by_window.items():
         originals = [u for u in source.utterances if original_units.get(str(u.id), {}).get("window") == window]
-        speakers = {u.speaker for u in originals}
-        if len(speakers) > 1:
-            groups = _speaker_units(originals, aligned)
-            if groups is None:
+        if window in structured and all(str(c.id) in cand_pos for c in window_candidates):
+            raw_originals = ([u for u in raw_source.utterances if raw_units.get(str(u.id), {}).get("window") == window]
+                             if raw_source else ())
+            originals_by_pos = _source_positions(
+                originals, raw_originals, window_candidates, source_pos, raw_pos, cand_pos,
+            )
+            if originals_by_pos is None:
                 windows.discard(window)
+                refs = tuple(dict.fromkeys(ref for c in window_candidates for ref in c.references))
                 flags.extend(ReviewFlag(OpaqueId.mint(IdKind.RECORD), u.id, PRODUCER,
-                    "alignment-text-mapping-unavailable: aligned units cannot establish speaker text ownership",
-                    aligned.references) for u in originals)
+                    "alignment-text-mapping-unavailable: aligned units cannot establish source row correspondence",
+                    refs) for u in originals)
                 continue
-            contributed.extend(groups)
-            remap[aligned.id] = [u.id for u in groups]
-            for old, new in zip(originals, groups):
-                remap[old.id] = [new.id]
-                source_units[str(new.id)] = {**candidate_units[str(aligned.id)],
-                    **{key: original_units[str(old.id)][key] for key in ("speaker_scope", "speaker_id")
-                       if key in original_units[str(old.id)]}, "source_utterance_id": str(old.id)}
-        else:
-            speaker = next(iter(speakers), aligned.speaker)
-            contributed.append(replace(aligned, speaker=speaker))
-            scope = next((original_units[str(u.id)] for u in originals
-                          if original_units[str(u.id)].get("speaker_scope") == "chunk-local"), {})
-            source_units[str(aligned.id)] = {**candidate_units[str(aligned.id)],
-                **{key: scope[key] for key in ("speaker_scope", "speaker_id") if key in scope},
-                "source_utterance_ids": [str(u.id) for u in originals]}
+            raw_by_pos = {raw_pos[str(r.id)]: r for r in raw_originals if str(r.id) in raw_pos}
+            candidates_by_pos = {cand_pos[str(c.id)]: c for c in window_candidates}
+            for pos in sorted(candidates_by_pos):
+                aligned = candidates_by_pos[pos]
+                old = originals_by_pos.get(pos)
+                if aligned.timing_origin is TimingOrigin.ALIGNED:
+                    if old is not None:
+                        updated, unit = _apply_structured_alignment(
+                            old, aligned, original_units[str(old.id)], candidate_units[str(aligned.id)],
+                        )
+                        contributed.append(updated)
+                        remap[old.id] = [updated.id]
+                        remap[aligned.id] = [updated.id]
+                        source_units[str(updated.id)] = unit
+                    else:
+                        contributed.append(aligned)
+                elif old is not None:
+                    if (old.timing_origin is TimingOrigin.CHUNK_ONLY and aligned.text != old.text
+                            and aligned.text.endswith(old.text) and pos in raw_by_pos):
+                        replacement = raw_by_pos[pos]
+                        contributed.append(replacement)
+                        remap[old.id] = [replacement.id]
+                        raw_units[str(replacement.id)] = {
+                            **raw_units[str(replacement.id)], "source_utterance_id": str(old.id),
+                        }
+                    else:
+                        contributed.append(old)
+                        source_units[str(old.id)] = original_units[str(old.id)]
+                else:
+                    contributed.append(aligned)
+            continue
+        speakers = {u.speaker for u in originals}
+        for aligned in window_candidates:
+            if window not in windows:
+                break
+            if len(speakers) > 1:
+                groups = _speaker_units(originals, aligned)
+                if groups is None:
+                    windows.discard(window)
+                    flags.extend(ReviewFlag(OpaqueId.mint(IdKind.RECORD), u.id, PRODUCER,
+                        "alignment-text-mapping-unavailable: aligned units cannot establish speaker text ownership",
+                        aligned.references) for u in originals)
+                    continue
+                contributed.extend(groups)
+                remap[aligned.id] = [u.id for u in groups]
+                for old, new in zip(originals, groups):
+                    remap[old.id] = [new.id]
+                    source_units[str(new.id)] = {**candidate_units[str(aligned.id)],
+                        **{key: original_units[str(old.id)][key] for key in ("speaker_scope", "speaker_id")
+                           if key in original_units[str(old.id)]}, "source_utterance_id": str(old.id)}
+            else:
+                speaker = next(iter(speakers), aligned.speaker)
+                contributed.append(replace(aligned, speaker=speaker))
+                scope = next((original_units[str(u.id)] for u in originals
+                              if original_units[str(u.id)].get("speaker_scope") == "chunk-local"), {})
+                source_units[str(aligned.id)] = {**candidate_units[str(aligned.id)],
+                    **{key: scope[key] for key in ("speaker_scope", "speaker_id") if key in scope},
+                    "source_utterance_ids": [str(u.id) for u in originals]}
     if not windows:
         return replace(source, flags=_dedupe_flags((*source.flags, *flags)),
                        header=replace(candidate.header, options=source.header.options))
@@ -230,7 +329,6 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     restored_windows -= windows
     if raw_source is None:
         restored_windows.clear()
-    raw_units = dict(raw_source.header.options.get("source_units", {})) if raw_source else {}
     restored = tuple(u for u in raw_source.utterances
                      if raw_units[str(u.id)]["window"] in restored_windows) if raw_source else ()
     for window in restored_windows:
@@ -244,10 +342,42 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     original = tuple(u for u in source.utterances
                      if original_units.get(str(u.id), {}).get("window") not in restored_windows
                      if original_units.get(str(u.id), {}).get("window") not in windows)
-    contributed = tuple(u for u in contributed if source_units.get(str(u.id), {}).get("window") in windows)
-    utterances = tuple(sorted((*original, *restored, *contributed), key=lambda u: (u.start is None, u.start or 0)))
+    contributed = tuple(u for u in contributed if source_units.get(str(u.id), raw_units.get(str(u.id), {})).get("window") in windows)
+    combined = (*original, *restored, *contributed)
     units = {str(u.id): original_units.get(str(u.id), raw_units.get(str(u.id), source_units.get(str(u.id))))
-             for u in utterances}
+             for u in combined}
+    plan_order = {chunk.id: index for index, chunk in enumerate(plan.chunks)} if plan is not None else None
+    window_seen, window_start = {}, {}
+    if plan_order is None:
+        for collection, mapping in (
+            (source.utterances, original_units),
+            (raw_source.utterances if raw_source else (), raw_units),
+            (candidate.utterances, candidate_units),
+        ):
+            for item in collection:
+                window = mapping.get(str(item.id), {}).get("window")
+                if window is not None and window not in window_seen:
+                    window_seen[window] = len(window_seen)
+        for item in combined:
+            window = (units.get(str(item.id)) or {}).get("window")
+            if window is not None and item.start is not None:
+                previous = window_start.get(window)
+                if previous is None or item.start < previous:
+                    window_start[window] = item.start
+
+    def _order_key(item):
+        window = (units.get(str(item.id)) or {}).get("window")
+        if plan_order is not None:
+            rank = (0, plan_order[window]) if window in plan_order else (1, item.start or 0)
+        elif window is not None and window in window_start:
+            rank = (0, window_start[window], window_seen.get(window, 0))
+        elif window is not None:
+            rank = (1, window_seen.get(window, 0), item.start or 0)
+        else:
+            rank = (2, item.start or 0, 0)
+        return item.start is None, rank
+
+    utterances = tuple(sorted(combined, key=_order_key))
     boundaries = source.header.options.get("chunk_text_overlap")
     if raw_source is not None and plan is not None:
         utterances, units, boundaries = _owned_text(utterances, units, plan, raw_source.completed_windows, language,
@@ -271,9 +401,13 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                          for identifier in remap.get(flag.utterance_id, ()) if identifier in ids)
     flags.extend(_text_reviews(utterances, units, ReviewPolicy.from_dict(candidate.header.options["review"]),
                                raw_source.repeated_windows if raw_source else ()))
-    options = {**candidate.header.options, "source_units": units,
-               **({"speaker_scope": "chunk-local"} if any(
-                   u.get("speaker_scope") == "chunk-local" for u in units.values()) else {})}
+    options = {key: value for key, value in candidate.header.options.items()
+               if key not in ("speaker_scope", "verbatim_fragments")}
+    options["source_units"] = units
+    if any(u.get("verbatim_fragments") for u in units.values()):
+        options["verbatim_fragments"] = True
+    if any(u.get("speaker_scope") == "chunk-local" for u in units.values()):
+        options["speaker_scope"] = "chunk-local"
     if boundaries is not None:
         options["chunk_text_overlap"] = boundaries
     policy = ReviewPolicy.from_dict(candidate.header.options["review"])
@@ -363,6 +497,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     starts, ends = {}, {}
     sample_rate = None
     utterances, flags, source_units, confidence = [], [], {}, []
+    segment_counts, segment_positions, structured_windows = {}, [], set()
     by_chunk = {key: [] for key in chunks}
     attribution_cache = {}
     repeated_windows = {r["chunk"]["id"] for r in rows if r["record"] == "repetition-loop"}
@@ -420,6 +555,10 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         if kind == "chunk-end":
             ends[identifier] = row
             continue
+        position = segment_counts.get(identifier, 0)
+        segment_counts[identifier] = position + 1
+        if row.get("_source_partitioned"):
+            structured_windows.add(identifier)
         native = row["native"]
         offset = starts[identifier]
         native_words = native.get("words") or []
@@ -477,6 +616,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
                               references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"), label_set=label_set)
         utterances.append(utterance)
+        segment_positions.append((str(utterance.id), position))
         confidence.extend((str(utterance.id), index, identifier, *value) for index, *value in observed)
         source_units[str(utterance.id)] = {"window": identifier,
             "segment_index": row.get("segment_index", native.get("_source_index")),
@@ -602,4 +742,6 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                       tuple(vocals.spans), omission_minimum,
                       tuple((_conflict_reason(kind, label), tuple(zip(starts, ends)))
                             for (kind, label), (starts, ends) in sorted(conflicts.items())),
-                      tuple(item for item in confidence if item[0] in owned_ids))
+                      tuple(item for item in confidence if item[0] in owned_ids),
+                      tuple(item for item in segment_positions if item[0] in owned_ids),
+                      tuple(sorted(structured_windows)))

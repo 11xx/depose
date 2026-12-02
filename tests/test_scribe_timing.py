@@ -10,11 +10,11 @@ from depose.adapters.elevenlabs import ELEVENLABS
 from depose.catalog import presets
 from depose.catalog.rows import ModelCandidate, ModelCapabilities
 from depose.cloud import HTTPResponse
-from depose.convert import UnrepresentableTimingError, convert, verify_conversion
+from depose.convert import UnrepresentableTimingError, convert, read_projection, unit_provenance, verify_conversion
 from depose.domain import (
     ChunkPlan, Classification, EngineLimits, EvidenceRecord, IdKind, OpaqueId, PlanInterval,
     Producer, Processing, SampleClock, Selection, Sha256, SpeechMap, SpeechRegion, Status,
-    TimingOrigin,
+    TimingOrigin, Utterance,
 )
 from depose.evidence import EvidenceWriter, read_bytes, verify_bundle
 from depose.evidence_view import _audio_events, view
@@ -25,13 +25,14 @@ from depose.local.composition import merge_alignment
 from depose.local.models import verify_model
 from depose.passes import window_texts
 from depose.project import project
-from depose.provider import ProviderPolicy, provide
+from depose.provider import ProviderPolicy, enrich, provide
 from depose.result import projection_text
 from depose.setups import resolve
 from depose.surface import execute_private
 from support.catalog import DIRECT_MEDIA, OBSERVED_ON
 from support.cloud import TransportTools
 from support.cohere_route import install
+from support.enrich import tree
 
 P = Producer("example", "1")
 ROUTE = "elevenlabs:scribe-example"
@@ -772,3 +773,308 @@ def test_direct_scribe_unbindable_single_run_preserves_verbatim_spacing_and_subt
         ("I don't", 0.0, 8.0, TimingOrigin.CHUNK_ONLY),
         ("(laugh)", 6.0, 7.0, TimingOrigin.CLOUD_SEGMENT),
     ]
+
+
+def _run_public_enrich_scribe(tmp_path, monkeypatch, name, payloads, aligner, *,
+                              speakers=None, duration=8, chunk_seconds=None, route=ROUTE, credentials=None):
+    _register_example_scribe(monkeypatch)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("credential resolution was attempted")
+
+    monkeypatch.setattr("depose.keys.resolve", forbidden)
+    root = tmp_path / name
+    root.mkdir()
+    (root / "models").mkdir()
+    source = root / "synthetic.webm"
+    source.write_bytes(b"example fake input")
+    bundle = root / "bundle"
+    call = {
+        "source.location": str(source), "output.bundle_dir": str(bundle),
+        "regions.mode": "off", "routing.model": route, "routing.zdr": False,
+        "features.timestamps": "chunk",
+    }
+    if speakers is not None:
+        call["features.speakers"] = speakers
+    if chunk_seconds is not None:
+        call["audio.chunk_seconds"] = chunk_seconds
+    request = resolve(call=call)
+    creds = credentials if credentials is not None else {"elevenlabs": True}
+    policy = ProviderPolicy(request, as_of=OBSERVED_ON, credentials=creds, paths=LocalPaths())
+    install(policy, root / "models", "cpu")
+    seen = []
+
+    class FakeAlignBackend:
+        def infer(self, audio, language, text):
+            seen.append((language, text))
+            units = aligner(text) if callable(aligner) else aligner
+            return {"text": text, "raw": units, "units": units}
+
+    def fake_worker(request_path, output_path, **options):
+        assets = verify_model(options["model_digest"], paths=policy.paths)
+        cache = root / "align-cache"
+        cache.mkdir(exist_ok=True)
+        return transformer_worker.run_worker(
+            request_path, output_path, engine="qwen3-align", device="cpu", compute_type="float32",
+            model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"], hub_cache=cache)
+
+    monkeypatch.setattr(transformer_worker, "load_backend", lambda *args: FakeAlignBackend())
+    responses = iter(payloads if isinstance(payloads, list) else [payloads])
+    with JobStore(root / "jobs") as store:
+        src = provide(request, store=store, policy=policy, runner=TransportTools(duration=duration),
+                      worker=fake_worker,
+                      http_transport=lambda wire: HTTPResponse(200, json.dumps(next(responses)).encode()))
+        assert src.status.processing is Processing.SUCCEEDED
+        assert verify_bundle(bundle) == ()
+        src_before = tree(bundle)
+        src_doc = view(bundle)
+        src_primary = next(r for r in src_doc["readings"] if r["id"] == src_doc["primary_reading_id"])
+        enr = enrich(src.job_id, align=True, language="en", profile="cpu", store=store, policy=policy,
+                     runner=TransportTools(duration=duration), worker=fake_worker)
+        assert tree(bundle) == src_before
+    enr_bundle = Path(enr.data["bundle_dir"])
+    assert verify_bundle(enr_bundle) == ()
+    enr_doc = view(enr_bundle)
+    enr_primary = next(r for r in enr_doc["readings"] if r["id"] == enr_doc["primary_reading_id"])
+    return root, bundle, enr_bundle, seen, src_primary, enr, enr_primary
+
+
+def test_direct_scribe_enrich_partial_binding_preserves_order_and_refuses_backwards_subtitles(tmp_path, monkeypatch):
+    """Partial alignment binding in enrich keeps source order, coarse fallback, and honest subtitle refusal."""
+    text = "First (laugh) I don't"
+    payload = _response(
+        text,
+        _token("First", 1.0, 1.5),
+        _token("(laugh)", 3.0, 3.5, kind="audio_event"),
+        _token("I", 7.0, 7.5),
+        _token("don't", 4.0, 4.5),
+    )
+    units = [
+        {"word": "First", "start": 1.25, "end": 1.75, "matched": True, "reason": None},
+        {"word": "I", "start": 4.0, "end": 4.5, "matched": True, "reason": None},
+        {"word": "dont", "start": 5.0, "end": 5.5, "matched": True, "reason": None},
+    ]
+    root, src_bundle, enr_bundle, seen, src_primary, enr, primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, "enrich-partial", payload, units,
+    )
+    assert seen == [("en", "First I don't")]
+    assert src_primary["text"] == text
+    for fmt in ("srt", "vtt"):
+        out = root / f"src.{fmt}"
+        with pytest.raises(UnrepresentableTimingError):
+            convert(src_bundle, format=fmt, output=out)
+        assert not out.exists()
+
+    assert enr.status.processing is Processing.SUCCEEDED and enr.problems == ()
+    assert primary["text"] == text
+    assert [(u["text"], u["start"], u["end"], u["timing_origin"], u["speaker"]) for u in primary["utterances"]] == [
+        ("First ", 1.25, 1.75, "aligned", None),
+        ("(laugh) ", 3.0, 3.5, "cloud-segment", None),
+        ("I don't", 0.0, 8.0, "chunk-only", None),
+    ]
+    src_first, src_event, src_unbound = src_primary["utterances"]
+    enr_first, enr_event, enr_unbound = primary["utterances"]
+    assert enr_first["source_unit"]["source_utterance_id"] == src_first["id"]
+    assert enr_first["layers"]["timing"]["path"] != enr_first["layers"]["text"]["path"]
+    assert [(w["text"], w["start"], w["end"], w["timing_origin"]) for w in enr_first["words"]] == [
+        ("First", 1.25, 1.75, "aligned")]
+    assert enr_event["id"] == src_event["id"]
+    assert enr_event["layers"]["timing"]["path"] == enr_event["layers"]["text"]["path"]
+    assert enr_unbound["id"] == src_unbound["id"]
+    assert enr_unbound["layers"]["timing"]["path"] == enr_unbound["layers"]["text"]["path"]
+    assert enr_unbound["words"] == []
+    event, = primary["audio_events"]
+    assert (event["text"], event["start"], event["end"]) == ("(laugh)", 3.0, 3.5)
+    assert event["evidence"]["path"].startswith("records/")
+
+    _, serialized_rows = read_projection(enr_bundle)
+    serialized = [r for r in serialized_rows if isinstance(r, Utterance)]
+    assert [(u.text, u.start, u.end, u.timing_origin) for u in serialized] == [
+        ("First ", 1.25, 1.75, TimingOrigin.ALIGNED),
+        ("(laugh) ", 3.0, 3.5, TimingOrigin.CLOUD_SEGMENT),
+        ("I don't", 0.0, 8.0, TimingOrigin.CHUNK_ONLY),
+    ]
+    for fmt in ("srt", "vtt"):
+        out = root / f"enr.{fmt}"
+        with pytest.raises(UnrepresentableTimingError):
+            convert(enr_bundle, format=fmt, output=out)
+        assert not out.exists()
+    for fmt in ("md", "segments-jsonl"):
+        out = root / f"enr.{fmt}"
+        convert(enr_bundle, format=fmt, output=out)
+        assert verify_conversion(enr_bundle, out) == ()
+
+
+def test_direct_scribe_enrich_attributed_runs_update_speakers_and_keep_event(tmp_path, monkeypatch):
+    """Exact attributed multi-run enrich updates both lexical timings, keeps speakers and event, and verifies export."""
+    text = "First (laugh) Last"
+    payload = _response(
+        text,
+        _token("First", 1.0, 1.5, speaker="A"),
+        _token("(laugh)", 3.0, 3.5, kind="audio_event"),
+        _token("Last", 4.0, 4.5, speaker="B"),
+    )
+    units = [
+        {"word": "First", "start": 1.25, "end": 1.75, "matched": True, "reason": None},
+        {"word": "Last", "start": 4.25, "end": 4.75, "matched": True, "reason": None},
+    ]
+    root, _, enr_bundle, seen, src_primary, enr, primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, "enrich-attributed", payload, units, speakers="optional",
+    )
+    assert seen == [("en", "First Last")]
+    assert enr.status.processing is Processing.SUCCEEDED and enr.problems == ()
+    assert primary["text"] == text
+    assert primary["speaker_scope"] == "chunk-local"
+    assert [(u["text"], u["start"], u["end"], u["timing_origin"], u["speaker"]) for u in primary["utterances"]] == [
+        ("First ", 1.25, 1.75, "aligned", "chunk chunk-1 speaker A"),
+        ("(laugh) ", 3.0, 3.5, "cloud-segment", None),
+        ("Last", 4.25, 4.75, "aligned", "chunk chunk-1 speaker B"),
+    ]
+    src_first, src_event, src_last = src_primary["utterances"]
+    enr_first, enr_event, enr_last = primary["utterances"]
+    for enr_u, src_u, sid in ((enr_first, src_first, "A"), (enr_last, src_last, "B")):
+        assert enr_u["source_unit"]["source_utterance_id"] == src_u["id"]
+        assert enr_u["source_unit"]["speaker_scope"] == "chunk-local"
+        assert enr_u["source_unit"]["speaker_id"] == sid
+        assert enr_u["layers"]["timing"]["path"] != enr_u["layers"]["text"]["path"]
+    assert enr_event["id"] == src_event["id"]
+    assert enr_event["layers"]["timing"]["path"] == enr_event["layers"]["text"]["path"]
+    event, = primary["audio_events"]
+    assert (event["text"], event["start"], event["end"]) == ("(laugh)", 3.0, 3.5)
+    assert event["evidence"]["path"].startswith("records/")
+
+    _, serialized_rows = read_projection(enr_bundle)
+    serialized = [r for r in serialized_rows if isinstance(r, Utterance)]
+    assert [(u.text, u.start, u.end, u.timing_origin, u.speaker) for u in serialized] == [
+        ("First ", 1.25, 1.75, TimingOrigin.ALIGNED, "chunk chunk-1 speaker A"),
+        ("(laugh) ", 3.0, 3.5, TimingOrigin.CLOUD_SEGMENT, None),
+        ("Last", 4.25, 4.75, TimingOrigin.ALIGNED, "chunk chunk-1 speaker B"),
+    ]
+    for fmt, cues in (
+        ("srt", (
+            "00:00:01,250 --> 00:00:01,750\nchunk chunk-1 speaker A: First",
+            "00:00:03,000 --> 00:00:03,500\n(laugh)",
+            "00:00:04,250 --> 00:00:04,750\nchunk chunk-1 speaker B: Last",
+        )),
+        ("vtt", (
+            "00:00:01.250 --> 00:00:01.750\n<v chunk chunk-1 speaker A>First</v>",
+            "00:00:03.000 --> 00:00:03.500\n(laugh)",
+            "00:00:04.250 --> 00:00:04.750\n<v chunk chunk-1 speaker B>Last</v>",
+        )),
+    ):
+        out = root / f"enr.{fmt}"
+        descriptor = convert(enr_bundle, format=fmt, output=out)
+        assert verify_conversion(enr_bundle, out) == ()
+        body = out.read_text()
+        positions = [body.index(cue) for cue in cues]
+        assert positions == sorted(positions)
+        assert "chunk-only" not in descriptor.converter.options["timing_quality"]
+        provenance = unit_provenance(enr_bundle, descriptor)
+        assert provenance[enr_first["id"]]["source"]["source_utterance_id"] == src_first["id"]
+        assert provenance[enr_last["id"]]["source"]["source_utterance_id"] == src_last["id"]
+
+
+def test_direct_scribe_enrich_multiwindow_and_ordinary_route_controls(tmp_path, monkeypatch):
+    """Multi-window Scribe enrich keeps window/row order, boundary events, and speakers; ordinary enrich stays intact."""
+    # 1. Multi-window padded Scribe with boundary event owned once by chunk-2 and attributed speakers in both windows.
+    # Cores: chunk-1 [0, 8) input [0, 9]; chunk-2 [8, 15) input [7, 15].
+    chunk1 = _response(
+        "First Second (laugh)",
+        _token("First", 1.0, 1.5, speaker="A"),
+        _token("Second", 4.0, 4.5, speaker="B"),
+        _token("(laugh)", 8.25, 8.75, kind="audio_event"),
+    )
+    chunk2 = _response(
+        "(laugh) Third (clap) Last",
+        _token("(laugh)", 1.25, 1.75, kind="audio_event"),
+        _token("Third", 3.0, 3.5, speaker="C"),
+        _token("(clap)", 4.5, 5.0, kind="audio_event"),
+        _token("Last", 6.0, 6.5, speaker="D"),
+    )
+
+    def multi_aligner(text):
+        if text == "First Second ":
+            return [
+                {"word": "First", "start": 1.25, "end": 1.75, "matched": True},
+                {"word": "Second", "start": 4.25, "end": 4.75, "matched": True},
+            ]
+        assert text == "Third Last"
+        return [
+            {"word": "Third", "start": 3.25, "end": 3.75, "matched": True},
+            {"word": "Last", "start": 6.25, "end": 6.75, "matched": True},
+        ]
+
+    root, _, enr_bundle, seen, _, enr, primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, "enrich-multiwindow", [chunk1, chunk2], multi_aligner,
+        speakers="optional", duration=15, chunk_seconds=8,
+    )
+    assert enr.status.processing is Processing.SUCCEEDED and enr.problems == ()
+    assert seen == [("en", "First Second "), ("en", "Third Last")]
+    assert [(u["text"], round(u["start"], 6), round(u["end"], 6), u["timing_origin"], u["speaker"])
+            for u in primary["utterances"]] == [
+        ("First ", 1.25, 1.75, "aligned", "chunk chunk-1 speaker A"),
+        ("Second ", 4.25, 4.75, "aligned", "chunk chunk-1 speaker B"),
+        ("(laugh) ", 8.25, 8.75, "cloud-segment", None),
+        ("Third ", 10.25, 10.75, "aligned", "chunk chunk-2 speaker C"),
+        ("(clap) ", 11.5, 12.0, "cloud-segment", None),
+        ("Last", 13.25, 13.75, "aligned", "chunk chunk-2 speaker D"),
+    ]
+    assert [(e["text"], round(e["start"], 6), round(e["end"], 6), e["window"]) for e in primary["audio_events"]] == [
+        ("(laugh)", 8.25, 8.75, "chunk-2"),
+        ("(clap)", 11.5, 12.0, "chunk-2"),
+    ]
+    for fmt in ("srt", "vtt"):
+        out = root / f"multi.{fmt}"
+        convert(enr_bundle, format=fmt, output=out)
+        assert verify_conversion(enr_bundle, out) == ()
+
+    # 2. Multi-window where chunk-1 stays untouched (mixed native + event + chunk-only) while chunk-2 aligns:
+    # untouched chunk-1 must keep its exact source order instead of sorting its 0..8 run to the front.
+    untouched_chunk1 = _response(
+        "First (laugh) I don't",
+        _token("First", 1.0, 1.5),
+        _token("(laugh)", 3.0, 3.5, kind="audio_event"),
+        _token("I", 7.0, 7.5),
+        _token("don't", 4.0, 4.5),
+    )
+    aligned_chunk2 = _response("Next", _token("Next", 3.0, 3.5))
+
+    def partial_multi_aligner(text):
+        if text == "First I don't":
+            return [{"word": "mismatch", "start": 1.0, "end": 1.5, "matched": True}]
+        assert text == "Next"
+        return [{"word": "Next", "start": 3.25, "end": 3.75, "matched": True}]
+
+    _, _, partial_enr_bundle, _, _, partial_enr, partial_primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, "enrich-multiwindow-untouched", [untouched_chunk1, aligned_chunk2],
+        partial_multi_aligner, duration=15, chunk_seconds=8,
+    )
+    assert partial_enr.status.processing is Processing.SUCCEEDED
+    assert [(u["text"], round(u["start"], 6), round(u["end"], 6), u["timing_origin"])
+            for u in partial_primary["utterances"]] == [
+        ("First ", 1.0, 1.5, "cloud-word-derived"),
+        ("(laugh) ", 3.0, 3.5, "cloud-segment"),
+        ("I don't", 0.0, 8.0, "chunk-only"),
+        ("Next", 10.25, 10.75, "aligned"),
+    ]
+    with pytest.raises(UnrepresentableTimingError):
+        convert(partial_enr_bundle, format="srt", output=tmp_path / "enrich-multiwindow-untouched" / "out.srt")
+
+    # 3. Ordinary unstructured non-Scribe enrich positive control keeps whole-window alignment and verified export.
+    ord_root, _, ord_bundle, ord_seen, _, ord_enr, ord_primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, "enrich-ordinary", {"text": "Hello world"},
+        [
+            {"word": "Hello", "start": 1.0, "end": 1.5, "matched": True},
+            {"word": "world", "start": 2.0, "end": 2.5, "matched": True},
+        ],
+        route="openai:gpt-transcribe", credentials={"openai": True},
+    )
+    assert ord_enr.status.processing is Processing.SUCCEEDED and ord_enr.problems == ()
+    assert ord_seen == [("en", "Hello world")]
+    assert [(u["text"], u["start"], u["end"], u["timing_origin"]) for u in ord_primary["utterances"]] == [
+        ("Hello world", 1.0, 2.5, "aligned"),
+    ]
+    for fmt in ("srt", "vtt"):
+        out = ord_root / f"ord.{fmt}"
+        convert(ord_bundle, format=fmt, output=out)
+        assert verify_conversion(ord_bundle, out) == ()
