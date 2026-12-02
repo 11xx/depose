@@ -245,6 +245,9 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
         window = candidate_units.get(str(aligned.id), {}).get("window")
         if window in windows:
             by_window.setdefault(window, []).append(aligned)
+    for window in list(windows):
+        if window in structured and window not in by_window:
+            windows.discard(window)
     contributed, remap, flags, source_units = [], {}, [], dict(candidate_units)
     for window, window_candidates in by_window.items():
         originals = [u for u in source.utterances if original_units.get(str(u.id), {}).get("window") == window]
@@ -261,36 +264,28 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                     "alignment-text-mapping-unavailable: aligned units cannot establish source row correspondence",
                     refs) for u in originals)
                 continue
-            raw_by_pos = {raw_pos[str(r.id)]: r for r in raw_originals if str(r.id) in raw_pos}
             candidates_by_pos = {cand_pos[str(c.id)]: c for c in window_candidates}
-            for pos in sorted(candidates_by_pos):
-                aligned = candidates_by_pos[pos]
-                old = originals_by_pos.get(pos)
-                if aligned.timing_origin is TimingOrigin.ALIGNED:
-                    if old is not None:
-                        updated, unit = _apply_structured_alignment(
-                            old, aligned, original_units[str(old.id)], candidate_units[str(aligned.id)],
-                        )
-                        contributed.append(updated)
-                        remap[old.id] = [updated.id]
-                        remap[aligned.id] = [updated.id]
-                        source_units[str(updated.id)] = unit
-                    else:
-                        contributed.append(aligned)
-                elif old is not None:
-                    if (old.timing_origin is TimingOrigin.CHUNK_ONLY and aligned.text != old.text
-                            and aligned.text.endswith(old.text) and pos in raw_by_pos):
-                        replacement = raw_by_pos[pos]
-                        contributed.append(replacement)
-                        remap[old.id] = [replacement.id]
-                        raw_units[str(replacement.id)] = {
-                            **raw_units[str(replacement.id)], "source_utterance_id": str(old.id),
-                        }
-                    else:
-                        contributed.append(old)
-                        source_units[str(old.id)] = original_units[str(old.id)]
+            window_updates, window_contributed = False, []
+            for pos in sorted(originals_by_pos):
+                old = originals_by_pos[pos]
+                aligned = candidates_by_pos.get(pos)
+                if (aligned is not None and aligned.timing_origin is TimingOrigin.ALIGNED
+                        and aligned.text == old.text):
+                    updated, unit = _apply_structured_alignment(
+                        old, aligned, original_units[str(old.id)], candidate_units[str(aligned.id)],
+                    )
+                    window_contributed.append(updated)
+                    remap[old.id] = [updated.id]
+                    remap[aligned.id] = [updated.id]
+                    source_units[str(updated.id)] = unit
+                    window_updates = True
                 else:
-                    contributed.append(aligned)
+                    window_contributed.append(old)
+                    source_units[str(old.id)] = original_units[str(old.id)]
+            if window_updates:
+                contributed.extend(window_contributed)
+            else:
+                windows.discard(window)
             continue
         speakers = {u.speaker for u in originals}
         for aligned in window_candidates:
@@ -346,36 +341,47 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     combined = (*original, *restored, *contributed)
     units = {str(u.id): original_units.get(str(u.id), raw_units.get(str(u.id), source_units.get(str(u.id))))
              for u in combined}
-    plan_order = {chunk.id: index for index, chunk in enumerate(plan.chunks)} if plan is not None else None
-    window_seen, window_start = {}, {}
-    if plan_order is None:
-        for collection, mapping in (
-            (source.utterances, original_units),
-            (raw_source.utterances if raw_source else (), raw_units),
-            (candidate.utterances, candidate_units),
-        ):
-            for item in collection:
-                window = mapping.get(str(item.id), {}).get("window")
-                if window is not None and window not in window_seen:
-                    window_seen[window] = len(window_seen)
+    ordered_windows = (
+        set(structured)
+        | set(source.structured_windows)
+        | (set(raw_source.structured_windows) if raw_source else set())
+        | {unit["window"] for unit in units.values()
+           if unit and unit.get("verbatim_fragments") and unit.get("window")}
+    )
+    window_anchor, window_rank = {}, {}
+    if ordered_windows:
+        if plan is not None:
+            for index, chunk in enumerate(plan.chunks):
+                if chunk.id in ordered_windows:
+                    window_anchor[chunk.id] = (
+                        plan.clock.offset + chunk.core_start * plan.sample_rate * plan.clock.rate
+                    )
+                    window_rank[chunk.id] = index
+        else:
+            for collection, mapping in (
+                (source.utterances, original_units),
+                (raw_source.utterances if raw_source else (), raw_units),
+                (candidate.utterances, candidate_units),
+            ):
+                for item in collection:
+                    window = mapping.get(str(item.id), {}).get("window")
+                    if window in ordered_windows and window not in window_rank:
+                        window_rank[window] = len(window_rank)
+        planned_anchors = set(window_anchor)
         for item in combined:
             window = (units.get(str(item.id)) or {}).get("window")
-            if window is not None and item.start is not None:
-                previous = window_start.get(window)
+            if window in ordered_windows and window not in planned_anchors and item.start is not None:
+                previous = window_anchor.get(window)
                 if previous is None or item.start < previous:
-                    window_start[window] = item.start
+                    window_anchor[window] = item.start
 
     def _order_key(item):
+        if item.start is None:
+            return (True, 0, 0)
         window = (units.get(str(item.id)) or {}).get("window")
-        if plan_order is not None:
-            rank = (0, plan_order[window]) if window in plan_order else (1, item.start or 0)
-        elif window is not None and window in window_start:
-            rank = (0, window_start[window], window_seen.get(window, 0))
-        elif window is not None:
-            rank = (1, window_seen.get(window, 0), item.start or 0)
-        else:
-            rank = (2, item.start or 0, 0)
-        return item.start is None, rank
+        if window in ordered_windows:
+            return (False, window_anchor.get(window, item.start), window_rank.get(window, 0))
+        return (False, item.start, 0)
 
     utterances = tuple(sorted(combined, key=_order_key))
     boundaries = source.header.options.get("chunk_text_overlap")
@@ -557,9 +563,9 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             continue
         position = segment_counts.get(identifier, 0)
         segment_counts[identifier] = position + 1
-        if row.get("_source_partitioned"):
-            structured_windows.add(identifier)
         native = row["native"]
+        if row.get("_source_partitioned") or native.get("audio_event"):
+            structured_windows.add(identifier)
         offset = starts[identifier]
         native_words = native.get("words") or []
         words, observed = [], []

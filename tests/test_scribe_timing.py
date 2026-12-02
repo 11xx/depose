@@ -776,7 +776,8 @@ def test_direct_scribe_unbindable_single_run_preserves_verbatim_spacing_and_subt
 
 
 def _run_public_enrich_scribe(tmp_path, monkeypatch, name, payloads, aligner, *,
-                              speakers=None, duration=8, chunk_seconds=None, route=ROUTE, credentials=None):
+                              speakers=None, duration=8, chunk_seconds=None, route=ROUTE, credentials=None,
+                              timestamps="chunk", as_of=OBSERVED_ON):
     _register_example_scribe(monkeypatch)
 
     def forbidden(*args, **kwargs):
@@ -792,7 +793,7 @@ def _run_public_enrich_scribe(tmp_path, monkeypatch, name, payloads, aligner, *,
     call = {
         "source.location": str(source), "output.bundle_dir": str(bundle),
         "regions.mode": "off", "routing.model": route, "routing.zdr": False,
-        "features.timestamps": "chunk",
+        "features.timestamps": timestamps,
     }
     if speakers is not None:
         call["features.speakers"] = speakers
@@ -800,7 +801,7 @@ def _run_public_enrich_scribe(tmp_path, monkeypatch, name, payloads, aligner, *,
         call["audio.chunk_seconds"] = chunk_seconds
     request = resolve(call=call)
     creds = credentials if credentials is not None else {"elevenlabs": True}
-    policy = ProviderPolicy(request, as_of=OBSERVED_ON, credentials=creds, paths=LocalPaths())
+    policy = ProviderPolicy(request, as_of=as_of, credentials=creds, paths=LocalPaths())
     install(policy, root / "models", "cpu")
     seen = []
 
@@ -1078,3 +1079,349 @@ def test_direct_scribe_enrich_multiwindow_and_ordinary_route_controls(tmp_path, 
         out = ord_root / f"ord.{fmt}"
         convert(ord_bundle, format=fmt, output=out)
         assert verify_conversion(ord_bundle, out) == ()
+
+
+def test_direct_scribe_enrich_preserves_fully_omitted_padding_run_and_owned_control(tmp_path, monkeypatch):
+    """Structured enrich keeps an originally owned run when alignment projects all its words into padding."""
+    chunk1 = _response("Left", _token("Left", 2.0, 2.5))
+    chunk2 = _response(
+        "Echo (laugh) Echo",
+        _token("Echo", 1.15, 1.35, speaker="A"),
+        _token("(laugh)", 3.0, 3.5, kind="audio_event"),
+        _token("Echo", 5.0, 5.5, speaker="A"),
+    )
+
+    def omitted_aligner(text):
+        if text == "Left":
+            return [{"word": "Left", "start": 2.1, "end": 2.6, "matched": True}]
+        assert text == "Echo Echo"
+        return [
+            {"word": "Echo", "start": 0.3, "end": 0.5, "matched": True},
+            {"word": "Echo", "start": 5.25, "end": 5.75, "matched": True},
+        ]
+
+    root, src_bundle, enr_bundle, seen, src_primary, enr, primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, "enrich-padding-omitted", [chunk1, chunk2], omitted_aligner,
+        speakers="optional", duration=15, chunk_seconds=8,
+    )
+    assert seen == [("en", "Left"), ("en", "Echo Echo")]
+    assert enr.status.processing is Processing.SUCCEEDED and enr.problems == ()
+    assert src_primary["text"] == "Left Echo (laugh) Echo"
+    assert primary["text"] == "Left Echo (laugh) Echo"
+    assert [(u["text"], round(u["start"], 6), round(u["end"], 6), u["timing_origin"], u["speaker"])
+            for u in primary["utterances"]] == [
+        ("Left", 2.1, 2.6, "aligned", None),
+        ("Echo ", 8.15, 8.35, "cloud-word-derived", "chunk chunk-2 speaker A"),
+        ("(laugh) ", 10.0, 10.5, "cloud-segment", None),
+        ("Echo", 12.25, 12.75, "aligned", "chunk chunk-2 speaker A"),
+    ]
+    src_left, src_echo1, src_event, src_echo2 = src_primary["utterances"]
+    enr_left, enr_echo1, enr_event, enr_echo2 = primary["utterances"]
+    assert enr_left["source_unit"]["source_utterance_id"] == src_left["id"]
+    assert enr_echo1["id"] == src_echo1["id"]
+    assert enr_echo1["layers"]["timing"]["path"] == enr_echo1["layers"]["text"]["path"]
+    assert enr_event["id"] == src_event["id"]
+    assert enr_echo2["source_unit"]["source_utterance_id"] == src_echo2["id"]
+    assert enr_echo2["source_unit"]["source_utterance_id"] != src_echo1["id"]
+    assert enr_echo2["layers"]["timing"]["path"] != enr_echo2["layers"]["text"]["path"]
+    event, = primary["audio_events"]
+    assert (event["text"], event["start"], event["end"], event["window"]) == ("(laugh)", 10.0, 10.5, "chunk-2")
+    assert event["evidence"]["path"] == src_primary["audio_events"][0]["evidence"]["path"]
+
+    for fmt, expected_cues in (
+        ("srt", (
+            "00:00:02,100 --> 00:00:02,600\nLeft",
+            "00:00:08,150 --> 00:00:08,350\nchunk chunk-2 speaker A: Echo",
+            "00:00:10,000 --> 00:00:10,500\n(laugh)",
+            "00:00:12,250 --> 00:00:12,750\nchunk chunk-2 speaker A: Echo",
+        )),
+        ("vtt", (
+            "00:00:02.100 --> 00:00:02.600\nLeft",
+            "00:00:08.150 --> 00:00:08.350\n<v chunk chunk-2 speaker A>Echo</v>",
+            "00:00:10.000 --> 00:00:10.500\n(laugh)",
+            "00:00:12.250 --> 00:00:12.750\n<v chunk chunk-2 speaker A>Echo</v>",
+        )),
+    ):
+        for label, bundle in (("src", src_bundle), ("enr", enr_bundle)):
+            out = root / f"{label}.{fmt}"
+            descriptor = convert(bundle, format=fmt, output=out)
+            assert verify_conversion(bundle, out) == ()
+            if label == "enr":
+                body = out.read_text()
+                positions = [body.index(cue) for cue in expected_cues]
+                assert positions == sorted(positions)
+                assert descriptor.converter.options["timing_quality"] == [
+                    "aligned", "cloud-segment", "cloud-word-derived",
+                ]
+
+    # Same-text owned control: when the first aligned Echo lands in chunk-2 core, both align to distinct original IDs.
+    def owned_aligner(text):
+        if text == "Left":
+            return [{"word": "Left", "start": 2.1, "end": 2.6, "matched": True}]
+        return [
+            {"word": "Echo", "start": 1.35, "end": 1.55, "matched": True},
+            {"word": "Echo", "start": 5.25, "end": 5.75, "matched": True},
+        ]
+
+    owned_root, _, owned_bundle, _, owned_src, owned_enr, owned_primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, "enrich-padding-owned-control", [chunk1, chunk2], owned_aligner,
+        speakers="optional", duration=15, chunk_seconds=8,
+    )
+    assert owned_enr.status.processing is Processing.SUCCEEDED and owned_enr.problems == ()
+    assert owned_primary["text"] == "Left Echo (laugh) Echo"
+    assert [(u["text"], round(u["start"], 6), round(u["end"], 6), u["timing_origin"])
+            for u in owned_primary["utterances"]] == [
+        ("Left", 2.1, 2.6, "aligned"),
+        ("Echo ", 8.35, 8.55, "aligned"),
+        ("(laugh) ", 10.0, 10.5, "cloud-segment"),
+        ("Echo", 12.25, 12.75, "aligned"),
+    ]
+    assert owned_primary["utterances"][1]["source_unit"]["source_utterance_id"] == owned_src["utterances"][1]["id"]
+    assert owned_primary["utterances"][3]["source_unit"]["source_utterance_id"] == owned_src["utterances"][3]["id"]
+    for fmt in ("srt", "vtt"):
+        out = owned_root / f"owned.{fmt}"
+        descriptor = convert(owned_bundle, format=fmt, output=out)
+        assert verify_conversion(owned_bundle, out) == ()
+        assert descriptor.converter.options["timing_quality"] == ["aligned", "cloud-segment"]
+
+
+def test_direct_scribe_enrich_preserves_partially_clipped_run_and_avoids_padding_duplication(tmp_path, monkeypatch):
+    """Structured enrich retains full source text when aligned words are clipped and never duplicates padding rows."""
+    chunk1 = _response(
+        "Left Echo",
+        _token("Left", 2.0, 2.5, speaker="A"),
+        _token("Echo", 8.15, 8.35, speaker="B"),
+    )
+    chunk2 = _response(
+        "Echo more (laugh) Echo",
+        _token("Echo", 1.15, 1.35, speaker="A"),
+        _token("more", 2.0, 2.25, speaker="A"),
+        _token("(laugh)", 3.0, 3.5, kind="audio_event"),
+        _token("Echo", 5.0, 5.5, speaker="A"),
+    )
+
+    def clipped_aligner(text):
+        if text == "Left Echo":
+            # Shifts chunk-1's unowned right-padding Echo into chunk-1 core; must not duplicate chunk-2's Echo.
+            return [
+                {"word": "Left", "start": 2.1, "end": 2.6, "matched": True},
+                {"word": "Echo", "start": 7.3, "end": 7.5, "matched": True},
+            ]
+        assert text == "Echo more Echo"
+        return [
+            {"word": "Echo", "start": 0.3, "end": 0.5, "matched": True},
+            {"word": "more", "start": 2.1, "end": 2.35, "matched": True},
+            {"word": "Echo", "start": 5.25, "end": 5.75, "matched": True},
+        ]
+
+    root, src_bundle, enr_bundle, seen, src_primary, enr, primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, "enrich-padding-clipped", [chunk1, chunk2], clipped_aligner,
+        speakers="optional", duration=15, chunk_seconds=8,
+    )
+    assert seen == [("en", "Left Echo"), ("en", "Echo more Echo")]
+    assert enr.status.processing is Processing.SUCCEEDED and enr.problems == ()
+    assert src_primary["text"] == "Left Echo more (laugh) Echo"
+    assert primary["text"] == "Left Echo more (laugh) Echo"
+    assert [(u["text"], round(u["start"], 6), round(u["end"], 6), u["timing_origin"], u["speaker"])
+            for u in primary["utterances"]] == [
+        ("Left ", 2.1, 2.6, "aligned", "chunk chunk-1 speaker A"),
+        ("Echo more ", 8.15, 9.25, "cloud-word-derived", "chunk chunk-2 speaker A"),
+        ("(laugh) ", 10.0, 10.5, "cloud-segment", None),
+        ("Echo", 12.25, 12.75, "aligned", "chunk chunk-2 speaker A"),
+    ]
+    src_left, src_clipped, src_event, src_echo2 = src_primary["utterances"]
+    enr_left, enr_clipped, enr_event, enr_echo2 = primary["utterances"]
+    assert enr_left["source_unit"]["source_utterance_id"] == src_left["id"]
+    assert enr_clipped["id"] == src_clipped["id"]
+    assert enr_clipped["layers"]["timing"]["path"] == enr_clipped["layers"]["text"]["path"]
+    assert [(w["text"], round(w["start"], 6), round(w["end"], 6)) for w in enr_clipped["words"]] == [
+        ("Echo", 8.15, 8.35), ("more", 9.0, 9.25),
+    ]
+    assert enr_event["id"] == src_event["id"]
+    assert enr_echo2["source_unit"]["source_utterance_id"] == src_echo2["id"]
+    for fmt, expected_cues in (
+        ("srt", (
+            "00:00:02,100 --> 00:00:02,600\nchunk chunk-1 speaker A: Left",
+            "00:00:08,150 --> 00:00:09,250\nchunk chunk-2 speaker A: Echo more",
+            "00:00:10,000 --> 00:00:10,500\n(laugh)",
+            "00:00:12,250 --> 00:00:12,750\nchunk chunk-2 speaker A: Echo",
+        )),
+        ("vtt", (
+            "00:00:02.100 --> 00:00:02.600\n<v chunk chunk-1 speaker A>Left</v>",
+            "00:00:08.150 --> 00:00:09.250\n<v chunk chunk-2 speaker A>Echo more</v>",
+            "00:00:10.000 --> 00:00:10.500\n(laugh)",
+            "00:00:12.250 --> 00:00:12.750\n<v chunk chunk-2 speaker A>Echo</v>",
+        )),
+    ):
+        for label, bundle in (("src", src_bundle), ("enr", enr_bundle)):
+            out = root / f"{label}.{fmt}"
+            descriptor = convert(bundle, format=fmt, output=out)
+            assert verify_conversion(bundle, out) == ()
+            if label == "enr":
+                body = out.read_text()
+                positions = [body.index(cue) for cue in expected_cues]
+                assert positions == sorted(positions)
+                assert descriptor.converter.options["timing_quality"] == [
+                    "aligned", "cloud-segment", "cloud-word-derived",
+                ]
+
+    # When every aligned word in a structured window falls into padding (candidate emits no rows for that window),
+    # or a chunk-only fallback run falls into padding, retain the original utterances and fallback timing intact.
+    from depose.project import merge_timing
+    region = SpeechRegion(OpaqueId.mint(IdKind.RECORD), 0, 15, Classification.SPEECH,
+                          Selection.SELECTED, "synthetic", ())
+    speech_map = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), 15, P, (), (region,))
+    c0, c1 = PlanInterval("c0", region.id, 0, 8, 0, 9), PlanInterval("c1", region.id, 8, 15, 7, 15)
+    plan = ChunkPlan(OpaqueId.mint(IdKind.PLAN), speech_map.id, P, (), {}, EngineLimits(P),
+                     Sha256.of(b"all-padding"), RATE, 15 * RATE, SampleClock(0, .01), (c0, c1))
+    src_rows = (
+        {"record": "audio", "sample_rate": RATE},
+        {"record": "chunk-start", "chunk": {"id": c0.id}, "bounds": c0.worker_chunk(), "sample_start": 0, "sample_end": 900},
+        {"record": "segment", "chunk": {"id": c0.id}, "segment_index": 0,
+         "native": {"text": "Left", "verbatim_fragments": True, "word_timing_origin": "native-cloud-word",
+                    "words": [{"word": "Left", "text_fragment": "Left", "start": 2.0, "end": 2.5}]}},
+        {"record": "chunk-end", "chunk": {"id": c0.id}, "status": "complete"},
+        {"record": "chunk-start", "chunk": {"id": c1.id}, "bounds": c1.worker_chunk(), "sample_start": 700, "sample_end": 1500},
+        {"record": "segment", "chunk": {"id": c1.id}, "segment_index": 0,
+         "native": {"text": "Fallback", "verbatim_fragments": True, "words": []}},
+        {"record": "chunk-end", "chunk": {"id": c1.id}, "status": "complete"},
+    )
+    cand_rows = (
+        *src_rows[:2],
+        {"record": "segment", "chunk": {"id": c0.id}, "segment_index": 0, "_source_partitioned": True,
+         "native": {"text": "Left", "verbatim_fragments": True, "timing_origin": "aligned",
+                    "words": [{"word": "Left", "text_fragment": "Left", "start": 2.1, "end": 2.6}]}},
+        src_rows[3], src_rows[4],
+        {"record": "segment", "chunk": {"id": c1.id}, "segment_index": 0, "_source_partitioned": True,
+         "native": {"text": "Fallback", "verbatim_fragments": True, "timing_origin": "aligned",
+                    "words": [{"word": "Fallback", "text_fragment": "Fallback", "start": 0.3, "end": 0.5}]}},
+        src_rows[6],
+    )
+    job = OpaqueId.mint(IdKind.JOB)
+    src_proj = project(src_rows, plan, speech_map, job_id=job, references=())
+    cand_proj = project(cand_rows, plan, speech_map, job_id=job, references=(), text_ownership=False)
+    assert [u.text for u in cand_proj.utterances] == ["Left"]
+    merged = merge_timing(src_proj, cand_proj, aligned_windows=(c0.id, c1.id), raw_source=src_proj, plan=plan)
+    assert [(u.text, round(u.start, 6), round(u.end, 6), u.timing_origin) for u in merged.utterances] == [
+        ("Left", 2.1, 2.6, TimingOrigin.ALIGNED),
+        ("Fallback", 8.0, 15.0, TimingOrigin.CHUNK_ONLY),
+    ]
+    assert merged.utterances[1].id == src_proj.utterances[1].id
+
+
+def test_unstructured_overlapping_windows_enrich_chronologically_and_mixed_windows_preserve_structured_order(
+    tmp_path, monkeypatch,
+):
+    """Unstructured segment overlaps keep chronological subtitle order; mixed merges keep structured order."""
+    payloads = [
+        {"text": "Late", "segments": [{"text": "Late", "start": 7.8, "end": 8.2}]},
+        {"text": "Early", "segments": [{"text": "Early", "start": 0.3, "end": 1.5}]},
+        {"text": "Last", "segments": [{"text": "Last", "start": 2.0, "end": 2.5}]},
+    ]
+
+    def partial_aligner(text):
+        if text == "Last":
+            return [{"word": "Last", "start": 3.0, "end": 3.5, "matched": True}]
+        return [{"word": text, "start": None, "end": None, "matched": False}]
+
+    root, src_bundle, enr_bundle, seen, src_primary, enr, primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, "enrich-ordinary-overlap", payloads, partial_aligner,
+        duration=22, chunk_seconds=8, route="openai:example-timed", credentials={"openai": True},
+        timestamps="segment",
+    )
+    assert seen == [("en", "Late"), ("en", "Early"), ("en", "Last")]
+    assert enr.status.processing is Processing.SUCCEEDED and enr.problems == ()
+    for fmt in ("srt", "vtt"):
+        out = root / f"src.{fmt}"
+        with pytest.raises(UnrepresentableTimingError):
+            convert(src_bundle, format=fmt, output=out)
+        assert not out.exists()
+
+    assert [(u["text"], round(u["start"], 6), round(u["end"], 6), u["timing_origin"])
+            for u in primary["utterances"]] == [
+        ("Early", 7.3, 8.5, "engine"),
+        ("Late", 7.8, 8.2, "engine"),
+        ("Last", 18.0, 18.5, "aligned"),
+    ]
+    src_late, src_early, src_last = src_primary["utterances"]
+    enr_early, enr_late, enr_last = primary["utterances"]
+    assert enr_early["id"] == src_early["id"]
+    assert enr_late["id"] == src_late["id"]
+    assert enr_last["source_unit"]["source_utterance_ids"] == [src_last["id"]]
+    for fmt, cues in (
+        ("srt", (
+            "00:00:07,300 --> 00:00:08,500\nEarly",
+            "00:00:07,800 --> 00:00:08,200\nLate",
+            "00:00:18,000 --> 00:00:18,500\nLast",
+        )),
+        ("vtt", (
+            "00:00:07.300 --> 00:00:08.500\nEarly",
+            "00:00:07.800 --> 00:00:08.200\nLate",
+            "00:00:18.000 --> 00:00:18.500\nLast",
+        )),
+    ):
+        out = root / f"enr.{fmt}"
+        descriptor = convert(enr_bundle, format=fmt, output=out)
+        assert verify_conversion(enr_bundle, out) == ()
+        body = out.read_text()
+        positions = [body.index(cue) for cue in cues]
+        assert positions == sorted(positions)
+        assert descriptor.converter.options["timing_quality"] == ["aligned", "engine"]
+
+    # Mixed windows: unstructured overlapping windows sort chronologically while a structured window keeps row order.
+    from depose.project import merge_timing
+    region = SpeechRegion(OpaqueId.mint(IdKind.RECORD), 0, 22, Classification.SPEECH,
+                          Selection.SELECTED, "synthetic", ())
+    speech_map = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), 22, P, (), (region,))
+    chunks = (
+        PlanInterval("c0", region.id, 0, 8, 0, 9),
+        PlanInterval("c1", region.id, 8, 15, 7, 16),
+        PlanInterval("c2", region.id, 15, 22, 14, 22),
+    )
+    plan = ChunkPlan(OpaqueId.mint(IdKind.PLAN), speech_map.id, P, (), {}, EngineLimits(P),
+                     Sha256.of(b"mixed clock"), RATE, 22 * RATE, SampleClock(0, .01), chunks)
+    c0, c1, c2 = chunks
+    source_rows = (
+        {"record": "audio", "sample_rate": RATE},
+        {"record": "chunk-start", "chunk": {"id": c0.id}, "bounds": c0.worker_chunk(),
+         "sample_start": 0, "sample_end": 900},
+        {"record": "segment", "chunk": {"id": c0.id}, "segment_index": 0,
+         "native": {"text": "Late", "start": 7.8, "end": 8.2, "words": []}},
+        {"record": "chunk-end", "chunk": {"id": c0.id}, "status": "complete"},
+        {"record": "chunk-start", "chunk": {"id": c1.id}, "bounds": c1.worker_chunk(),
+         "sample_start": 700, "sample_end": 1600},
+        {"record": "segment", "chunk": {"id": c1.id}, "segment_index": 0,
+         "native": {"text": "Early", "start": 0.3, "end": 1.5, "words": []}},
+        {"record": "chunk-end", "chunk": {"id": c1.id}, "status": "complete"},
+        {"record": "chunk-start", "chunk": {"id": c2.id}, "bounds": c2.worker_chunk(),
+         "sample_start": 1400, "sample_end": 2200},
+        {"record": "segment", "chunk": {"id": c2.id}, "segment_index": 0,
+         "native": {"text": "First ", "verbatim_fragments": True, "word_timing_origin": "native-cloud-word",
+                    "words": [{"word": "First", "text_fragment": "First ", "start": 2.0, "end": 2.5}]}},
+        {"record": "segment", "chunk": {"id": c2.id}, "segment_index": 1,
+         "native": {"text": "(laugh) ", "verbatim_fragments": True, "audio_event": True,
+                    "start": 3.0, "end": 3.5, "segment_timing_origin": "cloud-segment", "words": []}},
+        {"record": "segment", "chunk": {"id": c2.id}, "segment_index": 2,
+         "native": {"text": "Fallback", "verbatim_fragments": True, "words": []}},
+        {"record": "chunk-end", "chunk": {"id": c2.id}, "status": "complete"},
+    )
+    cand_rows = (
+        *source_rows[:8],
+        {"record": "segment", "chunk": {"id": c2.id}, "segment_index": 0, "_source_partitioned": True,
+         "native": {"text": "First ", "verbatim_fragments": True, "timing_origin": "aligned",
+                    "words": [{"word": "First", "text_fragment": "First ", "start": 2.1, "end": 2.6}]}},
+        {**source_rows[9], "_source_partitioned": True},
+        {**source_rows[10], "_source_partitioned": True},
+        source_rows[11],
+    )
+    job = OpaqueId.mint(IdKind.JOB)
+    src_proj = project(source_rows, plan, speech_map, job_id=job, references=())
+    cand_proj = project(cand_rows, plan, speech_map, job_id=job, references=(), text_ownership=False)
+    merged = merge_timing(src_proj, cand_proj, aligned_windows=(c2.id,), raw_source=src_proj, plan=plan)
+    assert [(u.text, round(u.start, 6), round(u.end, 6), u.timing_origin) for u in merged.utterances] == [
+        ("Early", 7.3, 8.5, TimingOrigin.ENGINE),
+        ("Late", 7.8, 8.2, TimingOrigin.ENGINE),
+        ("First ", 16.1, 16.6, TimingOrigin.ALIGNED),
+        ("(laugh) ", 17.0, 17.5, TimingOrigin.CLOUD_SEGMENT),
+        ("Fallback", 15.0, 22.0, TimingOrigin.CHUNK_ONLY),
+    ]
