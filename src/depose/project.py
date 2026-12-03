@@ -7,7 +7,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 
 from .adapters.local import read_worker_output as read_worker_output
-from .chunk_overlap import RULE, own_chunk_text
+from .chunk_overlap import RULE, own_chunk_text, tokens as overlap_tokens
 from .attribution import label_key
 from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
                      OpaqueId, Producer, Reference, ReviewFlag, Selection, SpeechMap, SpeechRegion, RegionLabel,
@@ -57,6 +57,7 @@ class Projection:
     word_confidence: tuple[tuple[str, int, str, str, float], ...] = ()
     segment_positions: tuple[tuple[str, int], ...] = ()
     structured_windows: tuple[str, ...] = ()
+    window_ownership: tuple[tuple[str, tuple[tuple[tuple[tuple[str, bool], ...], str], ...]], ...] = ()
 
     @property
     def records(self):
@@ -228,6 +229,98 @@ def _apply_structured_alignment(original, aligned, original_unit, candidate_unit
     return updated, unit
 
 
+def _window_lineage_tokens(entries, *, verbatim, language):
+    sep = "" if verbatim else " "
+    parts, spans, cursor = [], [], 0
+    for seg_index, (pieces, joiner) in enumerate(entries):
+        if seg_index and sep:
+            parts.append(sep)
+            cursor += len(sep)
+        for piece_index, (piece, kept) in enumerate(pieces):
+            if piece_index and joiner:
+                parts.append(joiner)
+                cursor += len(joiner)
+            start = cursor
+            parts.append(piece)
+            cursor += len(piece)
+            spans.append((start, cursor, kept))
+    text = "".join(parts)
+    result, span_index = [], 0
+    for unit, tok_start, tok_end in overlap_tokens(text, language):
+        while span_index < len(spans) and spans[span_index][1] <= tok_start:
+            span_index += 1
+        kept = True
+        idx = span_index
+        while idx < len(spans) and spans[idx][0] < tok_end:
+            if not spans[idx][2]:
+                kept = False
+                break
+            idx += 1
+        result.append((unit, kept))
+    return result
+
+
+def _tail_matches_phrase(tokens, phrase, trailing):
+    end = len(tokens) - trailing
+    start = end - len(phrase)
+    if start < 0 or tokens[start:end] != phrase:
+        return None
+    return start, end
+
+
+def _owner_retains_overlap(boundary, *, left_source, left_raw, left_merged, in_windows,
+                           preserved_source_texts, candidate_entries, verbatim, language):
+    phrase = boundary.get("normalized_units")
+    if not phrase:
+        return False
+    trailing = boundary.get("left_trailing_units", 0)
+    if type(trailing) is not int or trailing < 0:
+        return False
+    if not in_windows:
+        return bool(left_merged)
+    if not left_merged:
+        return False
+    boundary_language = boundary.get("language") if "language" in boundary else language
+    sep = "" if verbatim else " "
+    source_tokens = [unit for unit, _, _ in overlap_tokens(sep.join(u.text for u in left_source), boundary_language)]
+    raw_tokens = [unit for unit, _, _ in overlap_tokens(sep.join(u.text for u in left_raw), boundary_language)]
+    references = [
+        (tokens, span) for tokens in (source_tokens, raw_tokens)
+        if (span := _tail_matches_phrase(tokens, phrase, trailing)) is not None
+    ]
+    if not references:
+        return False
+    if preserved_source_texts:
+        return _tail_matches_phrase(source_tokens, phrase, trailing) is not None
+    if candidate_entries:
+        lineage = _window_lineage_tokens(candidate_entries, verbatim=verbatim, language=boundary_language)
+        cand_tokens = [unit for unit, _ in lineage]
+        cand_kept = [kept for _, kept in lineage]
+        cand_span = _tail_matches_phrase(cand_tokens, phrase, trailing)
+        if cand_span is None:
+            return False
+        cand_start, cand_end = cand_span
+        if not all(cand_kept[cand_start:cand_end]):
+            return False
+        cand_prefix = "".join(cand_tokens[:cand_start])
+        cand_suffix = "".join(cand_tokens[cand_end:])
+        return any(
+            cand_prefix == "".join(ref_tokens[:ref_start]) and cand_suffix == "".join(ref_tokens[ref_end:])
+            for ref_tokens, (ref_start, ref_end) in references
+        )
+    merged_tokens = [unit for unit, _, _ in overlap_tokens(sep.join(u.text for u in left_merged), boundary_language)]
+    merged_span = _tail_matches_phrase(merged_tokens, phrase, trailing)
+    if merged_span is None:
+        return False
+    merged_start, merged_end = merged_span
+    merged_prefix = "".join(merged_tokens[:merged_start])
+    merged_suffix = "".join(merged_tokens[merged_end:])
+    return any(
+        merged_prefix == "".join(ref_tokens[:ref_start]) and merged_suffix == "".join(ref_tokens[ref_end:])
+        for ref_tokens, (ref_start, ref_end) in references
+    )
+
+
 def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(),
                  raw_source: Projection | None = None, plan: ChunkPlan | None = None,
                  language: str | None = None) -> Projection:
@@ -248,7 +341,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     for window in list(windows):
         if window in structured and window not in by_window:
             windows.discard(window)
-    contributed, remap, flags, source_units = [], {}, [], dict(candidate_units)
+    contributed, remap, flags, source_units, preserved_source_windows = [], {}, [], dict(candidate_units), set()
     for window, window_candidates in by_window.items():
         originals = [u for u in source.utterances if original_units.get(str(u.id), {}).get("window") == window]
         if window in structured and all(str(c.id) in cand_pos for c in window_candidates):
@@ -284,6 +377,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                     source_units[str(old.id)] = original_units[str(old.id)]
             if window_updates:
                 contributed.extend(window_contributed)
+                preserved_source_windows.add(window)
             else:
                 windows.discard(window)
             continue
@@ -300,6 +394,8 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                         aligned.references) for u in originals)
                     continue
                 contributed.extend(groups)
+                if len(window_candidates) == 1:
+                    preserved_source_windows.add(window)
                 remap[aligned.id] = [u.id for u in groups]
                 for old, new in zip(originals, groups):
                     remap[old.id] = [new.id]
@@ -317,6 +413,8 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     if not windows:
         return replace(source, flags=_dedupe_flags((*source.flags, *flags)),
                        header=replace(candidate.header, options=source.header.options))
+    contributed = tuple(u for u in contributed
+                        if source_units.get(str(u.id), raw_units.get(str(u.id), {})).get("window") in windows)
     restored_windows = {original_units[str(u.id)]["window"] for u in source.utterances
                         if u.timing_origin is TimingOrigin.CHUNK_ONLY}
     restored_windows -= {original_units[str(u.id)]["window"] for u in source.utterances
@@ -324,6 +422,59 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     restored_windows -= windows
     if raw_source is None:
         restored_windows.clear()
+    preserved_boundaries = {}
+    prior_boundaries = (source.header.options.get("chunk_text_overlap") or {}).get("boundaries") or ()
+    if restored_windows and prior_boundaries:
+        source_by_window, raw_by_window, contributed_by_window = {}, {}, {}
+        for item in source.utterances:
+            source_by_window.setdefault(original_units.get(str(item.id), {}).get("window"), []).append(item)
+        for item in raw_source.utterances:
+            raw_by_window.setdefault(raw_units.get(str(item.id), {}).get("window"), []).append(item)
+        for item in contributed:
+            window = source_units.get(str(item.id), raw_units.get(str(item.id), {})).get("window")
+            contributed_by_window.setdefault(window, []).append(item)
+        candidate_ownership = dict(candidate.window_ownership)
+        completed = set(raw_source.completed_windows)
+        for boundary in prior_boundaries:
+            if not boundary.get("merged"):
+                continue
+            left_id, right_id = boundary.get("left"), boundary.get("right")
+            if right_id not in restored_windows or boundary.get("owner") != left_id:
+                continue
+            if left_id in windows:
+                left_merged = contributed_by_window.get(left_id, ())
+            elif left_id in restored_windows:
+                left_merged = raw_by_window.get(left_id, ())
+            else:
+                left_merged = source_by_window.get(left_id, ())
+            right_raw = raw_by_window.get(right_id, ())
+            left_chunk_only = (
+                plan is not None and left_id in completed and bool(left_merged)
+                and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in left_merged)
+            )
+            right_chunk_only = (
+                plan is not None and right_id in completed and bool(right_raw)
+                and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in right_raw)
+            )
+            if left_chunk_only and right_chunk_only:
+                continue
+            left_source = source_by_window.get(left_id, ())
+            left_verbatim = any(
+                original_units.get(str(u.id), {}).get("verbatim_fragments") for u in left_source
+            )
+            if _owner_retains_overlap(
+                boundary,
+                left_source=left_source,
+                left_raw=raw_by_window.get(left_id, ()),
+                left_merged=left_merged,
+                in_windows=left_id in windows,
+                preserved_source_texts=left_id in preserved_source_windows,
+                candidate_entries=candidate_ownership.get(left_id, ()),
+                verbatim=left_verbatim,
+                language=language,
+            ):
+                restored_windows.discard(right_id)
+                preserved_boundaries[(left_id, right_id)] = dict(boundary)
     restored = tuple(u for u in raw_source.utterances
                      if raw_units[str(u.id)]["window"] in restored_windows) if raw_source else ()
     for window in restored_windows:
@@ -337,7 +488,6 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     original = tuple(u for u in source.utterances
                      if original_units.get(str(u.id), {}).get("window") not in restored_windows
                      if original_units.get(str(u.id), {}).get("window") not in windows)
-    contributed = tuple(u for u in contributed if source_units.get(str(u.id), raw_units.get(str(u.id), {})).get("window") in windows)
     combined = (*original, *restored, *contributed)
     units = {str(u.id): original_units.get(str(u.id), raw_units.get(str(u.id), source_units.get(str(u.id))))
              for u in combined}
@@ -388,6 +538,14 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     if raw_source is not None and plan is not None:
         utterances, units, boundaries = _owned_text(utterances, units, plan, raw_source.completed_windows, language,
                                                    empty_windows=set(raw_source.empty_windows) - windows)
+        if preserved_boundaries:
+            boundaries = {
+                **boundaries,
+                "boundaries": [
+                    preserved_boundaries.get((item["left"], item["right"]), item)
+                    for item in boundaries["boundaries"]
+                ],
+            }
     ids = {u.id for u in utterances}
     coverage_ids = {c.id for c in source.coverage}
     prior_flags, flags = flags, []
@@ -503,7 +661,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     starts, ends = {}, {}
     sample_rate = None
     utterances, flags, source_units, confidence = [], [], {}, []
-    segment_counts, segment_positions, structured_windows = {}, [], set()
+    segment_counts, segment_positions, structured_windows, window_ownership = {}, [], set(), {}
     by_chunk = {key: [] for key in chunks}
     attribution_cache = {}
     repeated_windows = {r["chunk"]["id"] for r in rows if r["record"] == "repetition-loop"}
@@ -568,15 +726,17 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             structured_windows.add(identifier)
         offset = starts[identifier]
         native_words = native.get("words") or []
-        words, observed = [], []
+        words, observed, segment_pieces = [], [], []
         fragments = [] if native.get("verbatim_fragments") else None
         word_origin = TimingOrigin(native.get("word_timing_origin",
             "aligned" if native.get("timing_origin") == "aligned" else "engine"))
         for word in native_words:
+            piece = word["text_fragment"] if fragments is not None else word["word"]
             if word.get("start") is None or word.get("end") is None:
                 words.append(TranscriptWord(word["word"], None, None, TimingOrigin.UNTIMED))
                 if fragments is not None:
                     fragments.append(word["text_fragment"])
+                segment_pieces.append((piece, True))
                 continue
             start, end = offset + word["start"], offset + word["end"]
             if chunk.owns_word(start, end):
@@ -586,6 +746,29 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                 words.append(TranscriptWord(word["word"], source(start), source(end), word_origin))
                 if fragments is not None:
                     fragments.append(word["text_fragment"])
+                segment_pieces.append((piece, True))
+            else:
+                segment_pieces.append((piece, False))
+        if native_words:
+            if all(kept for _, kept in segment_pieces):
+                window_ownership.setdefault(identifier, []).append((((native["text"], True),), ""))
+            else:
+                joiner = "" if fragments is not None else native.get("word_joiner", "")
+                if not joiner and fragments is None and len(segment_pieces) > 1:
+                    raw_joined = "".join(piece for piece, _ in segment_pieces)
+                    if overlap_tokens(raw_joined) != overlap_tokens(native["text"]):
+                        spaced = " ".join(piece for piece, _ in segment_pieces)
+                        if overlap_tokens(spaced) == overlap_tokens(native["text"]):
+                            joiner = " "
+                window_ownership.setdefault(identifier, []).append((tuple(segment_pieces), joiner))
+        else:
+            event_dropped = (
+                bool(native.get("audio_event"))
+                and native.get("start") is not None
+                and native.get("end") is not None
+                and not chunk.owns_word(offset + native["start"], offset + native["end"])
+            )
+            window_ownership.setdefault(identifier, []).append((((native["text"], not event_dropped),), ""))
         if native_words and not words:
             continue
         text = native["text"]
@@ -750,4 +933,5 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                             for (kind, label), (starts, ends) in sorted(conflicts.items())),
                       tuple(item for item in confidence if item[0] in owned_ids),
                       tuple(item for item in segment_positions if item[0] in owned_ids),
-                      tuple(sorted(structured_windows)))
+                      tuple(sorted(structured_windows)),
+                      tuple((window, tuple(entries)) for window, entries in window_ownership.items()))
