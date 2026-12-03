@@ -548,10 +548,19 @@ A sufficiently distinct real repetition at a boundary can still resemble
 shared context, so every decision remains auditable.
 
 Enrichment rebuilds chunk-only text from retained native rows before combining
-it with accepted word timing and recalculating boundary ownership across
-remaining chunk-only pairs. When a boundary has a recorded overlap cut and only
-one neighbor is timed, reconciliation assigns one owner per overlapped portion
-using the timed window's pre-filter word ownership for that exact occurrence:
+it with accepted word timing and evaluating boundary ownership across remaining
+chunk-only pairs. When a remaining chunk-only pair already has a recorded coarse
+cut, that cut is replayed once in its original decision language after
+validating the recorded offsets, phrase ownership, and remaining distinct
+surrounding text against any preceding or compatible neighboring cuts; unchanged
+chunk-only cues keep their prior text, intervals, identities, review flags, and
+suppliers rather than rediscovering matches under a different enrichment
+language. Compatible accepted prefix or suffix adjustments from a neighboring
+timed window remain in force alongside an adjacent recorded coarse cut whenever
+the recorded cut still retains distinct surrounding text. When a boundary has a
+recorded overlap cut and only one neighbor is timed, reconciliation assigns one
+owner per overlapped portion using the timed window's pre-filter word ownership
+for that exact occurrence:
 
 - When the left window is timed and the right window remains chunk-only, the
   right window omits the contiguous matched prefix that the left window keeps

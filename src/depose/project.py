@@ -494,7 +494,7 @@ def _utterance_signature(utterances):
 def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only_windows,
                                   source_by_window, raw_by_window, contributed_by_window,
                                   original_units, raw_units, preserved_source_windows,
-                                  candidate_ownership, declined_windows, language):
+                                  candidate_ownership, language):
     prior_by_pair = {
         (b["left"], b["right"]): b
         for b in prior_boundaries
@@ -535,9 +535,6 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
         if origin is None:
             continue
         origins[pair] = origin
-        # A declined contribution leaves the selected cut in force on the next pass.
-        if left.id in declined_windows or right.id in declined_windows:
-            preserved_chunk_only.update(chunk_only_windows.intersection(pair))
         left_chunk_only = left.id in chunk_only_windows
         right_chunk_only = right.id in chunk_only_windows
         if left_chunk_only and right_chunk_only:
@@ -671,7 +668,10 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
             prior_prefix = origin.get("right_prefix_characters")
             if type(prior_prefix) is int:
                 _, _, right_text = _raw_text(right.id)
-                if prior_prefix >= suffix_cuts[right.id] or not right_text[prior_prefix:suffix_cuts[right.id]].strip():
+                boundary_language = origin.get("language") if "language" in origin else language
+                remaining = right_text[prior_prefix:suffix_cuts[right.id]]
+                if (prior_prefix >= suffix_cuts[right.id] or not remaining.strip()
+                        or not overlap_tokens(remaining, boundary_language)):
                     _reject_or_preserve(right.id)
         if left.id in prefix_cuts:
             _, _, left_text = _raw_text(left.id)
@@ -705,7 +705,10 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
             if left.id in preserved_chunk_only or right.id in preserved_chunk_only:
                 prior = prior_by_pair.get(pair)
                 if prior is not None and (
-                    pair in origins or (left.id in chunk_only_windows and right.id in chunk_only_windows)
+                    pair in origins or (
+                        left.id in chunk_only_windows and right.id in chunk_only_windows
+                        and left.id not in prefix_cuts and right.id not in suffix_cuts
+                    )
                 ):
                     preserved_boundaries[pair] = (
                         prior if (pair not in origins or "source_overlap" in prior)
@@ -829,12 +832,16 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
         if u.timing_origin is not TimingOrigin.CHUNK_ONLY
     }
     prior_boundaries = (source.header.options.get("chunk_text_overlap") or {}).get("boundaries") or ()
+    prior_by_pair = {
+        (b["left"], b["right"]): b
+        for b in prior_boundaries
+        if isinstance(b, dict) and "left" in b and "right" in b
+    }
     prefix_cuts, suffix_cuts, reconciled_boundaries, boundary_origins = {}, {}, {}, {}
     preserved_chunk_only, preserved_boundaries = set(), {}
     if raw_source is not None and plan is not None and prior_boundaries:
         candidate_ownership = dict(candidate.window_ownership)
         completed = set(raw_source.completed_windows)
-        declined_windows = set()
         while True:
             contributed_by_window = {}
             for item in contributed:
@@ -859,13 +866,11 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                     raw_units=raw_units,
                     preserved_source_windows=preserved_source_windows,
                     candidate_ownership=candidate_ownership,
-                    declined_windows=declined_windows,
                     language=language,
                 )
             )
             if not unsafe_windows:
                 break
-            declined_windows.update(unsafe_windows)
             windows -= unsafe_windows
             preserved_source_windows -= unsafe_windows
             contributed = tuple(u for u in contributed
@@ -945,7 +950,8 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     if raw_source is not None and plan is not None:
         utterances, units, boundaries = _owned_text(utterances, units, plan, raw_source.completed_windows, language,
                                                    empty_windows=set(raw_source.empty_windows) - windows,
-                                                   excluded_windows=preserved_chunk_only)
+                                                   excluded_windows=preserved_chunk_only,
+                                                   prior_boundaries=prior_by_pair)
         if reconciled_boundaries or boundary_origins or preserved_boundaries:
             merged_boundaries = []
             for item in boundaries["boundaries"]:
@@ -954,7 +960,8 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                     merged_boundaries.append(preserved_boundaries[pair])
                 elif pair in reconciled_boundaries:
                     merged_boundaries.append(reconciled_boundaries[pair])
-                elif pair in boundary_origins and "source_overlap" not in item:
+                elif (pair in boundary_origins and "source_overlap" not in item
+                        and _original_overlap(item) != boundary_origins[pair]):
                     merged_boundaries.append({**item, "source_overlap": boundary_origins[pair]})
                 else:
                     merged_boundaries.append(item)
@@ -1079,7 +1086,8 @@ def _text_reviews(utterances, units, policy, repeated_windows=()):
     return flags
 
 
-def _owned_text(utterances, units, plan, completed, language, *, empty_windows=(), excluded_windows=()):
+def _owned_text(utterances, units, plan, completed, language, *, empty_windows=(), excluded_windows=(),
+                prior_boundaries=None):
     by_chunk = {chunk.id: [] for chunk in plan.chunks}
     for utterance in utterances:
         by_chunk[units[str(utterance.id)]["window"]].append(utterance)
@@ -1089,7 +1097,7 @@ def _owned_text(utterances, units, plan, completed, language, *, empty_windows=(
              and identifier not in excluded_windows
              and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in items)
              else None for identifier, items in by_chunk.items()}
-    cuts, boundaries = own_chunk_text(plan.chunks, texts, language=language)
+    cuts, boundaries = own_chunk_text(plan.chunks, texts, language=language, prior_boundaries=prior_boundaries)
     owned = []
     for utterance in utterances:
         identifier = units[str(utterance.id)]["window"]

@@ -86,11 +86,77 @@ def _repetitive(phrase, tail, head, cjk):
     return False
 
 
-def own_chunk_text(chunks, texts, *, language=None):
+def _replay_recorded_cut(left, right, a, b, shared, prior, fallback_language):
+    if (not isinstance(prior, dict) or prior.get("merged") is not True
+            or prior.get("reason") != "bounded-local-alignment"
+            or prior.get("owner") != left.id
+            or prior.get("left") not in (None, left.id)
+            or prior.get("right") not in (None, right.id)
+            or prior.get("retained_left_units") is not None):
+        return None
+    if "shared_input_seconds" in prior and prior["shared_input_seconds"] != shared:
+        return None
+    phrase = prior.get("normalized_units")
+    if not isinstance(phrase, (list, tuple)) or not phrase or not all(isinstance(u, str) and u for u in phrase):
+        return None
+    phrase = list(phrase)
+    trailing = prior.get("left_trailing_units", 0)
+    leading = prior.get("right_leading_units", 0)
+    cut = prior.get("right_prefix_characters")
+    removed = prior.get("removed_right_prefix")
+    if (type(trailing) is not int or trailing < 0
+            or type(leading) is not int or leading < 0
+            or type(cut) is not int or not (0 < cut < len(b))
+            or not isinstance(removed, str) or len(removed) != cut
+            or not b.startswith(removed) or not b[cut:].strip()):
+        return None
+    boundary_language = prior["language"] if "language" in prior else fallback_language
+    tail, head = tokens(a, boundary_language), tokens(b, boundary_language)
+    matched = len(phrase)
+    left_end = len(tail) - trailing
+    left_start = left_end - matched
+    right_end = leading + matched
+    if (left_start <= 0 or right_end >= len(head)
+            or [t[0] for t in tail[left_start:left_end]] != phrase
+            or [t[0] for t in head[leading:right_end]] != phrase
+            or head[right_end][1] != cut):
+        return None
+    left_tail = a[tail[left_start][1]:]
+    if "left_tail" in prior and left_tail != prior["left_tail"]:
+        return None
+    cjk = any(_cjk(char) for unit, _, _ in (*tail[-48:], *head[:48]) for char in unit)
+    limit = min(64 if cjk else 32, math.floor(shared * (16 if cjk else 8)))
+    if not limit or matched + trailing > limit or right_end > limit:
+        return None
+    density = (len(tail) / (left.input_end - left.input_start)
+               + len(head) / (right.input_end - right.input_start)) / 2
+    expected = shared * min(16 if cjk else 8, density)
+    required = max(4 if cjk else 3, math.ceil(.55 * expected))
+    tail_window, head_window = tail[-limit:], head[:limit]
+    decision = dict(prior)
+    decision.update(
+        left=left.id, right=right.id, rule=RULE, shared_input_seconds=shared,
+        merged=True, reason="bounded-local-alignment", owner=left.id,
+        language=boundary_language,
+        unit_kind="cjk-character" if cjk else "word", max_units=limit,
+        expected_shared_units=expected, required_units=required, threshold_fraction=.55,
+        left_window=a[tail_window[0][1]:] if tail_window else "",
+        right_window=b[:head_window[-1][2]] if head_window else "",
+        matched_units=matched, left_trailing_units=trailing, right_leading_units=leading,
+        normalized_units=phrase, left_tail=left_tail,
+        removed_right_prefix=removed, right_prefix_characters=cut,
+    )
+    return cut, decision
+
+
+def own_chunk_text(chunks, texts, *, language=None, prior_boundaries=None):
     """Return prefix character cuts and a decision for every adjacent core.
 
     A null text excludes a chunk whose output is missing, incomplete or timed.
     Cuts refer to the supplied strings; those strings remain untouched.
+    When ``prior_boundaries`` supplies a proven coarse cut for an eligible pair,
+    that cut is replayed in its original decision language if its offsets,
+    recorded phrase ownership, and surrounding text remain valid.
     """
     cuts, decisions = {}, []
     for left, right in zip(chunks, chunks[1:]):
@@ -111,6 +177,16 @@ def own_chunk_text(chunks, texts, *, language=None):
         a = a[cuts.get(left.id, 0):]
         if not a.strip() or not b.strip():
             decision["reason"] = "empty-output"
+            continue
+        replayed = _replay_recorded_cut(
+            left, right, a, b, shared,
+            prior_boundaries.get((left.id, right.id)) if prior_boundaries else None,
+            language,
+        )
+        if replayed is not None:
+            cut, replayed_decision = replayed
+            cuts[right.id] = cut
+            decisions[-1] = replayed_decision
             continue
         tail, head = tokens(a, language), tokens(b, language)
         cjk = any(_cjk(char) for unit, _, _ in (*tail[-48:], *head[:48]) for char in unit)

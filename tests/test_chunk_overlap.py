@@ -248,3 +248,54 @@ def test_overlap_evidence_retains_the_exact_boundary_and_reason(shared, left, ri
         assert decision["removed_right_prefix"] == removed
         assert decision["owner"] == "a" and decision["merged"]
         assert decision["left_tail"] == removed.rstrip()
+
+
+def test_own_chunk_text_replays_recorded_cuts_and_validates_scope():
+    a, b = chunks()
+    b.input_end = 121
+    c = SimpleNamespace(id="c", core_start=120, core_end=180, input_start=119, input_end=180)
+    t_a = "7 examples seven eight trees"
+    t_b = "seven eight trees middle alpha beta gamma delta"
+    t_c = "alpha beta gamma delta final words"
+    orig_cuts, orig_decisions = own_chunk_text([a, b, c], {"a": t_a, "b": t_b, "c": t_c}, language=None)
+    assert orig_cuts == {"b": len("seven eight trees "), "c": len("alpha beta gamma delta ")}
+    prior_map = {(d["left"], d["right"]): d for d in orig_decisions}
+
+    # Replaying under language="en" preserves the original language=None cut that English number normalization rejects.
+    fresh_cuts, fresh_decisions = own_chunk_text([a, b, c], {"a": t_a, "b": t_b, "c": t_c}, language="en")
+    assert "b" not in fresh_cuts and fresh_decisions[0]["reason"] == "common-short-phrase"
+    replayed_cuts, replayed_decisions = own_chunk_text(
+        [a, b, c], {"a": t_a, "b": t_b, "c": t_c}, language="en", prior_boundaries=prior_map,
+    )
+    assert replayed_cuts == orig_cuts
+    assert replayed_decisions == orig_decisions
+
+    # Compatible suffix truncation on b still replays (a, b) and refreshes right_window to the current text.
+    short_b = "seven eight trees middle alpha"
+    short_cuts, short_decisions = own_chunk_text(
+        [a, b], {"a": t_a, "b": short_b}, language="en", prior_boundaries=prior_map,
+    )
+    assert short_cuts == {"b": len("seven eight trees ")}
+    assert short_decisions[0]["language"] is None and short_decisions[0]["right_window"] == short_b
+
+    # Replay refuses punctuation-only remainders, stripped surrounding left context, mismatched tails, and partial records.
+    punct_cuts, punct_decisions = own_chunk_text(
+        [a, b], {"a": t_a, "b": "seven eight trees ..."}, language="en", prior_boundaries=prior_map,
+    )
+    assert punct_cuts == {} and not punct_decisions[0]["merged"]
+    no_left_context, _ = own_chunk_text(
+        [a, b], {"a": "seven eight trees", "b": t_b}, language="en", prior_boundaries=prior_map,
+    )
+    assert no_left_context == {}
+    partial_prior = {**orig_decisions[0], "retained_left_units": 2}
+    partial_cuts, partial_decisions = own_chunk_text(
+        [a, b], {"a": t_a, "b": t_b}, language="en", prior_boundaries={("a", "b"): partial_prior},
+    )
+    assert partial_cuts == {} and partial_decisions[0]["reason"] == "common-short-phrase"
+
+    # Headerless (no prior_boundaries) discovers first cuts normally.
+    head_cuts, head_decisions = own_chunk_text(
+        [a, b], {"a": "Example telling you what it thinks", "b": "telling you what it thinks next example"},
+        language="en", prior_boundaries={},
+    )
+    assert head_cuts == {"b": len("telling you what it thinks ")} and head_decisions[0]["merged"]

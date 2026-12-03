@@ -13,7 +13,7 @@ from depose.cloud import HTTPResponse
 from depose.convert import UnrepresentableTimingError, convert, read_projection, unit_provenance, verify_conversion
 from depose.domain import (
     ChunkPlan, Classification, EngineLimits, EvidenceRecord, IdKind, OpaqueId, PlanInterval,
-    Producer, Processing, SampleClock, Selection, Sha256, SpeechMap, SpeechRegion, Status,
+    Producer, Processing, ReviewFlag, SampleClock, Selection, Sha256, SpeechMap, SpeechRegion, Status,
     TimingOrigin, Utterance,
 )
 from depose.evidence import EvidenceWriter, read_bytes, verify_bundle
@@ -2133,6 +2133,218 @@ def test_overlap_ownership_handles_repeated_words_chains_trailing_units_and_stru
         (u.text, u.id, u.timing_origin) for u in prior_partial.utterances
     ]
 
+    # 9. Compatible neighboring prefix/suffix cuts coexist with a recorded coarse cut across language shifts;
+    # declining an unproven left rewrite does not reject a compatible right alignment, and punctuation-only
+    # remainders decline the conflicting alignment.
+    plan_adj, map_adj, (a0, a1, a2, a3) = make_plan(
+        [(0, 8, 0, 9), (8, 15, 7, 16), (15, 22, 14, 23), (22, 29, 21, 29)], 29, "adj-coarse-replay",
+    )
+    at0 = "7 examples seven eight trees"
+    at1 = "seven eight trees middle alpha beta gamma delta"
+    at2 = "alpha beta gamma delta final example"
+    at3 = "Final line"
+    rows_adj = (
+        {"record": "audio", "sample_rate": RATE},
+        *chunk_rows(a0, {"native": {"text": at0, "words": [], "word_joiner": " "}}),
+        *chunk_rows(a1, {"native": {"text": at1, "words": [], "word_joiner": " "}}),
+        *chunk_rows(a2, {"native": {"text": at2, "words": [], "word_joiner": " "}}),
+        *chunk_rows(a3, {"native": {"text": at3, "words": [], "word_joiner": " "}}),
+    )
+    src_adj = project(rows_adj, plan_adj, map_adj, job_id=job, references=())
+    raw_adj = project(rows_adj, plan_adj, map_adj, job_id=job, references=(), text_ownership=False)
+    assert [u.text for u in src_adj.utterances] == [at0, "middle alpha beta gamma delta", "final example", at3]
+    a0_bad = [
+        {"word": "seven" if i == 0 else w, "start": 6.0 + i * 0.2 if i < 3 else 8.1 + (i - 3) * 0.2,
+         "end": 6.1 + i * 0.2 if i < 3 else 8.2 + (i - 3) * 0.2}
+        for i, w in enumerate(at0.split())
+    ]
+    a2_good = [
+        {"word": w, "start": 0.1 + i * 0.2 if i < 2 else 1.2 + (i - 2) * 0.3,
+         "end": 0.2 + i * 0.2 if i < 2 else 1.4 + (i - 2) * 0.3}
+        for i, w in enumerate(at2.split())
+    ]
+    cand_adj = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(a0, {"native": {"text": at0, "words": a0_bad, "timing_origin": "aligned", "word_joiner": " "}}),
+         *chunk_rows(a1, {"native": {"text": at1, "words": [], "word_joiner": " "}}),
+         *chunk_rows(a2, {"native": {"text": at2, "words": a2_good, "timing_origin": "aligned", "word_joiner": " "}}),
+         *chunk_rows(a3, {"native": {"text": at3, "words": [], "word_joiner": " "}})),
+        plan_adj, map_adj, job_id=job, references=(), language="en", text_ownership=False,
+    )
+    merged_adj = merge_timing(src_adj, cand_adj, aligned_windows=(a0.id, a2.id), raw_source=raw_adj, plan=plan_adj, language="en")
+    assert [(u.text, u.timing_origin) for u in merged_adj.utterances] == [
+        (at0, TimingOrigin.CHUNK_ONLY),
+        ("middle alpha beta", TimingOrigin.CHUNK_ONLY),
+        ("gamma delta final example", TimingOrigin.ALIGNED),
+        (at3, TimingOrigin.CHUNK_ONLY),
+    ]
+    assert merged_adj.utterances[0].id == src_adj.utterances[0].id
+    b_adj = merged_adj.header.options["chunk_text_overlap"]["boundaries"]
+    assert b_adj[0]["merged"] and b_adj[0]["language"] is None
+    assert b_adj[0]["right_window"] == "seven eight trees middle alpha beta"
+    assert b_adj[1]["reason"] == "partial-timed-overlap" and b_adj[1]["owner"] == a2.id
+    assert b_adj[2]["reason"] == "missing-incomplete-or-timed-output" and "right_window" not in b_adj[2]
+
+    # Successive enrichment aligning the 4th window keeps windows 0..2 IDs and active decisions intact.
+    a3_words = [{"word": w, "start": 2.0 + i * 0.3, "end": 2.1 + i * 0.3} for i, w in enumerate(at3.split())]
+    cand_adj2 = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(a0, {"native": {"text": at0, "words": [], "word_joiner": " "}}),
+         *chunk_rows(a1, {"native": {"text": at1, "words": [], "word_joiner": " "}}),
+         *chunk_rows(a2, {"native": {"text": at2, "words": [], "word_joiner": " "}}),
+         *chunk_rows(a3, {"native": {"text": at3, "words": a3_words, "timing_origin": "aligned", "word_joiner": " "}})),
+        plan_adj, map_adj, job_id=job, references=(), language="en", text_ownership=False,
+    )
+    merged_adj2 = merge_timing(merged_adj, cand_adj2, aligned_windows=(a3.id,), raw_source=raw_adj, plan=plan_adj, language="en")
+    assert [(u.text, u.id, u.timing_origin) for u in merged_adj2.utterances[:3]] == [
+        (u.text, u.id, u.timing_origin) for u in merged_adj.utterances[:3]
+    ]
+    assert merged_adj2.utterances[3].timing_origin is TimingOrigin.ALIGNED
+    assert merged_adj2.header.options["chunk_text_overlap"]["boundaries"][:2] == b_adj[:2]
+
+    # Left compatible prefix adjustment adjacent to a language=None coarse cut preserves the right cut and ID.
+    plan_lp, map_lp, (lp0, lp1, lp2) = make_plan([(0, 8, 0, 9), (8, 15, 7, 16), (15, 22, 14, 22)], 22, "left-prefix-adj")
+    lpt0 = "Zero alpha beta gamma delta"
+    lpt1 = "alpha beta gamma delta middle seven eight trees"
+    lpt2 = "seven eight trees final words"
+    rows_lp = (
+        {"record": "audio", "sample_rate": RATE},
+        *chunk_rows(lp0, {"native": {"text": lpt0, "words": [], "word_joiner": " "}}),
+        *chunk_rows(lp1, {"native": {"text": lpt1, "words": [], "word_joiner": " "}}),
+        *chunk_rows(lp2, {"native": {"text": lpt2, "words": [], "word_joiner": " "}}),
+    )
+    src_lp = project(rows_lp, plan_lp, map_lp, job_id=job, references=())
+    raw_lp = project(rows_lp, plan_lp, map_lp, job_id=job, references=(), text_ownership=False)
+    lp0_partial = [
+        {"word": w, "start": 5.0 + i * 0.4 if i < 3 else 8.1 + (i - 3) * 0.3,
+         "end": 5.2 + i * 0.4 if i < 3 else 8.3 + (i - 3) * 0.3}
+        for i, w in enumerate(lpt0.split())
+    ]
+    cand_lp = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(lp0, {"native": {"text": lpt0, "words": lp0_partial, "timing_origin": "aligned", "word_joiner": " "}}),
+         *chunk_rows(lp1, {"native": {"text": lpt1, "words": [], "word_joiner": " "}}),
+         *chunk_rows(lp2, {"native": {"text": lpt2, "words": [], "word_joiner": " "}})),
+        plan_lp, map_lp, job_id=job, references=(), language="en", text_ownership=False,
+    )
+    merged_lp = merge_timing(src_lp, cand_lp, aligned_windows=(lp0.id,), raw_source=raw_lp, plan=plan_lp, language="en")
+    assert [(u.text, u.timing_origin) for u in merged_lp.utterances] == [
+        ("Zero alpha beta", TimingOrigin.ALIGNED),
+        ("gamma delta middle seven eight trees", TimingOrigin.CHUNK_ONLY),
+        ("final words", TimingOrigin.CHUNK_ONLY),
+    ]
+    assert merged_lp.utterances[2].id == src_lp.utterances[2].id
+    assert merged_lp.header.options["chunk_text_overlap"]["boundaries"][1]["language"] is None
+    assert merged_lp.header.options["chunk_text_overlap"]["boundaries"][1]["left_window"] == "gamma delta middle seven eight trees"
+
+    # Punctuation-only remainder between a coarse prefix cut and a right suffix cut declines the conflicting alignment.
+    plan_px, map_px, (px0, px1, px2) = make_plan([(0, 8, 0, 9), (8, 15, 7, 16), (15, 22, 14, 22)], 22, "punct-collision")
+    pxt0 = "7 examples seven eight trees"
+    pxt1 = "seven eight trees , alpha beta gamma delta"
+    pxt2 = "alpha beta gamma delta final example"
+    rows_px = (
+        {"record": "audio", "sample_rate": RATE},
+        *chunk_rows(px0, {"native": {"text": pxt0, "words": [], "word_joiner": " "}}),
+        *chunk_rows(px1, {"native": {"text": pxt1, "words": [], "word_joiner": " "}}),
+        *chunk_rows(px2, {"native": {"text": pxt2, "words": [], "word_joiner": " "}}),
+    )
+    src_px_base = project(rows_px, plan_px, map_px, job_id=job, references=())
+    raw_px = project(rows_px, plan_px, map_px, job_id=job, references=(), text_ownership=False)
+    px_bounds = list(src_px_base.header.options["chunk_text_overlap"]["boundaries"])
+    px_bounds[0] = {**px_bounds[0], "right_prefix_characters": 18, "removed_right_prefix": "seven eight trees "}
+    px_bounds[1] = {
+        "left": px1.id, "right": px2.id, "rule": px_bounds[1]["rule"], "shared_input_seconds": 2.0,
+        "merged": True, "reason": "bounded-local-alignment", "owner": px1.id, "language": None,
+        "normalized_units": ["alpha", "beta", "gamma", "delta"],
+        "left_trailing_units": 0, "right_leading_units": 0,
+        "left_tail": "alpha beta gamma delta", "removed_right_prefix": "alpha beta gamma delta ",
+        "right_prefix_characters": 23,
+    }
+    src_px = dc_replace(
+        src_px_base,
+        header=dc_replace(src_px_base.header, options={
+            **src_px_base.header.options,
+            "chunk_text_overlap": {**src_px_base.header.options["chunk_text_overlap"], "boundaries": px_bounds},
+        }),
+    )
+    px2_all = [{"word": w, "start": 1.2 + i * 0.2, "end": 1.3 + i * 0.2} for i, w in enumerate(pxt2.split())]
+    cand_px = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(px0, {"native": {"text": pxt0, "words": [], "word_joiner": " "}}),
+         *chunk_rows(px1, {"native": {"text": pxt1, "words": [], "word_joiner": " "}}),
+         *chunk_rows(px2, {"native": {"text": pxt2, "words": px2_all, "timing_origin": "aligned", "word_joiner": " "}})),
+        plan_px, map_px, job_id=job, references=(), language="en", text_ownership=False,
+    )
+    merged_px = merge_timing(src_px, cand_px, aligned_windows=(px2.id,), raw_source=raw_px, plan=plan_px, language="en")
+    assert [(u.text, u.id, u.timing_origin) for u in merged_px.utterances] == [
+        (u.text, u.id, u.timing_origin) for u in src_px.utterances
+    ]
+
+    # 10. Multi-segment coarse window with native flags on dropped and kept segments keeps exact IDs and zero orphan flags.
+    plan_ms, map_ms, (ms0, ms1, ms2) = make_plan([(0, 8, 0, 9), (8, 15, 7, 16), (15, 22, 14, 22)], 22, "multiseg-flags")
+    rows_ms = (
+        {"record": "audio", "sample_rate": RATE},
+        *chunk_rows(ms0, {"native": {"text": "7 examples ", "verbatim_fragments": True, "words": []}},
+                    {"native": {"text": "seven eight trees", "verbatim_fragments": True, "words": []}}),
+        *chunk_rows(ms1, {"native": {"text": "seven eight trees ", "verbatim_fragments": True, "words": [],
+                                     "no_speech_prob": 0.9, "avg_logprob": -2.0}},
+                    {"native": {"text": "next example", "verbatim_fragments": True, "words": [],
+                                "no_speech_prob": 0.9, "avg_logprob": -2.0}}),
+        *chunk_rows(ms2, {"native": {"text": "Final line", "verbatim_fragments": True, "words": []}}),
+    )
+    src_ms = project(rows_ms, plan_ms, map_ms, job_id=job, references=())
+    raw_ms = project(rows_ms, plan_ms, map_ms, job_id=job, references=(), text_ownership=False)
+    assert [u.text for u in src_ms.utterances] == ["7 examples ", "seven eight trees", "next example", "Final line"]
+    cand_ms = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(ms0, {"native": {"text": "7 examples ", "verbatim_fragments": True, "words": []}},
+                     {"native": {"text": "seven eight trees", "verbatim_fragments": True, "words": []}}),
+         *chunk_rows(ms1, {"native": {"text": "seven eight trees ", "verbatim_fragments": True, "words": []}},
+                     {"native": {"text": "next example", "verbatim_fragments": True, "words": []}}),
+         *chunk_rows(ms2, {"_source_partitioned": True,
+                           "native": {"text": "Final line", "verbatim_fragments": True, "timing_origin": "aligned",
+                                      "words": [{"word": "Final", "text_fragment": "Final ", "start": 2.0, "end": 2.1},
+                                                {"word": "line", "text_fragment": "line", "start": 2.3, "end": 2.4}]}})),
+        plan_ms, map_ms, job_id=job, references=(), language="en", text_ownership=False,
+    )
+    merged_ms = merge_timing(src_ms, cand_ms, aligned_windows=(ms2.id,), raw_source=raw_ms, plan=plan_ms, language="en")
+    assert [u.text for u in merged_ms.utterances] == ["7 examples ", "seven eight trees", "next example", "Final line"]
+    assert [u.id for u in merged_ms.utterances[:3]] == [u.id for u in src_ms.utterances[:3]]
+    ms_ids = {u.id for u in merged_ms.utterances}
+    ms_utt_flags = [fl for fl in merged_ms.flags if fl.utterance_id is not None]
+    assert all(fl.utterance_id in ms_ids for fl in ms_utt_flags)
+    assert [(fl.utterance_id, fl.reason) for fl in ms_utt_flags] == [
+        (src_ms.utterances[2].id, "no-speech-low-logprob: both configured thresholds exceeded"),
+    ]
+
+    # 11. Genuine repeated speech keeps both copies while headerless historical projections discover first cuts.
+    plan_rh, map_rh, (rh0, rh1, rh2) = make_plan([(0, 8, 0, 9), (8, 15, 7, 16), (15, 22, 14, 22)], 22, "repeat-hist")
+    rht0 = "Example alpha beta gamma delta"
+    rht1 = "alpha beta gamma delta alpha beta gamma delta next example"
+    rht2 = "Final line"
+    rows_rh = (
+        {"record": "audio", "sample_rate": RATE},
+        *chunk_rows(rh0, {"native": {"text": rht0, "words": [], "word_joiner": " "}}),
+        *chunk_rows(rh1, {"native": {"text": rht1, "words": [], "word_joiner": " "}}),
+        *chunk_rows(rh2, {"native": {"text": rht2, "words": [], "word_joiner": " "}}),
+    )
+    src_rh = project(rows_rh, plan_rh, map_rh, job_id=job, references=())
+    raw_rh = project(rows_rh, plan_rh, map_rh, job_id=job, references=(), text_ownership=False)
+    assert not src_rh.header.options["chunk_text_overlap"]["boundaries"][0]["merged"]
+    cand_rh = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(rh0, {"native": {"text": rht0, "words": [], "word_joiner": " "}}),
+         *chunk_rows(rh1, {"native": {"text": rht1, "words": [], "word_joiner": " "}}),
+         *chunk_rows(rh2, {"native": {"text": rht2, "timing_origin": "aligned", "word_joiner": " ",
+                                      "words": [{"word": "Final", "start": 2.0, "end": 2.1},
+                                                {"word": "line", "start": 2.3, "end": 2.4}]}})),
+        plan_rh, map_rh, job_id=job, references=(), language="en", text_ownership=False,
+    )
+    merged_rh = merge_timing(src_rh, cand_rh, aligned_windows=(rh2.id,), raw_source=raw_rh, plan=plan_rh, language="en")
+    assert [u.text for u in merged_rh.utterances] == [rht0, rht1, rht2]
+    assert merged_rh.header.options["chunk_text_overlap"]["boundaries"][0]["reason"] == "repeated-phrase"
+    assert merged_rh.header.options["chunk_text_overlap"]["boundaries"][1]["reason"] == "missing-incomplete-or-timed-output"
+
 
 @pytest.mark.landing_cases("left-normalized", "right-normalized")
 @pytest.mark.parametrize("mode", [
@@ -2219,3 +2431,307 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
         assert body.count(overlap) == 1
         assert all(body.split().count(word) == 1 for word in overlap.split())
         assert "seven examples" not in body and "two examples" not in body
+
+
+@pytest.mark.landing_cases("scribe-left", "openai-connected-successive")
+@pytest.mark.parametrize("mode", [
+    "scribe-left",
+    "scribe-right",
+    "scribe-unmatched",
+    "openai-unmatched",
+    "scribe-chain",
+    "openai-connected-successive",
+    "scribe-multiseg-repeat",
+    "openai-historical",
+])
+def test_public_enrich_replays_recorded_coarse_cuts_across_routes_and_neighbors(tmp_path, monkeypatch, mode):
+    """Public Scribe/OpenAI enrich replays proven coarse cuts across early rejections, unmatched pairs, chains,
+    compatible connected timing, multi-segment/repeated speech, historical projections, and successive enrichments."""
+    from dataclasses import replace as dc_replace
+    import depose.surface as surface
+
+    phrase = "seven eight trees"
+    second_phrase = "alpha beta gamma delta"
+    direct = mode.startswith("scribe-")
+    route = ROUTE if direct else "openai:gpt-transcribe"
+    credentials = {"elevenlabs": True} if direct else {"openai": True}
+
+    def units(text, starts, replacement=None):
+        words = text.split()
+        if replacement is not None:
+            words[replacement[0]] = replacement[1]
+        return [
+            {"word": w, "start": s, "end": (s + 0.1 if s is not None else None), "matched": s is not None}
+            for w, s in zip(words, starts, strict=True)
+        ]
+
+    def supplier_kind(bundle, ref):
+        record = json.loads(read_bytes(bundle / ref["path"]))
+        return record.get("data", {}).get("kind") or record.get("kind") or record.get("type")
+
+    def check_exports_and_flags(bundle, label, primary, expected_text, expected_quality):
+        header, rows = read_projection(bundle)
+        utts = tuple(row for row in rows if isinstance(row, Utterance))
+        flags = tuple(row for row in rows if isinstance(row, ReviewFlag))
+        utt_ids = {u.id for u in utts}
+        cov_ids = {row.id for row in rows if getattr(row, "kind", None) == "coverage"}
+        assert all(fl.utterance_id in utt_ids for fl in flags if fl.utterance_id is not None)
+        assert all(fl.coverage_id in cov_ids for fl in flags if fl.coverage_id is not None)
+        assert [str(u.id) for u in utts] == [u["id"] for u in primary["utterances"]]
+        assert projection_text(header, utts) == expected_text
+        for fmt in ("srt", "vtt"):
+            out = root / f"{label}.{fmt}"
+            descriptor = convert(bundle, format=fmt, output=out)
+            assert verify_conversion(bundle, out) == ()
+            assert descriptor.converter.options["timing_quality"] == expected_quality
+            body = out.read_text()
+            blocks = [block.splitlines() for block in body.strip().split("\n\n") if " --> " in block]
+            expected_lines = [
+                (f"<v {u['speaker']}>{u['text'].strip()}</v>" if fmt == "vtt" else f"{u['speaker']}: {u['text'].strip()}")
+                if u.get("speaker") else u["text"].strip()
+                for u in primary["utterances"]
+            ]
+            assert [block[2] for block in blocks] == expected_lines
+            if fmt == "vtt":
+                assert [block[0] for block in blocks] == [u["id"] for u in primary["utterances"]]
+        return header
+
+    if mode == "openai-historical":
+        texts = [
+            "7 examples telling you what it thinks",
+            "telling you what it thinks next example",
+            "Final line",
+        ]
+        orig_project = surface.project
+
+        def historical_project(*args, **kwargs):
+            proj = orig_project(*args, **kwargs, text_ownership=False)
+            opts = {k: v for k, v in proj.header.options.items() if k not in ("chunk_text_overlap", "source_units")}
+            return dc_replace(proj, header=dc_replace(proj.header, options=opts))
+
+        monkeypatch.setattr(surface, "project", historical_project)
+        root = tmp_path / mode
+        root.mkdir()
+        (root / "models").mkdir()
+        src_media = root / "synthetic.webm"
+        src_media.write_bytes(b"example fake input")
+        src_bundle = root / "bundle"
+        request = resolve(call={
+            "source.location": str(src_media), "output.bundle_dir": str(src_bundle),
+            "regions.mode": "off", "routing.model": route, "routing.zdr": False,
+            "features.timestamps": "chunk", "audio.chunk_seconds": 8,
+        })
+        policy = ProviderPolicy(request, as_of=OBSERVED_ON, credentials=credentials, paths=LocalPaths())
+        align_root, _ = fake_model(root / "models", "qwen3-align")
+        import_model(align_root, paths=policy.paths, name="qwen3-align")
+        install_runtime("cpu", paths=policy.paths, engine="qwen3-align", installer=fake_installer)
+
+        class HistoricalAlignBackend:
+            def infer(self, audio, language, text):
+                us = units(text, [2.0, 2.3]) if text == "Final line" else units(text, [None] * len(text.split()))
+                return {"text": text, "raw": us, "units": us}
+
+        def fake_worker(request_path, output_path, **options):
+            assets = verify_model(options["model_digest"], paths=policy.paths)
+            cache = root / "align-cache"
+            cache.mkdir(exist_ok=True)
+            return transformer_worker.run_worker(
+                request_path, output_path, engine="qwen3-align", device="cpu", compute_type="float32",
+                model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"], hub_cache=cache,
+            )
+
+        monkeypatch.setattr(transformer_worker, "load_backend", lambda *args: HistoricalAlignBackend())
+        responses = iter([{"text": t} for t in texts])
+        with JobStore(root / "jobs") as store:
+            src_out = provide(request, store=store, policy=policy, runner=TransportTools(duration=23),
+                              worker=fake_worker,
+                              http_transport=lambda wire: HTTPResponse(200, json.dumps(next(responses)).encode()))
+            assert src_out.status.processing is Processing.SUCCEEDED
+            assert verify_bundle(src_bundle) == ()
+            src_header, _ = read_projection(src_bundle)
+            assert "chunk_text_overlap" not in src_header.options
+            monkeypatch.setattr(surface, "project", orig_project)
+            src_before = tree(src_bundle)
+            enr_out = enrich(src_out.job_id, align=True, language="en", profile="cpu", store=store,
+                             policy=policy, runner=TransportTools(duration=23), worker=fake_worker)
+            assert tree(src_bundle) == src_before
+        assert enr_out.status.processing is Processing.SUCCEEDED and enr_out.problems == ()
+        enr_bundle = Path(enr_out.data["bundle_dir"])
+        assert verify_bundle(enr_bundle) == ()
+        enr_doc = view(enr_bundle)
+        enr_primary = next(r for r in enr_doc["readings"] if r["id"] == enr_doc["primary_reading_id"])
+        enr_header = check_exports_and_flags(
+            enr_bundle, mode, enr_primary,
+            "7 examples telling you what it thinks next example Final line", ["aligned", "chunk-only"],
+        )
+        assert [u["text"] for u in enr_primary["utterances"]] == [
+            "7 examples telling you what it thinks", "next example", "Final line",
+        ]
+        bounds = enr_header.options["chunk_text_overlap"]["boundaries"]
+        assert bounds[0]["merged"] and bounds[0]["language"] == "en"
+        assert bounds[1]["reason"] == "missing-incomplete-or-timed-output"
+        assert supplier_kind(enr_bundle, enr_primary["utterances"][2]["layers"]["timing"]) == "align"
+        return
+
+    phase = {"step": 1}
+    if mode == "openai-connected-successive":
+        a = f"7 examples {phrase}"
+        b = f"{phrase} middle {second_phrase}"
+        c = f"{second_phrase} third example"
+        d = "Final line"
+        payloads = [{"text": t} for t in (a, b, c, d)]
+        duration = 31
+
+        def aligner(text):
+            if phase["step"] == 1:
+                if text == a:
+                    return units(text, [6.0, 6.2, 6.4, 8.12, 8.42], (0, "seven"))
+                if text == c:
+                    return units(text, [0.1, 0.3, 1.2, 1.5, 2.0, 2.3])
+                return units(text, [None] * len(text.split()))
+            if text == d:
+                return units(text, [2.0, 2.3])
+            return units(text, [None] * len(text.split()))
+    elif mode == "scribe-multiseg-repeat":
+        a = f"7 examples {phrase}"
+        b = f"{phrase} next {second_phrase}"
+        c = f"{second_phrase} {second_phrase} end"
+        d = "Final line"
+        b_payload = _response(
+            b,
+            _token("seven", 2.0, 2.5, speaker="speaker_0"), _token(" ", kind="spacing"),
+            _token("eight", 1.0, 1.5, speaker="speaker_0"), _token(" ", kind="spacing"),
+            _token("trees", 1.6, 1.9, speaker="speaker_0"), _token(" ", kind="spacing"),
+            _token("next", 4.0, 4.5, speaker="speaker_1"), _token(" ", kind="spacing"),
+            _token("alpha", 3.0, 3.5, speaker="speaker_1"), _token(" ", kind="spacing"),
+            _token("beta", 3.6, 3.9, speaker="speaker_1"), _token(" ", kind="spacing"),
+            _token("gamma", 4.1, 4.4, speaker="speaker_1"), _token(" ", kind="spacing"),
+            _token("delta", 4.5, 4.8, speaker="speaker_1"),
+        )
+        payloads = [{"text": a}, b_payload, {"text": c}, {"text": d}]
+        duration = 31
+
+        def aligner(text):
+            if text == a:
+                return units(text, [6.0, 6.2, 6.4, 8.12, 8.42], (0, "seven"))
+            if text == d:
+                return units(text, [2.0, 2.3])
+            return units(text, [None] * len(text.split()))
+    else:
+        chain = mode == "scribe-chain"
+        clipped = mode == "openai-unmatched"
+        a = f"7 examples {phrase}"
+        b = phrase + (" 2 examples" if mode == "scribe-right" else " next example")
+        if chain:
+            b += f" {second_phrase}"
+        ending = "Outside final line" if clipped else "Final line"
+        texts = [a, b, *([f"{second_phrase} middle example"] if chain else []), ending]
+        payloads = [{"text": t} for t in texts]
+        duration = len(texts) * 8 - 1
+
+        def aligner(text):
+            if text == ending:
+                return units(text, [0.1, 2.0, 2.3] if clipped else [2.0, 2.3])
+            if text == a and mode in ("scribe-left", "scribe-chain"):
+                return units(text, [6.0, 6.2, 6.4, 8.12, 8.42], (0, "seven"))
+            if text == b and mode == "scribe-right":
+                return units(text, [0.1, 0.3, 1.1, 1.5, 1.8], (3, "two"))
+            return units(text, [None] * len(text.split()))
+
+    root, src_bundle, enr_bundle, _, src_primary, enr, primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, f"replay-{mode}", payloads, aligner,
+        duration=duration, chunk_seconds=8, route=route, credentials=credentials,
+        **({"speakers": "optional"} if mode == "scribe-multiseg-repeat" else {}),
+    )
+    assert enr.status.processing is Processing.SUCCEEDED and enr.problems == ()
+    src_header, src_rows = read_projection(src_bundle)
+    src_utts = tuple(row for row in src_rows if isinstance(row, Utterance))
+    src_text = projection_text(src_header, src_utts)
+
+    if mode == "openai-connected-successive":
+        enr_header = check_exports_and_flags(enr_bundle, f"{mode}-1", primary, src_text, ["aligned", "chunk-only"])
+        assert [u["text"] for u in primary["utterances"]] == [
+            a, "middle alpha beta", "gamma delta third example", "Final line",
+        ]
+        assert primary["utterances"][0]["id"] == src_primary["utterances"][0]["id"]
+        assert primary["utterances"][0]["layers"]["text"] == src_primary["utterances"][0]["layers"]["text"]
+        assert primary["utterances"][0]["layers"]["timing"] == src_primary["utterances"][0]["layers"]["timing"]
+        assert primary["utterances"][2]["timing_origin"] == "aligned"
+        assert supplier_kind(enr_bundle, primary["utterances"][2]["layers"]["timing"]) == "align"
+        b1 = enr_header.options["chunk_text_overlap"]["boundaries"]
+        assert b1[0]["merged"] and b1[0]["language"] is None
+        assert b1[0]["right_window"] == f"{phrase} middle alpha beta"
+        assert b1[1]["reason"] == "partial-timed-overlap" and b1[1]["owner"] == "chunk-3"
+        assert b1[2]["reason"] == "missing-incomplete-or-timed-output" and "right_window" not in b1[2]
+
+        # Successive enrichment aligning the 4th window preserves cues 0..2, IDs, suppliers, and boundaries 0..1.
+        phase["step"] = 2
+        policy = ProviderPolicy(resolve(), as_of=OBSERVED_ON, credentials=credentials, paths=LocalPaths())
+
+        def fake_worker(request_path, output_path, **options):
+            assets = verify_model(options["model_digest"], paths=policy.paths)
+            return transformer_worker.run_worker(
+                request_path, output_path, engine="qwen3-align", device="cpu", compute_type="float32",
+                model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"],
+                hub_cache=root / "align-cache",
+            )
+
+        enr1_before = tree(enr_bundle)
+        with JobStore(root / "jobs-step2") as store:
+            step2_dir = root / "bundle-step2"
+            out2 = enrich(
+                enr_bundle, align=True, language="en", profile="cpu", store=store, policy=policy,
+                runner=TransportTools(duration=duration), worker=fake_worker, bundle_dir=step2_dir,
+            )
+        assert tree(enr_bundle) == enr1_before
+        assert out2.status.processing is Processing.SUCCEEDED and out2.problems == ()
+        assert verify_bundle(step2_dir) == ()
+        doc2 = view(step2_dir)
+        primary2 = next(r for r in doc2["readings"] if r["id"] == doc2["primary_reading_id"])
+        header2 = check_exports_and_flags(step2_dir, f"{mode}-2", primary2, src_text, ["aligned", "chunk-only"])
+        for idx in (0, 1, 2):
+            u1, u2 = primary["utterances"][idx], primary2["utterances"][idx]
+            assert (u2["id"], u2["text"], round(u2["start"], 6), round(u2["end"], 6), u2["timing_origin"]) == (
+                u1["id"], u1["text"], round(u1["start"], 6), round(u1["end"], 6), u1["timing_origin"],
+            )
+            assert u2["layers"]["text"] == u1["layers"]["text"]
+            assert u2["layers"]["timing"] == u1["layers"]["timing"]
+        assert primary2["utterances"][3]["timing_origin"] == "aligned"
+        assert supplier_kind(step2_dir, primary2["utterances"][3]["layers"]["timing"]) == "align"
+        assert header2.options["chunk_text_overlap"]["boundaries"][:2] == b1[:2]
+        assert header2.options["chunk_text_overlap"]["boundaries"][2]["reason"] == "missing-incomplete-or-timed-output"
+        return
+
+    expected_reading = src_text.replace("Outside final line", "final line") if mode == "openai-unmatched" else src_text
+    enr_header = check_exports_and_flags(enr_bundle, mode, primary, expected_reading, ["aligned", "chunk-only"])
+    assert expected_reading.count(phrase) == 1
+    if mode == "scribe-multiseg-repeat":
+        assert expected_reading.count(second_phrase) == 3
+        assert primary["utterances"][1]["speaker"] == "chunk chunk-2 speaker speaker_1"
+    preserve_count = len(src_primary["utterances"]) - 1
+    exact_id_count = 2 if mode == "scribe-multiseg-repeat" else preserve_count
+    for idx in range(preserve_count):
+        src_u, enr_u = src_primary["utterances"][idx], primary["utterances"][idx]
+        if idx < exact_id_count:
+            assert enr_u["id"] == src_u["id"]
+        else:
+            assert enr_u["source_unit"]["source_utterance_ids"] == [src_u["id"]]
+        assert enr_u["text"] == src_u["text"]
+        assert (round(enr_u["start"], 6), round(enr_u["end"], 6)) == (round(src_u["start"], 6), round(src_u["end"], 6))
+        assert enr_u["timing_origin"] == "chunk-only"
+        for layer in ("text", "timing"):
+            assert enr_u["layers"][layer] == src_u["layers"][layer]
+    src_bounds = src_header.options["chunk_text_overlap"]["boundaries"]
+    enr_bounds = enr_header.options["chunk_text_overlap"]["boundaries"]
+    assert enr_bounds[0] == src_bounds[0] and enr_bounds[0]["language"] is None
+    if mode == "scribe-chain":
+        assert enr_bounds[1] == src_bounds[1] and enr_bounds[1]["merged"]
+    if mode == "scribe-multiseg-repeat":
+        assert not enr_bounds[1]["merged"] and enr_bounds[1]["reason"] == "repeated-phrase"
+    assert enr_bounds[-1]["reason"] == "missing-incomplete-or-timed-output"
+    assert "right_window" not in enr_bounds[-1]
+    last = primary["utterances"][-1]
+    assert last["timing_origin"] == "aligned"
+    assert last["layers"]["text"] == src_primary["utterances"][-1]["layers"]["text"]
+    assert last["layers"]["timing"] != src_primary["utterances"][-1]["layers"]["timing"]
+    assert supplier_kind(enr_bundle, last["layers"]["timing"]) == "align"
