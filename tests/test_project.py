@@ -1325,3 +1325,349 @@ def test_repetition_detects_only_complete_phrases_within_configured_width():
     assert not _loop(["alpha"], options)
     assert not _loop(["alpha", "beta", "alpha", "beta"], options)
     assert _loop(["alpha", "beta", "alpha", "beta"], replace(options, repetition_max_words=2))
+
+
+def test_merge_timing_preserves_unchanged_rows_and_exact_parentage_in_partly_changed_windows():
+    from depose.project import merge_timing
+
+    def align_words(text, starts):
+        return [{"word": w, "start": s, "end": s + 0.1} for w, s in zip(text.split(), starts, strict=True)]
+
+    def disk_reload(proj):
+        """Drop transient in-memory segment_positions to match a bundle loaded from disk."""
+        return replace(proj, segment_positions=())
+
+    # 1. Mixed-rows partial cut: changed sibling cites only its own predecessor; untouched sibling keeps UID, unit, and flags.
+    plan, speech_map = fixture([Classification.SPEECH, Classification.SPEECH])
+    a, b = plan.chunks
+    left = "An example telling you what it thinks"
+    r0_text = "telling you what it thinks middle."
+    r1_text = "Please subscribe."
+    rows = [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), segment(b, r0_text, start=None, end=None, no_speech_prob=0.9, avg_logprob=-2.0),
+        segment(b, r1_text, start=None, end=None, no_speech_prob=0.9, avg_logprob=-2.0), end(b),
+    ]
+    src = disk_reload(projection(plan, speech_map, rows))
+    raw = projection(plan, speech_map, rows, text_ownership=False)
+    assert [u.text for u in src.utterances] == [left, "middle.", r1_text]
+    orig_mid, orig_sub = src.utterances[1], src.utterances[2]
+    cand = projection(plan, speech_map, [
+        start(a), segment(a, left, words=align_words(left, [0.2, 0.4, 0.6, 0.8, 1.0, 2.2, 2.4]),
+                          timing_origin="aligned", word_joiner=" "), end(a),
+        *rows[3:],
+    ], text_ownership=False)
+    merged = merge_timing(src, cand, aligned_windows=(a.id,), raw_source=raw, plan=plan)
+    assert [u.text for u in merged.utterances] == ["An example telling you what", "it thinks middle.", r1_text]
+    enr_mid, enr_sub = merged.utterances[1], merged.utterances[2]
+    assert enr_mid.id != orig_mid.id
+    assert enr_sub.id == orig_sub.id
+    units = merged.header.options["source_units"]
+    assert units[str(enr_mid.id)]["source_utterance_ids"] == [str(orig_mid.id)]
+    assert units[str(enr_sub.id)] == src.header.options["source_units"][str(orig_sub.id)]
+    assert "source_utterance_ids" not in units[str(enr_sub.id)]
+    utt_ids = {u.id for u in merged.utterances}
+    assert all(f.utterance_id in utt_ids for f in merged.flags if f.utterance_id is not None)
+    assert [f.utterance_id for f in merged.flags if f.reason.startswith("marker-phrase:")] == [orig_sub.id]
+    assert {f.utterance_id for f in merged.flags if f.reason.startswith("no-speech-low-logprob:")} == {enr_mid.id, orig_sub.id}
+
+    # Historical source_units without segment_index key preserves historical metadata verbatim.
+    hist_units = {str(u.id): {"window": src.header.options["source_units"][str(u.id)]["window"]} for u in src.utterances}
+    hist_src = replace(src, header=replace(src.header, options={**src.header.options, "source_units": hist_units}))
+    hist_merged = merge_timing(hist_src, cand, aligned_windows=(a.id,), raw_source=raw, plan=plan)
+    assert hist_merged.utterances[2].id == orig_sub.id
+    assert hist_merged.header.options["source_units"][str(orig_sub.id)] == {"window": b.id}
+    assert hist_merged.header.options["source_units"][str(hist_merged.utterances[1].id)]["source_utterance_ids"] == [
+        str(orig_mid.id)
+    ]
+
+    # 2. Fully removed -> recovered row gets empty source_utterance_ids without crediting unrelated same-window rows.
+    rows_rec = [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), segment(b, "telling you what it thinks", start=None, end=None),
+        segment(b, "middle.", start=None, end=None),
+        segment(b, r1_text, start=None, end=None), end(b),
+    ]
+    src_rec = disk_reload(projection(plan, speech_map, rows_rec))
+    raw_rec = projection(plan, speech_map, rows_rec, text_ownership=False)
+    assert [u.text for u in src_rec.utterances] == [left, "middle.", r1_text]
+    rec_mid, rec_sub = src_rec.utterances[1], src_rec.utterances[2]
+    cand_rec = projection(plan, speech_map, [
+        start(a), segment(a, left, words=align_words(left, [0.2, 0.4, 0.6, 0.8, 1.0, 2.2, 2.4]),
+                          timing_origin="aligned", word_joiner=" "), end(a),
+        *rows_rec[3:],
+    ], text_ownership=False)
+    merged_rec = merge_timing(src_rec, cand_rec, aligned_windows=(a.id,), raw_source=raw_rec, plan=plan)
+    assert [u.text for u in merged_rec.utterances] == ["An example telling you what", "it thinks", "middle.", r1_text]
+    assert merged_rec.utterances[2].id == rec_mid.id and merged_rec.utterances[3].id == rec_sub.id
+    assert merged_rec.header.options["source_units"][str(merged_rec.utterances[1].id)]["source_utterance_ids"] == []
+    assert [f.utterance_id for f in merged_rec.flags if f.reason.startswith("marker-phrase:")] == [rec_sub.id]
+
+    # 3. Right-side full removal drops removed row's flags while preserving sibling, then pass 2 recovers it cleanly.
+    rows_rem = [
+        start(a), segment(a, r1_text, start=None, end=None),
+        segment(a, "telling you what it thinks", start=None, end=None, no_speech_prob=0.9, avg_logprob=-2.0), end(a),
+        start(b), segment(b, "telling you what it thinks next example", start=None, end=None), end(b),
+    ]
+    src_rem = disk_reload(projection(plan, speech_map, rows_rem))
+    raw_rem = projection(plan, speech_map, rows_rem, text_ownership=False)
+    rem_sub, rem_drop = src_rem.utterances[0], src_rem.utterances[1]
+    src_rem = replace(src_rem, flags=(
+        *src_rem.flags,
+        ReviewFlag(OpaqueId.mint(IdKind.RECORD), rem_drop.id, P, "alignment-text-mapping-unavailable: prior", ()),
+    ))
+    b_text = "telling you what it thinks next example"
+    cand_rem1 = projection(plan, speech_map, [
+        *rows_rem[:4],
+        start(b), segment(b, b_text, words=align_words(b_text, [1.1, 1.2, 1.3, 1.4, 1.5, 1.7, 1.9]),
+                          timing_origin="aligned", word_joiner=" "), end(b),
+    ], text_ownership=False)
+    enr_rem1 = merge_timing(src_rem, cand_rem1, aligned_windows=(b.id,), raw_source=raw_rem, plan=plan)
+    assert [u.text for u in enr_rem1.utterances] == [r1_text, b_text]
+    assert enr_rem1.utterances[0].id == rem_sub.id
+    assert [f.reason for f in enr_rem1.flags if f.utterance_id is not None] == [
+        "marker-phrase: whole utterance matches a configured marker"
+    ]
+    assert enr_rem1.flags[0].utterance_id == rem_sub.id
+    # Pass 2: right neighbor drops first 3 words -> left recovers row 1 with empty source_utterance_ids while row 0 keeps UID.
+    cand_rem2 = projection(plan, speech_map, [
+        *rows_rem[:4],
+        start(b), segment(b, b_text, words=align_words(b_text, [0.1, 0.2, 0.3, 1.4, 1.5, 1.7, 1.9]),
+                          timing_origin="aligned", word_joiner=" "), end(b),
+    ], text_ownership=False)
+    enr_rem2 = merge_timing(disk_reload(enr_rem1), cand_rem2, aligned_windows=(b.id,), raw_source=raw_rem, plan=plan)
+    assert [u.text for u in enr_rem2.utterances] == [r1_text, "telling you what", "it thinks next example"]
+    assert enr_rem2.utterances[0].id == rem_sub.id
+    assert enr_rem2.header.options["source_units"][str(enr_rem2.utterances[1].id)]["source_utterance_ids"] == []
+    assert [f.utterance_id for f in enr_rem2.flags if f.reason.startswith("no-speech-low-logprob:")] == [
+        enr_rem2.utterances[1].id
+    ]
+
+    # 4. Identical text at different occurrences (equal coarse timestamps): recovered row 0 never steals row 2's UID.
+    plan_dup, map_dup = fixture([Classification.SPEECH, Classification.SPEECH])
+    dup_regions = tuple(replace(r, start=i * 8, end=(i + 1) * 8) for i, r in enumerate(map_dup.regions))
+    map_dup = replace(map_dup, duration=16, regions=dup_regions)
+    dup_chunks = (
+        replace(plan_dup.chunks[0], core_start=0, core_end=8, input_start=0, input_end=9),
+        replace(plan_dup.chunks[1], core_start=8, core_end=16, input_start=7, input_end=16),
+    )
+    plan_dup = replace(plan_dup, samples=1600, chunks=dup_chunks)
+    da, db = dup_chunks
+    filler = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
+    rows_dup = [
+        start(da), segment(da, left, start=None, end=None), end(da),
+        start(db), segment(db, "telling you what it thinks", start=None, end=None),
+        segment(db, filler, start=None, end=None),
+        segment(db, "telling you what it thinks", start=None, end=None),
+        segment(db, r1_text, start=None, end=None), end(db),
+    ]
+    src_dup = disk_reload(projection(plan_dup, map_dup, rows_dup))
+    raw_dup = projection(plan_dup, map_dup, rows_dup, text_ownership=False)
+    assert [u.text for u in src_dup.utterances] == [left, filler, "telling you what it thinks", r1_text]
+    dup_filler, dup_second, dup_sub = src_dup.utterances[1], src_dup.utterances[2], src_dup.utterances[3]
+    cand_dup = projection(plan_dup, map_dup, [
+        start(da), segment(da, left, words=align_words(left, [0.2, 0.4, 8.1, 8.2, 8.3, 8.4, 8.5]),
+                           timing_origin="aligned", word_joiner=" "), end(da),
+        *rows_dup[3:],
+    ], text_ownership=False)
+    merged_dup = merge_timing(src_dup, cand_dup, aligned_windows=(da.id,), raw_source=raw_dup, plan=plan_dup)
+    assert [u.text for u in merged_dup.utterances] == [
+        "An example", "telling you what it thinks", filler, "telling you what it thinks", r1_text,
+    ]
+    assert merged_dup.utterances[1].id != dup_second.id
+    assert merged_dup.utterances[2].id == dup_filler.id
+    assert merged_dup.utterances[3].id == dup_second.id
+    assert merged_dup.utterances[4].id == dup_sub.id
+    assert merged_dup.header.options["source_units"][str(merged_dup.utterances[1].id)]["source_utterance_ids"] == []
+
+    # Identical trimmed-to-same-text rows: changing row 0 cites only row 0, preserving row 1's UID and marker flag.
+    rows_same = [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), segment(b, f"telling you what it thinks {r1_text}", start=None, end=None),
+        segment(b, r1_text, start=None, end=None), end(b),
+    ]
+    src_same = disk_reload(projection(plan, speech_map, rows_same))
+    raw_same = projection(plan, speech_map, rows_same, text_ownership=False)
+    same0, same1 = src_same.utterances[1], src_same.utterances[2]
+    assert same0.text == same1.text == r1_text and (same0.start, same0.end) == (same1.start, same1.end)
+    merged_same = merge_timing(src_same, cand, aligned_windows=(a.id,), raw_source=raw_same, plan=plan)
+    assert [u.text for u in merged_same.utterances] == ["An example telling you what", f"it thinks {r1_text}", r1_text]
+    assert merged_same.utterances[1].id != same0.id and merged_same.utterances[2].id == same1.id
+    assert merged_same.header.options["source_units"][str(merged_same.utterances[1].id)]["source_utterance_ids"] == [
+        str(same0.id)
+    ]
+    assert [f.utterance_id for f in merged_same.flags if f.reason.startswith("marker-phrase:")] == [same1.id]
+
+    # 5. Earlier trimmed row preserved across subsequent enrichments while sibling changes on the other boundary.
+    plan3, map3 = fixture([Classification.SPEECH] * 3)
+    w0, w1, w2 = plan3.chunks
+    w0_t = "An example telling you what it thinks"
+    w1_r0 = "telling you what it thinks middle."
+    w1_r1 = "alpha beta gamma delta"
+    w2_t = "alpha beta gamma delta ending"
+    rows3 = [
+        start(w0), segment(w0, w0_t, start=None, end=None), end(w0),
+        start(w1), segment(w1, w1_r0, start=None, end=None), segment(w1, w1_r1, start=None, end=None), end(w1),
+        start(w2), segment(w2, w2_t, start=None, end=None), end(w2),
+    ]
+    src3 = disk_reload(projection(plan3, map3, rows3))
+    raw3 = projection(plan3, map3, rows3, text_ownership=False)
+    assert [u.text for u in src3.utterances] == [w0_t, "middle.", w1_r1, "ending"]
+    s3_mid, s3_tail = src3.utterances[1], src3.utterances[2]
+    cand3_p1 = projection(plan3, map3, [
+        *rows3[:7],
+        start(w2), segment(w2, w2_t, words=align_words(w2_t, [0.1, 0.3, 1.2, 1.5, 1.8]),
+                           timing_origin="aligned", word_joiner=" "), end(w2),
+    ], text_ownership=False)
+    enr3_p1 = merge_timing(src3, cand3_p1, aligned_windows=(w2.id,), raw_source=raw3, plan=plan3)
+    assert [u.text for u in enr3_p1.utterances] == [w0_t, "middle.", "alpha beta", "gamma delta ending"]
+    assert enr3_p1.utterances[1].id == s3_mid.id
+    p1_tail = enr3_p1.utterances[2]
+    assert p1_tail.id != s3_tail.id
+    assert enr3_p1.header.options["source_units"][str(p1_tail.id)]["source_utterance_ids"] == [str(s3_tail.id)]
+    cand3_p2 = projection(plan3, map3, [
+        start(w0), segment(w0, w0_t, words=align_words(w0_t, [0.2, 0.4, 0.6, 0.8, 1.0, 2.2, 2.4]),
+                           timing_origin="aligned", word_joiner=" "), end(w0),
+        *rows3[3:],
+    ], text_ownership=False)
+    enr3_p2 = merge_timing(disk_reload(enr3_p1), cand3_p2, aligned_windows=(w0.id,), raw_source=raw3, plan=plan3)
+    assert [u.text for u in enr3_p2.utterances] == ["An example telling you what", "it thinks middle.", "alpha beta", "gamma delta ending"]
+    assert enr3_p2.utterances[1].id != s3_mid.id
+    assert enr3_p2.header.options["source_units"][str(enr3_p2.utterances[1].id)]["source_utterance_ids"] == [str(s3_mid.id)]
+    assert enr3_p2.utterances[2].id == p1_tail.id
+    assert enr3_p2.header.options["source_units"][str(p1_tail.id)]["source_utterance_ids"] == [str(s3_tail.id)]
+
+    # 6. Ambiguous identical text without position/cut proof refuses to guess unique ancestry from text alone.
+    ambig_b = [dict(src_dup.header.options["chunk_text_overlap"]["boundaries"][0])]
+    ambig_b[0].pop("right_prefix_characters", None)
+    ambig_b[0].pop("removed_right_prefix", None)
+    ambig_b[0]["normalized_units"] = ["unrelated", "tokens"]
+    ambig_src = replace(src_dup, header=replace(src_dup.header, options={
+        **src_dup.header.options,
+        "chunk_text_overlap": {**src_dup.header.options["chunk_text_overlap"], "boundaries": ambig_b},
+    }))
+    # Re-create with only original source_overlap kept so reconciliation still runs while active cut cannot replay.
+    ambig_b[0]["source_overlap"] = {
+        "owner": da.id, "language": None, "normalized_units": ["telling", "you", "what", "it", "thinks"],
+        "left_trailing_units": 0, "right_leading_units": 0,
+    }
+    ambig_merged = merge_timing(ambig_src, cand_dup, aligned_windows=(da.id,), raw_source=raw_dup, plan=plan_dup)
+    assert all(u.id not in {dup_filler.id, dup_second.id, dup_sub.id} for u in ambig_merged.utterances[1:])
+    for u in ambig_merged.utterances[1:]:
+        assert ambig_merged.header.options["source_units"][str(u.id)]["source_utterance_ids"] == [
+            str(dup_filler.id), str(dup_second.id), str(dup_sub.id),
+        ]
+
+    # 7. source-is-raw in a partly changed window mints a fresh UID for the changed row and keeps the unchanged row's UID/flags.
+    sr_rows = [
+        start(a), segment(a, r1_text, start=None, end=None, no_speech_prob=0.9, avg_logprob=-2.0),
+        segment(a, "An example telling you what it thinks", start=None, end=None, no_speech_prob=0.9, avg_logprob=-2.0), end(a),
+        start(b), segment(b, b_text, start=None, end=None), end(b),
+    ]
+    sr_cut = projection(plan, speech_map, sr_rows)
+    sr_raw = projection(plan, speech_map, sr_rows, text_ownership=False)
+    src_raw_only = replace(sr_raw, header=replace(sr_raw.header, options={
+        **sr_raw.header.options,
+        "chunk_text_overlap": {
+            **sr_cut.header.options["chunk_text_overlap"],
+            "boundaries": [{
+                "left": a.id, "right": b.id,
+                "rule": sr_cut.header.options["chunk_text_overlap"]["boundaries"][0]["rule"],
+                "shared_input_seconds": 2.0, "merged": False,
+                "reason": "missing-incomplete-or-timed-output", "retained_left_units": 5,
+                "source_overlap": {
+                    k: sr_cut.header.options["chunk_text_overlap"]["boundaries"][0][k]
+                    for k in ("owner", "language", "normalized_units", "left_trailing_units",
+                              "right_leading_units", "left_tail", "removed_right_prefix", "right_prefix_characters")
+                },
+            }],
+        },
+    }))
+    sr_sub, sr_tail = src_raw_only.utterances[0], src_raw_only.utterances[1]
+    cand_sr = projection(plan, speech_map, [
+        start(a), segment(a, r1_text, start=None, end=None),
+        segment(a, "An example telling you what it thinks", start=None, end=None), end(a),
+        start(b), segment(b, b_text, words=align_words(b_text, [0.1, 0.2, 0.3, 1.4, 1.5, 1.7, 1.9]),
+                          timing_origin="aligned", word_joiner=" "), end(b),
+    ], text_ownership=False)
+    merged_sr = merge_timing(src_raw_only, cand_sr, aligned_windows=(b.id,), raw_source=src_raw_only, plan=plan)
+    assert [u.text for u in merged_sr.utterances] == [r1_text, "An example telling you what", "it thinks next example"]
+    assert merged_sr.utterances[0].id == sr_sub.id and merged_sr.utterances[1].id != sr_tail.id
+    assert merged_sr.header.options["source_units"][str(merged_sr.utterances[1].id)]["source_utterance_ids"] == [str(sr_tail.id)]
+    assert {f.utterance_id for f in merged_sr.flags if f.reason.startswith("no-speech-low-logprob:")} == {
+        sr_sub.id, merged_sr.utterances[1].id,
+    }
+    assert len([f for f in merged_sr.flags if f.reason.startswith("no-speech-low-logprob:")]) == 2
+
+    # 8. Legal split, merge, and regroup fall back to window-level ancestry instead of forcing false 1-to-1 parentage.
+    split_raw = projection(plan, speech_map, [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), segment(b, "telling you what it thinks middle.", start=None, end=None),
+        segment(b, "next part", start=None, end=None), end(b),
+    ], text_ownership=False)
+    split_src = disk_reload(projection(plan, speech_map, [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), segment(b, "telling you what it thinks middle. next part", start=None, end=None), end(b),
+    ]))
+    merged_split = merge_timing(split_src, cand, aligned_windows=(a.id,), raw_source=split_raw, plan=plan)
+    for u in merged_split.utterances[1:]:
+        assert merged_split.header.options["source_units"][str(u.id)]["source_utterance_ids"] == [
+            str(split_src.utterances[1].id)
+        ]
+    merge_raw = projection(plan, speech_map, [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), segment(b, "telling you what it thinks middle. next part", start=None, end=None), end(b),
+    ], text_ownership=False)
+    merge_src = disk_reload(projection(plan, speech_map, [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), segment(b, "telling you what it thinks middle.", start=None, end=None),
+        segment(b, "next part", start=None, end=None), end(b),
+    ]))
+    merged_join = merge_timing(merge_src, cand, aligned_windows=(a.id,), raw_source=merge_raw, plan=plan)
+    assert merged_join.header.options["source_units"][str(merged_join.utterances[1].id)]["source_utterance_ids"] == [
+        str(merge_src.utterances[1].id), str(merge_src.utterances[2].id),
+    ]
+    regroup_src_rows = [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), {**segment(b, "telling you what it thinks middle. next", start=None, end=None), "segment_index": 0},
+        {**segment(b, "part", start=None, end=None), "segment_index": 1}, end(b),
+    ]
+    regroup_raw_rows = [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), {**segment(b, "telling you what it thinks middle.", start=None, end=None), "segment_index": 0},
+        {**segment(b, "next part", start=None, end=None), "segment_index": 1}, end(b),
+    ]
+    regroup_src = disk_reload(projection(plan, speech_map, regroup_src_rows))
+    regroup_raw = projection(plan, speech_map, regroup_raw_rows, text_ownership=False)
+    merged_regroup = merge_timing(regroup_src, cand, aligned_windows=(a.id,), raw_source=regroup_raw, plan=plan)
+    for u in merged_regroup.utterances[1:]:
+        assert merged_regroup.header.options["source_units"][str(u.id)]["source_utterance_ids"] == [
+            str(regroup_src.utterances[1].id), str(regroup_src.utterances[2].id),
+        ]
+
+    # 9. Matching fragment_indices on cloud-turns regrouped rows proves per-row identity even when boundary cut chars are omitted.
+    frag_rows = [
+        start(a), segment(a, left, start=None, end=None), end(a),
+        start(b), segment(b, r0_text, start=None, end=None, fragment_indices=[0, 2]),
+        segment(b, r1_text, start=None, end=None, fragment_indices=[1, 3]), end(b),
+    ]
+    frag_src = disk_reload(projection(plan, speech_map, frag_rows))
+    frag_raw = projection(plan, speech_map, frag_rows, text_ownership=False)
+    frag_b = [dict(frag_src.header.options["chunk_text_overlap"]["boundaries"][0])]
+    frag_b[0].pop("right_prefix_characters", None)
+    frag_b[0].pop("removed_right_prefix", None)
+    frag_b[0]["normalized_units"] = ["unrelated", "tokens"]
+    frag_b[0]["source_overlap"] = {
+        "owner": a.id, "language": None, "normalized_units": ["telling", "you", "what", "it", "thinks"],
+        "left_trailing_units": 0, "right_leading_units": 0,
+    }
+    frag_src_stripped = replace(frag_src, header=replace(frag_src.header, options={
+        **frag_src.header.options,
+        "chunk_text_overlap": {**frag_src.header.options["chunk_text_overlap"], "boundaries": frag_b},
+    }))
+    frag_merged = merge_timing(frag_src_stripped, cand, aligned_windows=(a.id,), raw_source=frag_raw, plan=plan)
+    assert frag_merged.utterances[2].id == frag_src.utterances[2].id
+    assert frag_merged.header.options["source_units"][str(frag_merged.utterances[2].id)]["fragment_indices"] == [1, 3]
+    assert frag_merged.header.options["source_units"][str(frag_merged.utterances[1].id)]["source_utterance_ids"] == [
+        str(frag_src.utterances[1].id)
+    ]

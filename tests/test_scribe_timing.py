@@ -2729,3 +2729,106 @@ def test_public_enrich_replays_recorded_coarse_cuts_across_routes_and_neighbors(
     assert last["layers"]["text"] == src_primary["utterances"][-1]["layers"]["text"]
     assert last["layers"]["timing"] != src_primary["utterances"][-1]["layers"]["timing"]
     assert supplier_kind(enr_bundle, last["layers"]["timing"]) == "align"
+
+
+@pytest.mark.landing_cases("partial")
+@pytest.mark.parametrize("mode", ["partial", "recovered-successive"])
+def test_public_enrich_preserves_unchanged_cue_id_and_parentage_in_mixed_rows_window(tmp_path, monkeypatch, mode):
+    """A partial cut in a multi-row window preserves untouched cue IDs, suppliers, flags, and exact parentage."""
+    left = "An example telling you what it thinks"
+    right = (
+        "telling you what it thinks\nmiddle.\nPlease subscribe."
+        if mode == "recovered-successive"
+        else "telling you what it thinks middle.\nPlease subscribe."
+    )
+    phase = {"step": 1}
+
+    def aligner(text):
+        words = text.split()
+        if text == left:
+            starts = [6.0, 6.2, 6.4, 6.6, 6.8, 8.2, 8.4] if phase["step"] == 1 else [6.0, 6.2, 8.05, 8.15, 8.25, 8.35, 8.45]
+            return [{"word": w, "start": s, "end": s + 0.1, "matched": True} for w, s in zip(words, starts, strict=True)]
+        return [{"word": w, "start": None, "end": None, "matched": False} for w in words]
+
+    root, src_bundle, enr_bundle, _, src_primary, enr, primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, f"mixed-rows-{mode}", [{"text": left}, {"text": right}], aligner,
+        duration=15, chunk_seconds=8, route="openai:gpt-transcribe", credentials={"openai": True},
+    )
+    assert enr.status.processing is Processing.SUCCEEDED and enr.problems == ()
+    assert [u["text"] for u in src_primary["utterances"]] == [left, "middle.", "Please subscribe."]
+    src_mid, src_sub = src_primary["utterances"][1], src_primary["utterances"][2]
+    src_marker = [fl for fl in src_primary["review_flags"] if fl["reason"].startswith("marker-phrase:")]
+    assert [fl["utterance_id"] for fl in src_marker] == [src_sub["id"]]
+
+    def check_exports(bundle, label, reading, expected_cues, preserved_uid):
+        header, rows = read_projection(bundle)
+        utts = tuple(row for row in rows if isinstance(row, Utterance))
+        assert [u["text"] for u in reading["utterances"]] == expected_cues
+        assert projection_text(header, utts) == "An example telling you what it thinks middle. Please subscribe."
+        flags = [fl for fl in reading["review_flags"] if fl["reason"].startswith("marker-phrase:")]
+        assert [fl["utterance_id"] for fl in flags] == [preserved_uid]
+        for fmt in ("srt", "vtt"):
+            dest = root / f"{label}.{fmt}"
+            convert(bundle, format=fmt, output=dest)
+            assert verify_conversion(bundle, dest) == ()
+            body = dest.read_text()
+            blocks = [block.splitlines() for block in body.strip().split("\n\n") if " --> " in block]
+            assert [block[2] for block in blocks] == expected_cues
+            if fmt == "vtt":
+                assert [block[0] for block in blocks] == [u["id"] for u in reading["utterances"]]
+                assert preserved_uid in [block[0] for block in blocks]
+                assert f'"utterance_id":"{preserved_uid}"' in body
+
+    if mode == "partial":
+        check_exports(enr_bundle, mode, primary,
+                      ["An example telling you what", "it thinks middle.", "Please subscribe."], src_sub["id"])
+        enr_mid, enr_sub = primary["utterances"][1], primary["utterances"][2]
+        assert enr_mid["id"] != src_mid["id"]
+        assert enr_mid["source_unit"]["source_utterance_ids"] == [src_mid["id"]]
+        assert enr_mid["layers"]["text"] == src_mid["layers"]["text"]
+        assert enr_mid["layers"]["timing"] == src_mid["layers"]["timing"]
+        assert enr_sub["id"] == src_sub["id"]
+        assert enr_sub["source_unit"] == src_sub["source_unit"]
+        assert "source_utterance_ids" not in enr_sub["source_unit"]
+        assert enr_sub["layers"]["text"] == src_sub["layers"]["text"]
+        assert enr_sub["layers"]["timing"] == src_sub["layers"]["timing"]
+        return
+
+    check_exports(enr_bundle, f"{mode}-1", primary,
+                  ["An example telling you what", "it thinks", "middle.", "Please subscribe."], src_sub["id"])
+    enr_rec, enr_mid, enr_sub = primary["utterances"][1], primary["utterances"][2], primary["utterances"][3]
+    assert enr_rec["source_unit"]["source_utterance_ids"] == []
+    assert enr_mid["id"] == src_mid["id"] and enr_sub["id"] == src_sub["id"]
+    for src_u, enr_u in ((src_mid, enr_mid), (src_sub, enr_sub)):
+        assert enr_u["source_unit"] == src_u["source_unit"]
+        assert enr_u["layers"]["text"] == src_u["layers"]["text"]
+        assert enr_u["layers"]["timing"] == src_u["layers"]["timing"]
+
+    phase["step"] = 2
+    policy = ProviderPolicy(resolve(), as_of=OBSERVED_ON, credentials={"openai": True}, paths=LocalPaths())
+
+    def fake_worker(request_path, output_path, **options):
+        assets = verify_model(options["model_digest"], paths=policy.paths)
+        return transformer_worker.run_worker(
+            request_path, output_path, engine="qwen3-align", device="cpu", compute_type="float32",
+            model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"],
+            hub_cache=root / "align-cache",
+        )
+
+    src_before, enr1_before = tree(src_bundle), tree(enr_bundle)
+    with JobStore(root / "jobs-step2") as store:
+        step2_dir = root / "bundle-step2"
+        out2 = enrich(
+            enr_bundle, align=True, language="en", profile="cpu", store=store, policy=policy,
+            runner=TransportTools(duration=15), worker=fake_worker, bundle_dir=step2_dir,
+        )
+    assert tree(src_bundle) == src_before
+    assert tree(enr_bundle) == enr1_before
+    assert out2.status.processing is Processing.SUCCEEDED and out2.problems == ()
+    doc2 = view(step2_dir)
+    primary2 = next(r for r in doc2["readings"] if r["id"] == doc2["primary_reading_id"])
+    check_exports(step2_dir, f"{mode}-2", primary2,
+                  ["An example", "telling you what it thinks", "middle.", "Please subscribe."], src_sub["id"])
+    assert primary2["utterances"][1]["source_unit"]["source_utterance_ids"] == [enr_rec["id"]]
+    assert primary2["utterances"][2]["id"] == src_mid["id"]
+    assert primary2["utterances"][3]["id"] == src_sub["id"]

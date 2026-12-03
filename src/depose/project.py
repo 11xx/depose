@@ -491,6 +491,229 @@ def _utterance_signature(utterances):
     return tuple((u.text, u.speaker, u.start, u.end, u.timing_origin, u.words) for u in utterances)
 
 
+def _slice_prefix_owned(utterances, *, prefix_cut, verbatim):
+    cut = prefix_cut or 0
+    if not cut:
+        return tuple(utterances)
+    owned = []
+    for utterance in utterances:
+        if cut:
+            next_cut = max(0, cut - len(utterance.text) - (not verbatim))
+            text = utterance.text[min(cut, len(utterance.text)):]
+            cut = next_cut
+            if not text.strip():
+                continue
+            utterance = utterance if text == utterance.text else replace(utterance, text=text)
+        owned.append(utterance)
+    return tuple(owned)
+
+
+def _prior_window_cuts(window, raw_utts, *, plan, prior_by_pair, verbatim, language):
+    raw_text = ("" if verbatim else " ").join(u.text for u in raw_utts)
+    prev_id, next_id = _window_neighbors(window, plan)
+    prior_prefix = 0
+    if prev_id is not None:
+        left_prior = prior_by_pair.get((prev_id, window))
+        if isinstance(left_prior, dict) and left_prior.get("merged") and left_prior.get("owner") == prev_id:
+            chars = left_prior.get("right_prefix_characters")
+            removed = left_prior.get("removed_right_prefix")
+            if type(chars) is int and 0 <= chars <= len(raw_text):
+                prior_prefix = chars
+            elif isinstance(removed, str) and raw_text.startswith(removed):
+                prior_prefix = len(removed)
+            else:
+                phrase = left_prior.get("normalized_units")
+                leading = left_prior.get("right_leading_units", 0)
+                boundary_language = left_prior.get("language") if "language" in left_prior else language
+                if isinstance(phrase, list) and phrase and type(leading) is int and leading >= 0:
+                    head = overlap_tokens(raw_text, boundary_language)
+                    if (len(head) >= leading + len(phrase)
+                            and [t[0] for t in head[leading:leading + len(phrase)]] == phrase):
+                        prior_prefix = head[leading + len(phrase)][1] if len(head) > leading + len(phrase) else len(raw_text)
+                    else:
+                        return None
+                else:
+                    return None
+    prior_suffix = None
+    if next_id is not None:
+        right_prior = prior_by_pair.get((window, next_id))
+        if isinstance(right_prior, dict) and right_prior.get("merged") and right_prior.get("owner") == next_id:
+            chars = right_prior.get("left_suffix_characters")
+            removed = right_prior.get("removed_left_suffix")
+            if type(chars) is int and 0 <= chars <= len(raw_text):
+                prior_suffix = len(raw_text) - chars
+            elif isinstance(removed, str) and raw_text.endswith(removed):
+                prior_suffix = len(raw_text) - len(removed)
+            else:
+                phrase = right_prior.get("normalized_units")
+                trailing = right_prior.get("left_trailing_units", 0)
+                boundary_language = right_prior.get("language") if "language" in right_prior else language
+                if isinstance(phrase, list) and phrase and type(trailing) is int and trailing >= 0:
+                    tail = overlap_tokens(raw_text, boundary_language)
+                    span = _tail_matches_phrase([t[0] for t in tail], phrase, trailing)
+                    if span is not None:
+                        prior_suffix = tail[span[0]][1]
+                    else:
+                        return None
+                else:
+                    return None
+    return prior_prefix, prior_suffix
+
+
+def _unit_metadata_agrees(orig_unit, raw_unit):
+    o_seg, r_seg = orig_unit.get("segment_index"), raw_unit.get("segment_index")
+    if type(o_seg) is int and type(r_seg) is int and o_seg != r_seg:
+        return False
+    o_frags, r_frags = orig_unit.get("fragment_indices"), raw_unit.get("fragment_indices")
+    if o_frags and r_frags and list(o_frags) != list(r_frags):
+        return False
+    return True
+
+
+def _slice_compatible(originals, raw_utts, raw_indices, *, allow_prefix_trim=True, allow_suffix_trim=True):
+    if not originals:
+        return True
+    if raw_indices != sorted(set(raw_indices)):
+        return False
+    selected = set(raw_indices)
+    for idx in range(raw_indices[0] + 1, raw_indices[-1]):
+        if idx not in selected and raw_utts[idx].text.strip():
+            return False
+    nonblank = [idx for idx, orig in enumerate(originals) if orig.text.strip()]
+    first_nonblank = nonblank[0] if nonblank else None
+    last_nonblank = nonblank[-1] if nonblank else None
+    for j, (orig, raw_idx) in enumerate(zip(originals, raw_indices)):
+        raw = raw_utts[raw_idx]
+        if (orig.speaker, orig.start, orig.end, orig.timing_origin, orig.words) != (
+            raw.speaker, raw.start, raw.end, raw.timing_origin, raw.words
+        ):
+            return False
+        if orig.text == raw.text:
+            continue
+        if j == first_nonblank == last_nonblank:
+            if not orig.text.strip():
+                return False
+            if allow_prefix_trim and allow_suffix_trim:
+                if orig.text not in raw.text:
+                    return False
+            elif allow_prefix_trim:
+                if not raw.text.endswith(orig.text):
+                    return False
+            elif allow_suffix_trim:
+                if not raw.text.startswith(orig.text):
+                    return False
+            else:
+                return False
+        elif j == first_nonblank:
+            if not (allow_prefix_trim and orig.text.strip() and raw.text.endswith(orig.text)):
+                return False
+        elif j == last_nonblank:
+            if not (allow_suffix_trim and orig.text.strip() and raw.text.startswith(orig.text)):
+                return False
+        else:
+            return False
+    return True
+
+
+def _window_neighbors(window, plan):
+    if plan is None:
+        return None, None
+    ids = [chunk.id for chunk in plan.chunks]
+    if window not in ids:
+        return None, None
+    idx = ids.index(window)
+    return (ids[idx - 1] if idx > 0 else None), (ids[idx + 1] if idx + 1 < len(ids) else None)
+
+
+def _match_source_rows(window, originals, raw_utts, raw_index_by_id, *,
+                       original_units, raw_units, source_pos, raw_pos,
+                       plan, prior_by_pair, language):
+    if not raw_utts or len(raw_index_by_id) != len(raw_utts):
+        return None
+    if not originals:
+        return {}
+    prev_id, next_id = _window_neighbors(window, plan)
+    left_prior = prior_by_pair.get((prev_id, window)) if prev_id is not None else None
+    right_prior = prior_by_pair.get((window, next_id)) if next_id is not None else None
+    allow_prefix_trim = (
+        left_prior is None or not isinstance(left_prior, dict)
+        or (bool(left_prior.get("merged")) and left_prior.get("owner") == prev_id)
+    )
+    allow_suffix_trim = (
+        right_prior is None or not isinstance(right_prior, dict)
+        or (bool(right_prior.get("merged")) and right_prior.get("owner") == next_id)
+    )
+    if all(orig.id in raw_index_by_id for orig in originals):
+        indices = [raw_index_by_id[orig.id] for orig in originals]
+        if _slice_compatible(originals, raw_utts, indices,
+                             allow_prefix_trim=allow_prefix_trim, allow_suffix_trim=allow_suffix_trim):
+            return {idx: orig for idx, orig in zip(indices, originals)}
+    verbatim = any(
+        raw_units.get(str(u.id), {}).get("verbatim_fragments") for u in raw_utts
+    ) or any(
+        original_units.get(str(u.id), {}).get("verbatim_fragments") for u in originals
+    )
+    cuts = _prior_window_cuts(
+        window, raw_utts, plan=plan, prior_by_pair=prior_by_pair,
+        verbatim=verbatim, language=language,
+    )
+    if cuts is not None:
+        prior_prefix, prior_suffix = cuts
+        replayed_slice = _slice_window_utterances(
+            raw_utts, prefix_cut=prior_prefix, suffix_cut=prior_suffix, verbatim=verbatim,
+        )
+        candidates = [replayed_slice]
+        if prior_prefix:
+            suffix_only = (
+                _slice_window_utterances(raw_utts, prefix_cut=0, suffix_cut=prior_suffix, verbatim=verbatim)
+                if prior_suffix is not None else raw_utts
+            )
+            replayed_owned = _slice_prefix_owned(suffix_only, prefix_cut=prior_prefix, verbatim=verbatim)
+            if replayed_owned != replayed_slice:
+                candidates.append(replayed_owned)
+        for replayed in candidates:
+            if _utterance_signature(replayed) == _utterance_signature(originals):
+                indices = [raw_index_by_id[item.id] for item in replayed]
+                if all(_unit_metadata_agrees(original_units.get(str(orig.id), {}),
+                                             raw_units.get(str(raw_utts[idx].id), {}))
+                       for orig, idx in zip(originals, indices)):
+                    return {idx: orig for idx, orig in zip(indices, originals)}
+
+    def _frag_key(unit):
+        frags = unit.get("fragment_indices")
+        if isinstance(frags, (list, tuple)) and frags and all(type(x) is int for x in frags):
+            return tuple(frags)
+        return None
+
+    def _seg_key(unit):
+        value = unit.get("segment_index")
+        return value if type(value) is int else None
+
+    key_extractors = (
+        (lambda u: source_pos.get(str(u.id)), lambda r: raw_pos.get(str(r.id))),
+        (lambda u: _seg_key(original_units.get(str(u.id), {})), lambda r: _seg_key(raw_units.get(str(r.id), {}))),
+        (lambda u: _frag_key(original_units.get(str(u.id), {})), lambda r: _frag_key(raw_units.get(str(r.id), {}))),
+    )
+    for orig_key, raw_key in key_extractors:
+        raw_keys = [raw_key(r) for r in raw_utts]
+        orig_keys = [orig_key(u) for u in originals]
+        if any(k is None for k in raw_keys) or any(k is None for k in orig_keys):
+            continue
+        if len(set(raw_keys)) != len(raw_keys) or len(set(orig_keys)) != len(orig_keys):
+            continue
+        raw_key_to_idx = {key: idx for idx, key in enumerate(raw_keys)}
+        if not all(key in raw_key_to_idx for key in orig_keys):
+            continue
+        indices = [raw_key_to_idx[key] for key in orig_keys]
+        if (_slice_compatible(originals, raw_utts, indices,
+                              allow_prefix_trim=allow_prefix_trim, allow_suffix_trim=allow_suffix_trim)
+                and all(_unit_metadata_agrees(original_units.get(str(orig.id), {}),
+                                              raw_units.get(str(raw_utts[idx].id), {}))
+                        for orig, idx in zip(originals, indices))):
+            return {idx: orig for idx, orig in zip(indices, originals)}
+    return None
+
+
 def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only_windows,
                                   source_by_window, raw_by_window, contributed_by_window,
                                   original_units, raw_units, preserved_source_windows,
@@ -967,6 +1190,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                     merged_boundaries.append(item)
             boundaries = {**boundaries, "boundaries": merged_boundaries}
     b0_windows = {w for pair in boundary_origins for w in pair}
+    preserved_ids = set()
     if restored_windows:
         by_final_window = {}
         for item in utterances:
@@ -975,7 +1199,65 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
         for window in list(restored_windows):
             originals = source_by_window.get(window, ())
             replacements = by_final_window.get(window, ())
-            if (window in b0_windows and originals and replacements
+            raw_utts = raw_by_window.get(window, ())
+            raw_index_by_id = {u.id: idx for idx, u in enumerate(raw_utts)}
+            orig_by_raw_index = (
+                _match_source_rows(
+                    window, originals, raw_utts, raw_index_by_id,
+                    original_units=original_units, raw_units=raw_units,
+                    source_pos=source_pos, raw_pos=raw_pos,
+                    plan=plan, prior_by_pair=prior_by_pair, language=language,
+                )
+                if all(rep.id in raw_index_by_id for rep in replacements)
+                else None
+            )
+            orig_by_id = {u.id: u for u in originals}
+            if orig_by_raw_index is not None:
+                final_rows, new_window_units, matched_orig_ids = [], {}, set()
+                for replacement in replacements:
+                    raw_idx = raw_index_by_id[replacement.id]
+                    prev_orig = orig_by_raw_index.get(raw_idx)
+                    if (window in b0_windows and prev_orig is not None
+                            and _utterance_signature((replacement,)) == _utterance_signature((prev_orig,))):
+                        final_rows.append(prev_orig)
+                        new_window_units[str(prev_orig.id)] = original_units[str(prev_orig.id)]
+                        preserved_ids.add(prev_orig.id)
+                        matched_orig_ids.add(prev_orig.id)
+                    else:
+                        unit = units[str(replacement.id)]
+                        colliding = orig_by_id.get(replacement.id)
+                        if colliding is not None and (
+                            colliding is not prev_orig
+                            or _utterance_signature((replacement,)) != _utterance_signature((colliding,))
+                        ):
+                            minted = replace(replacement, id=OpaqueId.mint(IdKind.RECORD))
+                            remap[replacement.id] = [minted.id]
+                            replacement = minted
+                        final_rows.append(replacement)
+                        if prev_orig is not None:
+                            new_window_units[str(replacement.id)] = {
+                                **unit,
+                                "source_utterance_ids": [str(prev_orig.id)],
+                            }
+                            remap[prev_orig.id] = [replacement.id]
+                            matched_orig_ids.add(prev_orig.id)
+                        else:
+                            new_window_units[str(replacement.id)] = {
+                                **unit,
+                                "source_utterance_ids": [],
+                            }
+                for orig_item in originals:
+                    if orig_item.id not in matched_orig_ids:
+                        remap[orig_item.id] = []
+                for old_item in replacements:
+                    units.pop(str(old_item.id), None)
+                units.update(new_window_units)
+                if (window in b0_windows and originals and len(final_rows) == len(originals)
+                        and all(u.id in preserved_ids for u in final_rows)):
+                    restored_windows.discard(window)
+                if final_rows != list(replacements):
+                    swaps[window] = tuple(final_rows)
+            elif (window in b0_windows and originals and replacements
                     and _utterance_signature(replacements) == _utterance_signature(originals)):
                 swaps[window] = tuple(originals)
                 restored_windows.discard(window)
@@ -983,8 +1265,8 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                     units.pop(str(old_item.id), None)
                 for src_item in originals:
                     units[str(src_item.id)] = original_units[str(src_item.id)]
+                    preserved_ids.add(src_item.id)
             else:
-                orig_by_id = {u.id: u for u in originals}
                 fresh = []
                 for replacement in replacements:
                     prev = orig_by_id.get(replacement.id)
@@ -1021,6 +1303,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     def retained_flags(items, mapping):
         return tuple(f for f in items
                      if mapping.get(str(f.utterance_id), {}).get("window") not in restored_windows
+                     or f.utterance_id in preserved_ids
                      or f.reason.startswith("alignment-text-mapping-unavailable:"))
 
     for flag in (*prior_flags, *retained_flags(source.flags, original_units),

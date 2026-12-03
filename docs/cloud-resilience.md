@@ -596,10 +596,13 @@ Reconciled and deactivated boundaries preserve their original cut metadata in
 `source_overlap` alongside `retained_left_units`, so subsequent enrichments
 reconcile against that exact original cut independent of already-selected text
 even after a prior pass restored the full overlap or when the same phrase
-repeats legitimately elsewhere in a window. Unchanged chunk-only utterances on
-a reconciled boundary keep their prior IDs and supplier metadata; changed or
-restored chunk-only utterances link to the preceding rows through
-`source_utterance_ids`.
+repeats legitimately elsewhere in a window. Each provably unchanged chunk-only
+utterance on a reconciled boundary keeps its prior ID, supplier metadata, and
+review flags even when another utterance in the same window changes; changed or
+recovered utterances cite only the preceding rows that contributed to them in
+`source_utterance_ids` (or an empty list when recovered from a previously
+removed row), falling back to window-level ancestry only when row-level
+correspondence cannot be established.
 
 Historical projections without ownership metadata replay without text cuts
 during evidence viewing and export; when a later enrichment accepts alignment
