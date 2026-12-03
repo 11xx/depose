@@ -299,3 +299,26 @@ def test_own_chunk_text_replays_recorded_cuts_and_validates_scope():
         language="en", prior_boundaries={},
     )
     assert head_cuts == {"b": len("telling you what it thinks ")} and head_decisions[0]["merged"]
+
+
+@pytest.mark.parametrize("width", [32, 33])
+def test_recorded_cut_survives_a_neighbor_changing_the_search_scope(width):
+    pair = chunks(shared=6)
+    phrase = " ".join(f"word{n}" for n in range(width))
+    texts = {"a": f"Yesterday {phrase}", "b": f"{phrase} meanwhile"}
+    cut, (original,) = own_chunk_text(pair, {**texts, "b": texts["b"] + " 春夏秋冬"})
+    assert cut == {"b": len(phrase) + 1} and original["max_units"] == 64
+    fresh, _ = own_chunk_text(pair, texts)
+    assert bool(fresh) == (width == 32)
+
+    prior = original
+    for _ in range(2):
+        cuts, (prior,) = own_chunk_text(pair, texts, prior_boundaries={("a", "b"): prior})
+        assert cuts == cut and texts["b"][cuts["b"]:] == "meanwhile"
+        assert prior["max_units"] == 32 and prior["matched_units"] == width
+        assert prior["right_window"] == " ".join(texts["b"].split()[:32])
+    if width > 32:
+        for invalid_limit in (32, 65):
+            invalid = {**original, "max_units": invalid_limit}
+            cuts, _ = own_chunk_text(pair, texts, prior_boundaries={("a", "b"): invalid})
+            assert not cuts

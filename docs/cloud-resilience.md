@@ -557,7 +557,10 @@ chunk-only cues keep their prior text, intervals, identities, review flags, and
 suppliers rather than rediscovering matches under a different enrichment
 language. Compatible accepted prefix or suffix adjustments from a neighboring
 timed window remain in force alongside an adjacent recorded coarse cut whenever
-the recorded cut still retains distinct surrounding text. When a boundary has a
+the recorded cut still retains distinct surrounding text. A change in surrounding
+script can change the search window for new matches. When that happens,
+`max_units` describes the current search and `recorded_max_units` retains
+the limit under which the selected passage was matched. When a boundary has a
 recorded overlap cut and only one neighbor is timed, reconciliation assigns one
 owner per overlapped portion using the timed window's pre-filter word ownership
 for that exact occurrence:

@@ -53,6 +53,10 @@ def _duration(units):
     return sum(1 / (16 if any(_cjk(char) for char in unit) else 8) for unit, _, _ in units)
 
 
+def _search_limit(shared, cjk):
+    return min(64 if cjk else 32, math.floor(shared * (16 if cjk else 8)))
+
+
 def _runs(tail, head, limit):
     candidates = []
     for trailing in range(min(2, len(tail))):
@@ -125,8 +129,10 @@ def _replay_recorded_cut(left, right, a, b, shared, prior, fallback_language):
     if "left_tail" in prior and left_tail != prior["left_tail"]:
         return None
     cjk = any(_cjk(char) for unit, _, _ in (*tail[-48:], *head[:48]) for char in unit)
-    limit = min(64 if cjk else 32, math.floor(shared * (16 if cjk else 8)))
-    if not limit or matched + trailing > limit or right_end > limit:
+    limit = _search_limit(shared, cjk)
+    recorded_limit = prior.get("recorded_max_units", prior.get("max_units", limit))
+    if (type(recorded_limit) is not int or recorded_limit not in (_search_limit(shared, False), _search_limit(shared, True))
+            or matched + trailing > recorded_limit or right_end > recorded_limit):
         return None
     density = (len(tail) / (left.input_end - left.input_start)
                + len(head) / (right.input_end - right.input_start)) / 2
@@ -134,6 +140,10 @@ def _replay_recorded_cut(left, right, a, b, shared, prior, fallback_language):
     required = max(4 if cjk else 3, math.ceil(.55 * expected))
     tail_window, head_window = tail[-limit:], head[:limit]
     decision = dict(prior)
+    if recorded_limit != limit:
+        decision["recorded_max_units"] = recorded_limit
+    else:
+        decision.pop("recorded_max_units", None)
     decision.update(
         left=left.id, right=right.id, rule=RULE, shared_input_seconds=shared,
         merged=True, reason="bounded-local-alignment", owner=left.id,
@@ -190,7 +200,7 @@ def own_chunk_text(chunks, texts, *, language=None, prior_boundaries=None):
             continue
         tail, head = tokens(a, language), tokens(b, language)
         cjk = any(_cjk(char) for unit, _, _ in (*tail[-48:], *head[:48]) for char in unit)
-        limit = min(64 if cjk else 32, math.floor(shared * (16 if cjk else 8)))
+        limit = _search_limit(shared, cjk)
         density = (len(tail) / (left.input_end - left.input_start)
                    + len(head) / (right.input_end - right.input_start)) / 2
         expected = shared * min(16 if cjk else 8, density)
