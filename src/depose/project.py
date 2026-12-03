@@ -704,7 +704,9 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
                     unsafe_windows.add(left.id)
             if left.id in preserved_chunk_only or right.id in preserved_chunk_only:
                 prior = prior_by_pair.get(pair)
-                if prior is not None:
+                if prior is not None and (
+                    pair in origins or (left.id in chunk_only_windows and right.id in chunk_only_windows)
+                ):
                     preserved_boundaries[pair] = (
                         prior if (pair not in origins or "source_overlap" in prior)
                         else {**prior, "source_overlap": origins[pair]}

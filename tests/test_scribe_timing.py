@@ -2144,7 +2144,9 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
     overlap = "seven eight trees" if mode == "language-shift-with-unaffected" else "telling you what it thinks"
     left = f"7 examples {overlap}"
     right = f"{overlap} 2 examples" if mode == "right-normalized" else f"{overlap} next example"
-    texts = [left, right, "Final line"] if third_window else [left, right]
+    clipped = mode == "language-shift-with-unaffected"
+    ending = "Outside final line" if clipped else "Final line"
+    texts = [left, right, ending] if third_window else [left, right]
     duration = 23 if len(texts) == 3 else 15
 
     def units(text, starts, replacement=None):
@@ -2162,8 +2164,8 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
             return units(text, [*starts, 8.12, 8.42], (0, "seven"))
         if mode == "right-normalized" and text == right:
             return units(text, [0.1, 0.3, 0.5, 1.1, 1.4, 2.0, 2.3], (5, "two"))
-        if third_window and text == "Final line":
-            return units(text, [2.0, 2.3])
+        if third_window and text == ending:
+            return units(text, [0.1, 2.0, 2.3] if clipped else [2.0, 2.3])
         return units(text, [None] * len(text.split()))
 
     root, src_bundle, enr_bundle, _, src_primary, enr, primary = _run_public_enrich_scribe(
@@ -2177,7 +2179,8 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
     expected_full = projection_text(src_header, src_utts)
     enr_header, enr_rows = read_projection(enr_bundle)
     enr_utts = tuple(row for row in enr_rows if isinstance(row, Utterance))
-    assert projection_text(enr_header, enr_utts) == expected_full
+    expected_reading = expected_full.replace("Outside final line", "final line") if clipped else expected_full
+    assert projection_text(enr_header, enr_utts) == expected_reading
     assert expected_full.count(overlap) == 1
 
     # Recorded-cut pair keeps exact coarse text, intervals, cue IDs, suppliers, and merged boundary.
@@ -2196,7 +2199,11 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
 
     if third_window:
         third = primary["utterances"][2]
-        assert third["text"] == "Final line" and third["timing_origin"] == "aligned"
+        assert third["text"] == ("final line" if clipped else "Final line")
+        assert third["timing_origin"] == "aligned"
+        adjacent = enr_header.options["chunk_text_overlap"]["boundaries"][1]
+        assert adjacent["reason"] == "missing-incomplete-or-timed-output"
+        assert "right_window" not in adjacent
         expected_quality = ["aligned", "chunk-only"]
     else:
         expected_quality = ["chunk-only"]
@@ -2207,6 +2214,8 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
         assert verify_conversion(enr_bundle, out) == ()
         assert descriptor.converter.options["timing_quality"] == expected_quality
         body = out.read_text()
+        if clipped:
+            assert "final line" in body and "Outside" not in body
         assert body.count(overlap) == 1
         assert all(body.split().count(word) == 1 for word in overlap.split())
         assert "seven examples" not in body and "two examples" not in body
