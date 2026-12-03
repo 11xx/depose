@@ -567,12 +567,17 @@ using the timed window's pre-filter word ownership for that exact occurrence:
   recording `partial-timed-overlap`. Dropping the entire matched phrase into
   left padding leaves the left window intact and records
   `missing-incomplete-or-timed-output`.
-- When a newly aligned window has a non-monotonic drop across the matched
-  phrase, or simultaneous prefix and suffix cuts on a chunk-only middle window
-  collide or leave empty text, safe partial recovery cannot be represented; the
-  merge declines that alignment and preserves the original selected coarse text
-  and timing. When both neighbors are timed, word-midpoint core ownership
-  governs each window and the boundary records
+- When a newly aligned window cannot prove correspondence with the recorded
+  overlap occurrence (for example, when alignment rewrites or normalizes tokens),
+  has a non-monotonic drop across the matched phrase, or would cause a cut (or
+  colliding cuts on a chunk-only neighbor) to leave empty text or collide with
+  an adjacent coarse cut, the merge declines that alignment and preserves the
+  prior selected text, timing, cue identity, and boundary lineage (whether
+  coarse or previously aligned). When a carried (already-timed) neighbor on a
+  recorded-cut boundary has uncertain ownership, the merge preserves the
+  chunk-only neighbor's prior selected text, identity, and boundary record
+  instead of restoring raw text. When both neighbors are timed, word-midpoint
+  core ownership governs each window and the boundary records
   `missing-incomplete-or-timed-output`.
 
 Reconciled and deactivated boundaries preserve their original cut metadata in
@@ -584,9 +589,12 @@ a reconciled boundary keep their prior IDs and supplier metadata; changed or
 restored chunk-only utterances link to the preceding rows through
 `source_utterance_ids`.
 
-Historical projections without ownership metadata replay without text cuts. If
-no window accepts alignment, the source text and ownership header pass through
-unchanged. Fully removed text segments produce no utterance or subtitle cue,
-and text review flags describe the owned text. Restored units use their
-regenerated native review flags; merge-level reviews retain their window
-attribution without duplicating flags for the same target and reason.
+Historical projections without ownership metadata replay without text cuts
+during evidence viewing and export; when a later enrichment accepts alignment
+on another window, remaining chunk-only pairs are cut normally and record fresh
+boundary decisions in the enriched projection's header. If no window accepts
+alignment, the source text and ownership header pass through unchanged. Fully
+removed text segments produce no utterance or subtitle cue, and text review
+flags describe the owned text. Restored units use their regenerated native
+review flags; merge-level reviews retain their window attribution without
+duplicating flags for the same target and reason.

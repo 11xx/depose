@@ -288,6 +288,64 @@ def _tail_matches_phrase(tokens, phrase, trailing):
     return start, end
 
 
+def _unique_subsequence_at(haystack, needle, index):
+    width = len(needle)
+    if width == 0 or index < 0 or index + width > len(haystack) or haystack[index:index + width] != needle:
+        return False
+    return not any(
+        pos != index and haystack[pos:pos + width] == needle
+        for pos in range(len(haystack) - width + 1)
+    )
+
+
+def _source_left_retained_units(origin, prior, *, source_tokens, raw_tokens, ref_start, ref_end, phrase, trailing):
+    size = len(phrase)
+    recorded = prior.get("retained_left_units") if isinstance(prior, dict) else None
+    if type(recorded) is int and 0 <= recorded <= size:
+        return recorded
+    if not source_tokens:
+        return 0
+    if source_tokens == raw_tokens:
+        return size
+    for count in range(size, -1, -1):
+        if source_tokens == raw_tokens[:ref_start + count]:
+            return count
+    if (isinstance(prior, dict) and prior.get("merged")
+            and prior.get("owner") == origin.get("owner")
+            and prior.get("normalized_units") == phrase
+            and _tail_matches_phrase(source_tokens, phrase, trailing) is not None
+            and len(source_tokens) <= len(raw_tokens)
+            and raw_tokens[len(raw_tokens) - len(source_tokens):] == source_tokens):
+        return size
+    if len(source_tokens) >= size + trailing:
+        if _unique_subsequence_at(raw_tokens, source_tokens, len(raw_tokens) - len(source_tokens)):
+            return size
+    if trailing and len(source_tokens) >= size:
+        if _unique_subsequence_at(raw_tokens, source_tokens, ref_end - len(source_tokens)):
+            return size
+    return None
+
+
+def _source_right_retained_left_units(prior, *, source_tokens, raw_tokens, leading, phrase):
+    size = len(phrase)
+    recorded = prior.get("retained_left_units") if isinstance(prior, dict) else None
+    if type(recorded) is int and 0 <= recorded <= size:
+        return recorded
+    if not source_tokens:
+        return size
+    for count in range(size, -1, -1):
+        if source_tokens == raw_tokens[leading + count:]:
+            return count
+    if source_tokens == raw_tokens:
+        return 0
+    for count in range(size, -1, -1):
+        if _unique_subsequence_at(raw_tokens, source_tokens, leading + count):
+            return count
+    if leading and _unique_subsequence_at(raw_tokens, source_tokens, 0):
+        return 0
+    return None
+
+
 def _left_retained_units(origin, prior, *, left_source, left_raw, left_merged, in_windows,
                          preserved_source_texts, candidate_entries, verbatim, language):
     phrase = origin.get("normalized_units")
@@ -305,25 +363,11 @@ def _left_retained_units(origin, prior, *, left_source, left_raw, left_merged, i
         return None
     ref_start, ref_end = ref_span
     source_tokens = [unit for unit, _, _ in overlap_tokens(sep.join(u.text for u in left_source), boundary_language)]
-    if not in_windows:
-        recorded = prior.get("retained_left_units") if isinstance(prior, dict) else None
-        if type(recorded) is int and 0 <= recorded <= size:
-            return recorded
-        if isinstance(prior, dict) and prior.get("merged") and prior.get("owner") == origin.get("owner"):
-            return size
-        if _tail_matches_phrase(source_tokens, phrase, trailing) is not None:
-            return size
-        for count in range(size, -1, -1):
-            if source_tokens == raw_tokens[:ref_start + count]:
-                return count
-        return 0
-    if preserved_source_texts:
-        if _tail_matches_phrase(source_tokens, phrase, trailing) is not None:
-            return size
-        recorded = prior.get("retained_left_units") if isinstance(prior, dict) else None
-        if type(recorded) is int and 0 <= recorded <= size:
-            return recorded
-        return 0
+    if not in_windows or preserved_source_texts:
+        return _source_left_retained_units(
+            origin, prior, source_tokens=source_tokens, raw_tokens=raw_tokens,
+            ref_start=ref_start, ref_end=ref_end, phrase=phrase, trailing=trailing,
+        )
     if candidate_entries:
         lineage = _window_lineage_tokens(candidate_entries, verbatim=verbatim, language=boundary_language)
         cand_tokens = [unit for unit, _ in lineage]
@@ -335,7 +379,10 @@ def _left_retained_units(origin, prior, *, left_source, left_raw, left_merged, i
         cand_prefix = "".join(cand_tokens[:cand_start])
         cand_suffix = "".join(cand_tokens[cand_end:])
         references = [(raw_tokens, ref_span)]
-        if (src_span := _tail_matches_phrase(source_tokens, phrase, trailing)) is not None:
+        recorded = prior.get("retained_left_units") if isinstance(prior, dict) else None
+        if (not (type(recorded) is int and recorded < size)
+                and (src_span := _tail_matches_phrase(source_tokens, phrase, trailing)) is not None
+                and _unique_subsequence_at(raw_tokens, source_tokens, len(raw_tokens) - len(source_tokens))):
             references.append((source_tokens, src_span))
         if not any(
             cand_prefix == "".join(toks[:s]) and cand_suffix == "".join(toks[e:])
@@ -381,31 +428,19 @@ def _right_retained_left_units(origin, prior, *, right_source, right_raw, right_
     if len(raw_tokens) < leading + size or raw_tokens[leading:leading + size] != phrase:
         return None
     source_tokens = [unit for unit, _, _ in overlap_tokens(sep.join(u.text for u in right_source), boundary_language)]
-    if not in_windows:
-        recorded = prior.get("retained_left_units") if isinstance(prior, dict) else None
-        if type(recorded) is int and 0 <= recorded <= size:
-            return recorded
-        for count in range(size, -1, -1):
-            if source_tokens == raw_tokens[leading + count:]:
-                return count
-        if source_tokens == raw_tokens:
-            return 0
-        return size
-    if preserved_source_texts:
-        for count in range(size, -1, -1):
-            if source_tokens == raw_tokens[leading + count:]:
-                return count
-        if source_tokens == raw_tokens:
-            return 0
-        recorded = prior.get("retained_left_units") if isinstance(prior, dict) else None
-        if type(recorded) is int and 0 <= recorded <= size:
-            return recorded
-        return size
+    if not in_windows or preserved_source_texts:
+        return _source_right_retained_left_units(
+            prior, source_tokens=source_tokens, raw_tokens=raw_tokens,
+            leading=leading, phrase=phrase,
+        )
     if candidate_entries:
         lineage = _window_lineage_tokens(candidate_entries, verbatim=verbatim, language=boundary_language)
         cand_tokens = [unit for unit, _ in lineage]
         cand_kept = [kept for _, kept in lineage]
-        if cand_tokens != raw_tokens:
+        if len(cand_tokens) < leading + size or cand_tokens[leading:leading + size] != phrase:
+            return None
+        if ("".join(cand_tokens[:leading]) != "".join(raw_tokens[:leading])
+                or "".join(cand_tokens[leading + size:]) != "".join(raw_tokens[leading + size:])):
             return None
         kept_vec = cand_kept[leading:leading + size]
         dropped = 0
@@ -466,6 +501,33 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
         if isinstance(b, dict) and "left" in b and "right" in b
     }
     prefix_cuts, suffix_cuts, reconciled, origins, unsafe_windows = {}, {}, {}, {}, set()
+    preserved_chunk_only, preserved_boundaries, cut_owners = set(), {}, {}
+
+    def _raw_text(window_id):
+        raw_utts = raw_by_window.get(window_id, ())
+        verbatim = any(
+            raw_units.get(str(u.id), {}).get("verbatim_fragments") for u in raw_utts
+        ) or any(
+            original_units.get(str(u.id), {}).get("verbatim_fragments") for u in source_by_window.get(window_id, ())
+        )
+        return raw_utts, verbatim, ("" if verbatim else " ").join(u.text for u in raw_utts)
+
+    def _handle_unproven(timed_id, chunk_only_id, pair, prior, origin):
+        if timed_id in windows:
+            unsafe_windows.add(timed_id)
+        else:
+            preserved_chunk_only.add(chunk_only_id)
+            preserved_boundaries[pair] = (
+                prior if "source_overlap" in prior else {**prior, "source_overlap": origin}
+            )
+
+    def _reject_or_preserve(window_id):
+        owners = cut_owners.get(window_id)
+        if owners:
+            unsafe_windows.update(owners)
+        else:
+            preserved_chunk_only.add(window_id)
+
     for left, right in zip(plan.chunks, plan.chunks[1:]):
         pair = (left.id, right.id)
         prior = prior_by_pair.get(pair)
@@ -485,20 +547,8 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
         trailing = origin.get("left_trailing_units", 0)
         leading = origin.get("right_leading_units", 0)
         boundary_language = origin.get("language") if "language" in origin else language
-        left_raw = raw_by_window.get(left.id, ())
-        right_raw = raw_by_window.get(right.id, ())
-        left_verbatim = any(
-            raw_units.get(str(u.id), {}).get("verbatim_fragments") for u in left_raw
-        ) or any(
-            original_units.get(str(u.id), {}).get("verbatim_fragments") for u in source_by_window.get(left.id, ())
-        )
-        right_verbatim = any(
-            raw_units.get(str(u.id), {}).get("verbatim_fragments") for u in right_raw
-        ) or any(
-            original_units.get(str(u.id), {}).get("verbatim_fragments") for u in source_by_window.get(right.id, ())
-        )
-        left_raw_text = ("" if left_verbatim else " ").join(u.text for u in left_raw)
-        right_raw_text = ("" if right_verbatim else " ").join(u.text for u in right_raw)
+        left_raw, left_verbatim, left_raw_text = _raw_text(left.id)
+        right_raw, right_verbatim, right_raw_text = _raw_text(right.id)
         if not left_chunk_only and right_chunk_only:
             left_merged = contributed_by_window.get(left.id, ()) if left.id in windows else source_by_window.get(left.id, ())
             retained = _left_retained_units(
@@ -512,14 +562,12 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
                 verbatim=left_verbatim,
                 language=language,
             )
-            if retained == "unsafe":
-                if left.id in windows:
-                    unsafe_windows.add(left.id)
-                continue
-            if retained is None:
+            if retained == "unsafe" or retained is None:
+                _handle_unproven(left.id, right.id, pair, prior, origin)
                 continue
             head = overlap_tokens(right_raw_text, boundary_language)
-            if len(head) <= leading + size or [t[0] for t in head[leading:leading + size]] != phrase:
+            if len(head) < leading + size or [t[0] for t in head[leading:leading + size]] != phrase:
+                _handle_unproven(left.id, right.id, pair, prior, origin)
                 continue
             if retained == 0:
                 reconciled[pair] = {
@@ -529,8 +577,16 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
                     "retained_left_units": 0, "source_overlap": origin,
                 }
             else:
+                if len(head) <= leading + retained:
+                    _handle_unproven(left.id, right.id, pair, prior, origin)
+                    continue
                 cut = head[leading + retained][1]
+                if not right_raw_text[cut:].strip():
+                    _handle_unproven(left.id, right.id, pair, prior, origin)
+                    continue
                 prefix_cuts[right.id] = cut
+                if left.id in windows:
+                    cut_owners.setdefault(right.id, set()).add(left.id)
                 reconciled[pair] = {
                     "left": left.id, "right": right.id, "rule": RULE,
                     "shared_input_seconds": shared, "merged": True,
@@ -558,16 +614,14 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
                 verbatim=right_verbatim,
                 language=language,
             )
-            if retained_left == "unsafe":
-                if right.id in windows:
-                    unsafe_windows.add(right.id)
-                continue
-            if retained_left is None:
+            if retained_left == "unsafe" or retained_left is None:
+                _handle_unproven(right.id, left.id, pair, prior, origin)
                 continue
             tail = overlap_tokens(left_raw_text, boundary_language)
             tail_units = [t[0] for t in tail]
             span = _tail_matches_phrase(tail_units, phrase, trailing)
             if span is None:
+                _handle_unproven(right.id, left.id, pair, prior, origin)
                 continue
             left_start, _ = span
             if retained_left == size:
@@ -579,7 +633,12 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
                 }
             else:
                 cut_end = tail[left_start + retained_left][1]
+                if not left_raw_text[:cut_end].strip():
+                    _handle_unproven(right.id, left.id, pair, prior, origin)
+                    continue
                 suffix_cuts[left.id] = cut_end
+                if right.id in windows:
+                    cut_owners.setdefault(left.id, set()).add(right.id)
                 reconciled[pair] = {
                     "left": left.id, "right": right.id, "rule": RULE,
                     "shared_input_seconds": shared, "merged": True,
@@ -595,18 +654,66 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
                     "source_overlap": origin,
                 }
     # Ensure simultaneous prefix + suffix cuts on the same chunk-only window leave nonempty text.
+    for window in set(prefix_cuts) & set(suffix_cuts):
+        _, _, raw_text = _raw_text(window)
+        if prefix_cuts[window] >= suffix_cuts[window] or not raw_text[prefix_cuts[window]:suffix_cuts[window]].strip():
+            _reject_or_preserve(window)
+    # Ensure a mixed-boundary cut does not collide with an adjacent coarse chunk-only cut.
     for left, right in zip(plan.chunks, plan.chunks[1:]):
-        for window in (left.id, right.id):
-            if window in prefix_cuts and window in suffix_cuts:
-                raw_utts = raw_by_window.get(window, ())
-                verbatim = any(raw_units.get(str(u.id), {}).get("verbatim_fragments") for u in raw_utts)
-                raw_text = ("" if verbatim else " ").join(u.text for u in raw_utts)
-                if prefix_cuts[window] >= suffix_cuts[window] or not raw_text[prefix_cuts[window]:suffix_cuts[window]].strip():
-                    if left.id in windows:
-                        unsafe_windows.add(left.id)
-                    if right.id in windows:
-                        unsafe_windows.add(right.id)
-    return prefix_cuts, suffix_cuts, reconciled, origins, unsafe_windows
+        pair = (left.id, right.id)
+        origin = origins.get(pair)
+        if origin is None or left.id not in chunk_only_windows or right.id not in chunk_only_windows:
+            continue
+        if right.id in suffix_cuts:
+            prior_prefix = origin.get("right_prefix_characters")
+            if type(prior_prefix) is int:
+                _, _, right_text = _raw_text(right.id)
+                if prior_prefix >= suffix_cuts[right.id] or not right_text[prior_prefix:suffix_cuts[right.id]].strip():
+                    _reject_or_preserve(right.id)
+        if left.id in prefix_cuts:
+            _, _, left_text = _raw_text(left.id)
+            boundary_language = origin.get("language") if "language" in origin else language
+            rem_tokens = [t[0] for t in overlap_tokens(left_text[prefix_cuts[left.id]:], boundary_language)]
+            span = _tail_matches_phrase(rem_tokens, origin["normalized_units"], origin.get("left_trailing_units", 0))
+            if span is None or span[0] == 0:
+                _reject_or_preserve(left.id)
+    if preserved_chunk_only:
+        changed = True
+        while changed:
+            changed = False
+            for left, right in zip(plan.chunks, plan.chunks[1:]):
+                pair = (left.id, right.id)
+                if pair not in origins:
+                    continue
+                if left.id in chunk_only_windows and right.id in chunk_only_windows:
+                    if left.id in preserved_chunk_only and right.id not in preserved_chunk_only:
+                        preserved_chunk_only.add(right.id)
+                        changed = True
+                    elif right.id in preserved_chunk_only and left.id not in preserved_chunk_only:
+                        preserved_chunk_only.add(left.id)
+                        changed = True
+        for left, right in zip(plan.chunks, plan.chunks[1:]):
+            pair = (left.id, right.id)
+            if pair in origins:
+                if left.id in preserved_chunk_only and right.id in windows:
+                    unsafe_windows.add(right.id)
+                if right.id in preserved_chunk_only and left.id in windows:
+                    unsafe_windows.add(left.id)
+            if left.id in preserved_chunk_only or right.id in preserved_chunk_only:
+                prior = prior_by_pair.get(pair)
+                if prior is not None:
+                    preserved_boundaries[pair] = (
+                        prior if (pair not in origins or "source_overlap" in prior)
+                        else {**prior, "source_overlap": origins[pair]}
+                    )
+                reconciled.pop(pair, None)
+                if left.id in preserved_chunk_only:
+                    prefix_cuts.pop(left.id, None)
+                    suffix_cuts.pop(left.id, None)
+                if right.id in preserved_chunk_only:
+                    prefix_cuts.pop(right.id, None)
+                    suffix_cuts.pop(right.id, None)
+    return prefix_cuts, suffix_cuts, reconciled, origins, unsafe_windows, preserved_chunk_only, preserved_boundaries
 
 
 def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(),
@@ -718,6 +825,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     }
     prior_boundaries = (source.header.options.get("chunk_text_overlap") or {}).get("boundaries") or ()
     prefix_cuts, suffix_cuts, reconciled_boundaries, boundary_origins = {}, {}, {}, {}
+    preserved_chunk_only, preserved_boundaries = set(), {}
     if raw_source is not None and plan is not None and prior_boundaries:
         candidate_ownership = dict(candidate.window_ownership)
         completed = set(raw_source.completed_windows)
@@ -731,7 +839,8 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                 if w in completed and raw_by_window.get(w)
                 and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in raw_by_window[w])
             }
-            prefix_cuts, suffix_cuts, reconciled_boundaries, boundary_origins, unsafe_windows = (
+            (prefix_cuts, suffix_cuts, reconciled_boundaries, boundary_origins,
+             unsafe_windows, preserved_chunk_only, preserved_boundaries) = (
                 _reconcile_overlap_boundaries(
                     plan,
                     prior_boundaries=prior_boundaries,
@@ -756,7 +865,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
             if not windows:
                 return replace(source, flags=_dedupe_flags((*source.flags, *flags)),
                                header=replace(candidate.header, options=source.header.options))
-    restored_windows = (source_chunk_only - windows) if raw_source is not None else set()
+    restored_windows = (source_chunk_only - windows - preserved_chunk_only) if raw_source is not None else set()
     restored_list = []
     if raw_source is not None:
         for window in dict.fromkeys(raw_units[str(u.id)]["window"] for u in raw_source.utterances):
@@ -827,12 +936,15 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     boundaries = source.header.options.get("chunk_text_overlap")
     if raw_source is not None and plan is not None:
         utterances, units, boundaries = _owned_text(utterances, units, plan, raw_source.completed_windows, language,
-                                                   empty_windows=set(raw_source.empty_windows) - windows)
-        if reconciled_boundaries or boundary_origins:
+                                                   empty_windows=set(raw_source.empty_windows) - windows,
+                                                   excluded_windows=preserved_chunk_only)
+        if reconciled_boundaries or boundary_origins or preserved_boundaries:
             merged_boundaries = []
             for item in boundaries["boundaries"]:
                 pair = (item["left"], item["right"])
-                if pair in reconciled_boundaries:
+                if pair in preserved_boundaries:
+                    merged_boundaries.append(preserved_boundaries[pair])
+                elif pair in reconciled_boundaries:
                     merged_boundaries.append(reconciled_boundaries[pair])
                 elif pair in boundary_origins and "source_overlap" not in item:
                     merged_boundaries.append({**item, "source_overlap": boundary_origins[pair]})
@@ -959,13 +1071,14 @@ def _text_reviews(utterances, units, policy, repeated_windows=()):
     return flags
 
 
-def _owned_text(utterances, units, plan, completed, language, *, empty_windows=()):
+def _owned_text(utterances, units, plan, completed, language, *, empty_windows=(), excluded_windows=()):
     by_chunk = {chunk.id: [] for chunk in plan.chunks}
     for utterance in utterances:
         by_chunk[units[str(utterance.id)]["window"]].append(utterance)
     verbatim = {unit["window"] for unit in units.values() if unit.get("verbatim_fragments")}
     texts = {identifier: ("" if identifier in verbatim else " ").join(u.text for u in items)
              if (items or identifier in empty_windows) and identifier in completed
+             and identifier not in excluded_windows
              and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in items)
              else None for identifier, items in by_chunk.items()}
     cuts, boundaries = own_chunk_text(plan.chunks, texts, language=language)

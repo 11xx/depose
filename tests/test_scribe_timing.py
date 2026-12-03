@@ -1952,3 +1952,313 @@ def test_overlap_ownership_handles_repeated_words_chains_trailing_units_and_stru
     ]
     assert merged_s.utterances[3].id == src_s.utterances[3].id
     assert merged_s.header.options["chunk_text_overlap"]["boundaries"][0]["merged"]
+
+    # 5. Non-numeral token rewrite in either direction is unproven and rejected, preserving coarse IDs and boundaries.
+    plan_rn, map_rn, (rn_left, rn_right) = make_plan([(0, 8, 0, 9), (8, 15, 7, 15)], 15, "non-numeral-rewrite")
+    lt_mr = "Mr examples telling you what it thinks"
+    rt_dr = "telling you what it thinks Dr examples"
+    rows_rn = (
+        {"record": "audio", "sample_rate": RATE},
+        *chunk_rows(rn_left, {"native": {"text": lt_mr, "words": [], "word_joiner": " "}}),
+        *chunk_rows(rn_right, {"native": {"text": rt_dr, "words": [], "word_joiner": " "}}),
+    )
+    src_rn = project(rows_rn, plan_rn, map_rn, job_id=job, references=(), language="en")
+    raw_rn = project(rows_rn, plan_rn, map_rn, job_id=job, references=(), language="en", text_ownership=False)
+    assert [u.text for u in src_rn.utterances] == [lt_mr, "Dr examples"]
+    left_rewritten = [
+        {"word": ("Mister" if i == 0 else w), "start": 6.0 + i * 0.2 if i < 5 else 8.12 + (i - 5) * 0.3,
+         "end": 6.1 + i * 0.2 if i < 5 else 8.22 + (i - 5) * 0.3}
+        for i, w in enumerate(lt_mr.split())
+    ]
+    cand_rn_left = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(rn_left, {"native": {"text": lt_mr, "words": left_rewritten,
+                                          "timing_origin": "aligned", "word_joiner": " "}}),
+         *chunk_rows(rn_right, {"native": {"text": rt_dr, "words": [], "word_joiner": " "}})),
+        plan_rn, map_rn, job_id=job, references=(), language="en", text_ownership=False,
+    )
+    merged_rn_left = merge_timing(src_rn, cand_rn_left, aligned_windows=(rn_left.id,), raw_source=raw_rn, plan=plan_rn, language="en")
+    assert [(u.text, u.id, u.timing_origin) for u in merged_rn_left.utterances] == [
+        (u.text, u.id, TimingOrigin.CHUNK_ONLY) for u in src_rn.utterances
+    ]
+    right_rewritten = [
+        {"word": ("Doctor" if i == 5 else w), "start": 0.1 + i * 0.2 if i < 3 else 1.1 + (i - 3) * 0.3,
+         "end": 0.2 + i * 0.2 if i < 3 else 1.2 + (i - 3) * 0.3}
+        for i, w in enumerate(rt_dr.split())
+    ]
+    cand_rn_right = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(rn_left, {"native": {"text": lt_mr, "words": [], "word_joiner": " "}}),
+         *chunk_rows(rn_right, {"native": {"text": rt_dr, "words": right_rewritten,
+                                           "timing_origin": "aligned", "word_joiner": " "}})),
+        plan_rn, map_rn, job_id=job, references=(), language="en", text_ownership=False,
+    )
+    merged_rn_right = merge_timing(src_rn, cand_rn_right, aligned_windows=(rn_right.id,), raw_source=raw_rn, plan=plan_rn, language="en")
+    assert [(u.text, u.id, u.timing_origin) for u in merged_rn_right.utterances] == [
+        (u.text, u.id, TimingOrigin.CHUNK_ONLY) for u in src_rn.utterances
+    ]
+
+    # 6. Carried prior-aligned window with uncertain ownership preserves its chunk-only neighbor instead of restoring raw.
+    from dataclasses import replace as dc_replace
+    plan_c, map_c, (c_a, c_b, c_c) = make_plan([(0, 8, 0, 9), (8, 15, 7, 16), (15, 22, 14, 22)], 22, "carried-uncertain")
+    t_a = "7 examples telling you what it thinks"
+    t_b = "telling you what it thinks middle alpha"
+    t_c = "Unrelated final line"
+    rows_c = (
+        {"record": "audio", "sample_rate": RATE},
+        *chunk_rows(c_a, {"native": {"text": t_a, "words": [], "word_joiner": " "}}),
+        *chunk_rows(c_b, {"native": {"text": t_b, "words": [], "word_joiner": " "}}),
+        *chunk_rows(c_c, {"native": {"text": t_c, "words": [], "word_joiner": " "}}),
+    )
+    src_c = project(rows_c, plan_c, map_c, job_id=job, references=())
+    raw_c = project(rows_c, plan_c, map_c, job_id=job, references=(), text_ownership=False)
+    carried_a = dc_replace(
+        src_c.utterances[0], text="seven examples telling you what", start=6.0, end=6.9,
+        timing_origin=TimingOrigin.ALIGNED,
+    )
+    carried_b = dc_replace(src_c.utterances[1], text="it thinks middle alpha")
+    prior_bounds_c = list(src_c.header.options["chunk_text_overlap"]["boundaries"])
+    prior_bounds_c[0] = {
+        "left": c_a.id, "right": c_b.id, "rule": prior_bounds_c[0]["rule"],
+        "shared_input_seconds": 2.0, "merged": False, "reason": "missing-incomplete-or-timed-output",
+        "source_overlap": {k: prior_bounds_c[0][k] for k in (
+            "owner", "language", "normalized_units", "left_trailing_units",
+            "right_leading_units", "left_tail", "removed_right_prefix", "right_prefix_characters",
+        ) if k in prior_bounds_c[0]},
+    }
+    src_carried = dc_replace(
+        src_c,
+        utterances=(carried_a, carried_b, src_c.utterances[2]),
+        header=dc_replace(src_c.header, options={
+            **src_c.header.options,
+            "chunk_text_overlap": {**src_c.header.options["chunk_text_overlap"], "boundaries": prior_bounds_c},
+        }),
+    )
+    c_c_words = [{"word": w, "start": 2.0 + i * 0.3, "end": 2.2 + i * 0.3} for i, w in enumerate(t_c.split())]
+    cand_c = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(c_a, {"native": {"text": t_a, "words": [], "word_joiner": " "}}),
+         *chunk_rows(c_b, {"native": {"text": t_b, "words": [], "word_joiner": " "}}),
+         *chunk_rows(c_c, {"native": {"text": t_c, "words": c_c_words, "timing_origin": "aligned", "word_joiner": " "}})),
+        plan_c, map_c, job_id=job, references=(), text_ownership=False,
+    )
+    merged_c = merge_timing(src_carried, cand_c, aligned_windows=(c_c.id,), raw_source=raw_c, plan=plan_c)
+    assert [(u.text, u.timing_origin) for u in merged_c.utterances] == [
+        ("seven examples telling you what", TimingOrigin.ALIGNED),
+        ("it thinks middle alpha", TimingOrigin.CHUNK_ONLY),
+        ("Unrelated final line", TimingOrigin.ALIGNED),
+    ]
+    assert merged_c.utterances[0].id == carried_a.id
+    assert merged_c.utterances[1].id == carried_b.id
+
+    # 7. Carried uncertain boundary touching a newly aligned right neighbor across a recorded cut declines the new alignment.
+    plan_cu, map_cu, (cu0, cu1, cu2) = make_plan([(0, 8, 0, 9), (8, 15, 7, 16), (15, 22, 14, 22)], 22, "carried-edge")
+    ut0 = "7 examples telling you what it thinks"
+    ut1 = "telling you what it thinks middle alpha beta gamma delta"
+    ut2 = "alpha beta gamma delta final example"
+    rows_cu = (
+        {"record": "audio", "sample_rate": RATE},
+        *chunk_rows(cu0, {"native": {"text": ut0, "words": [], "word_joiner": " "}}),
+        *chunk_rows(cu1, {"native": {"text": ut1, "words": [], "word_joiner": " "}}),
+        *chunk_rows(cu2, {"native": {"text": ut2, "words": [], "word_joiner": " "}}),
+    )
+    src_cu = project(rows_cu, plan_cu, map_cu, job_id=job, references=())
+    raw_cu = project(rows_cu, plan_cu, map_cu, job_id=job, references=(), text_ownership=False)
+    carried_cu0 = dc_replace(
+        src_cu.utterances[0], text="seven examples telling you what", start=6.0, end=6.9,
+        timing_origin=TimingOrigin.ALIGNED,
+    )
+    carried_cu1 = dc_replace(src_cu.utterances[1], text="it thinks middle alpha beta gamma delta")
+    cu_bounds = list(src_cu.header.options["chunk_text_overlap"]["boundaries"])
+    cu_bounds[0] = {
+        "left": cu0.id, "right": cu1.id, "rule": cu_bounds[0]["rule"],
+        "shared_input_seconds": 2.0, "merged": False, "reason": "missing-incomplete-or-timed-output",
+        "source_overlap": {k: cu_bounds[0][k] for k in (
+            "owner", "language", "normalized_units", "left_trailing_units",
+            "right_leading_units", "left_tail", "removed_right_prefix", "right_prefix_characters",
+        ) if k in cu_bounds[0]},
+    }
+    src_cu_carried = dc_replace(
+        src_cu,
+        utterances=(carried_cu0, carried_cu1, src_cu.utterances[2]),
+        header=dc_replace(src_cu.header, options={
+            **src_cu.header.options,
+            "chunk_text_overlap": {**src_cu.header.options["chunk_text_overlap"], "boundaries": cu_bounds},
+        }),
+    )
+    cu2_partial = [
+        {"word": w, "start": 0.1 + i * 0.2 if i < 2 else 1.2 + (i - 2) * 0.3,
+         "end": 0.2 + i * 0.2 if i < 2 else 1.4 + (i - 2) * 0.3}
+        for i, w in enumerate(ut2.split())
+    ]
+    cand_cu = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(cu0, {"native": {"text": ut0, "words": [], "word_joiner": " "}}),
+         *chunk_rows(cu1, {"native": {"text": ut1, "words": [], "word_joiner": " "}}),
+         *chunk_rows(cu2, {"native": {"text": ut2, "words": cu2_partial, "timing_origin": "aligned", "word_joiner": " "}})),
+        plan_cu, map_cu, job_id=job, references=(), text_ownership=False,
+    )
+    merged_cu = merge_timing(src_cu_carried, cand_cu, aligned_windows=(cu2.id,), raw_source=raw_cu, plan=plan_cu)
+    assert [(u.text, u.id, u.timing_origin) for u in merged_cu.utterances] == [
+        (u.text, u.id, u.timing_origin) for u in src_cu_carried.utterances
+    ]
+
+
+@pytest.mark.landing_cases("left-normalized", "right-normalized")
+@pytest.mark.parametrize("mode", ["left-normalized", "right-normalized", "left-normalized-with-unaffected"])
+def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_unproven(tmp_path, monkeypatch, mode):
+    """Unproven alignment at a recorded-cut mixed boundary preserves prior text, timing, IDs, and verified exports."""
+    overlap = "telling you what it thinks"
+    left = f"7 examples {overlap}"
+    right = f"{overlap} 2 examples" if mode == "right-normalized" else f"{overlap} next example"
+    texts = [left, right, "Final line"] if mode == "left-normalized-with-unaffected" else [left, right]
+    duration = 23 if len(texts) == 3 else 15
+
+    def units(text, starts, replacement=None):
+        words = text.split()
+        if replacement is not None:
+            words[replacement[0]] = replacement[1]
+        return [
+            {"word": w, "start": s, "end": (s + 0.1 if s is not None else None), "matched": s is not None}
+            for w, s in zip(words, starts, strict=True)
+        ]
+
+    def aligner(text):
+        if mode in ("left-normalized", "left-normalized-with-unaffected") and text == left:
+            return units(text, [6.0, 6.2, 6.4, 6.6, 6.8, 8.12, 8.42], (0, "seven"))
+        if mode == "right-normalized" and text == right:
+            return units(text, [0.1, 0.3, 0.5, 1.1, 1.4, 2.0, 2.3], (5, "two"))
+        if mode == "left-normalized-with-unaffected" and text == "Final line":
+            return units(text, [2.0, 2.3])
+        return units(text, [None] * len(text.split()))
+
+    root, src_bundle, enr_bundle, _, src_primary, enr, primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, f"unproven-{mode}", [{"text": t} for t in texts], aligner,
+        duration=duration, chunk_seconds=8, route="openai:gpt-transcribe", credentials={"openai": True},
+    )
+    assert enr.status.processing is Processing.SUCCEEDED and enr.problems == ()
+    assert verify_bundle(enr_bundle) == ()
+    src_header, src_rows = read_projection(src_bundle)
+    src_utts = tuple(row for row in src_rows if isinstance(row, Utterance))
+    expected_full = projection_text(src_header, src_utts)
+    enr_header, enr_rows = read_projection(enr_bundle)
+    enr_utts = tuple(row for row in enr_rows if isinstance(row, Utterance))
+    assert projection_text(enr_header, enr_utts) == expected_full
+    assert expected_full.count("telling you what") == 1
+    assert expected_full.count("it thinks") == 1
+
+    # Recorded-cut pair keeps exact coarse text, intervals, cue IDs, suppliers, and merged boundary.
+    for idx in (0, 1):
+        src_u, enr_u = src_primary["utterances"][idx], primary["utterances"][idx]
+        assert enr_u["id"] == src_u["id"]
+        assert enr_u["text"] == src_u["text"]
+        assert (round(enr_u["start"], 6), round(enr_u["end"], 6)) == (round(src_u["start"], 6), round(src_u["end"], 6))
+        assert enr_u["timing_origin"] == "chunk-only"
+    boundary = enr_header.options["chunk_text_overlap"]["boundaries"][0]
+    assert boundary["merged"] and boundary["owner"] == "chunk-1"
+    assert boundary["normalized_units"] == ["telling", "you", "what", "it", "thinks"]
+
+    if mode == "left-normalized-with-unaffected":
+        third = primary["utterances"][2]
+        assert third["text"] == "Final line" and third["timing_origin"] == "aligned"
+        expected_quality = ["aligned", "chunk-only"]
+    else:
+        expected_quality = ["chunk-only"]
+
+    for fmt in ("srt", "vtt"):
+        out = root / f"{mode}.{fmt}"
+        descriptor = convert(enr_bundle, format=fmt, output=out)
+        assert verify_conversion(enr_bundle, out) == ()
+        assert descriptor.converter.options["timing_quality"] == expected_quality
+        body = out.read_text()
+        assert body.count("telling you what") == 1
+        assert body.count("it thinks") == 1
+        assert "seven" not in body and "two" not in body
+
+
+@pytest.mark.landing_cases("unproven")
+@pytest.mark.parametrize("second_mode", ["unproven", "proven"])
+def test_public_repeat_enrich_and_earlier_repeat_reject_unproven_correspondence(tmp_path, monkeypatch, second_mode):
+    """Repeat enrichment with unproven normalization keeps prior aligned state and exact repeat counts."""
+    overlap = "telling you what it thinks"
+    left = f"{overlap} 7 examples walking beside the old city gates {overlap}"
+    right = f"{overlap} next example"
+    phase = {"mode": "partial"}
+
+    def aligner(text):
+        words = text.split()
+        if text == right:
+            return [{"word": w, "start": None, "end": None, "matched": False} for w in words]
+        assert text == left
+        if phase["mode"] == "partial":
+            starts = [1.0 + 0.30 * i for i in range(len(words) - 2)] + [8.12, 8.42]
+            return [{"word": w, "start": s, "end": s + 0.1, "matched": True} for w, s in zip(words, starts)]
+        if phase["mode"] == "unproven":
+            rewritten = ["seven" if w == "7" else w for w in words]
+            starts = [1.0 + 0.30 * i for i in range(len(words) - 1)] + [8.42]
+            return [{"word": w, "start": s, "end": s + 0.1, "matched": True} for w, s in zip(rewritten, starts)]
+        starts = [1.0 + 0.30 * i for i in range(len(words))]
+        return [{"word": w, "start": s, "end": s + 0.1, "matched": True} for w, s in zip(words, starts)]
+
+    root, src_bundle, first_bundle, _, _, first_outcome, first_primary = _run_public_enrich_scribe(
+        tmp_path, monkeypatch, f"repeat-{second_mode}", [{"text": left}, {"text": right}], aligner,
+        duration=15, chunk_seconds=8, route="openai:gpt-transcribe", credentials={"openai": True},
+    )
+    assert first_outcome.status.processing is Processing.SUCCEEDED and first_outcome.problems == ()
+    assert verify_bundle(first_bundle) == ()
+    assert [(u["text"], u["timing_origin"]) for u in first_primary["utterances"]] == [
+        (f"{overlap} 7 examples walking beside the old city gates telling you what", "aligned"),
+        ("it thinks next example", "chunk-only"),
+    ]
+    first_header, first_rows = read_projection(first_bundle)
+    first_text = projection_text(first_header, (r for r in first_rows if isinstance(r, Utterance)))
+    assert first_text.count("telling you what") == 2
+    assert first_text.count("it thinks") == 2
+
+    policy = ProviderPolicy(resolve(), as_of=OBSERVED_ON, credentials={"openai": True}, paths=LocalPaths())
+
+    def fake_worker(request_path, output_path, **options):
+        assets = verify_model(options["model_digest"], paths=policy.paths)
+        return transformer_worker.run_worker(
+            request_path, output_path, engine="qwen3-align", device="cpu", compute_type="float32",
+            model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"],
+            hub_cache=root / "align-cache",
+        )
+
+    src_before, first_before = tree(src_bundle), tree(first_bundle)
+    with JobStore(root / "jobs-repeat") as store:
+        phase["mode"] = second_mode
+        second_dir = root / f"second-{second_mode}"
+        outcome = enrich(
+            first_bundle, align=True, language="en", profile="cpu", store=store, policy=policy,
+            runner=TransportTools(duration=15), worker=fake_worker, bundle_dir=second_dir,
+        )
+        assert outcome.status.processing is Processing.SUCCEEDED and outcome.problems == ()
+        assert verify_bundle(second_dir) == ()
+        doc = view(second_dir)
+        sec_primary = next(r for r in doc["readings"] if r["id"] == doc["primary_reading_id"])
+        sec_header, sec_rows = read_projection(second_dir)
+        sec_text = projection_text(sec_header, (r for r in sec_rows if isinstance(r, Utterance)))
+        assert sec_text.count("telling you what") == 2
+        assert sec_text.count("it thinks") == 2
+        if second_mode == "unproven":
+            assert [u["id"] for u in sec_primary["utterances"]] == [u["id"] for u in first_primary["utterances"]]
+            assert [(u["text"], u["timing_origin"]) for u in sec_primary["utterances"]] == [
+                (u["text"], u["timing_origin"]) for u in first_primary["utterances"]
+            ]
+        else:
+            assert [(u["text"], u["timing_origin"]) for u in sec_primary["utterances"]] == [
+                (left, "aligned"),
+                ("next example", "chunk-only"),
+            ]
+            assert sec_text.count(overlap) == 2
+        for fmt in ("srt", "vtt"):
+            out = root / f"second-{second_mode}.{fmt}"
+            convert(second_dir, format=fmt, output=out)
+            assert verify_conversion(second_dir, out) == ()
+            body = out.read_text()
+            assert body.count("telling you what") == 2
+            assert body.count("it thinks") == 2
+            assert "seven" not in body
+    assert tree(src_bundle) == src_before
+    assert tree(first_bundle) == first_before
