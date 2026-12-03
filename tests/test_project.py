@@ -520,10 +520,12 @@ def test_rejected_speaker_alignment_keeps_flags_on_restored_units():
         merged = merge_timing(source, candidate, raw_source=raw, plan=plan)
     except (TypeError, AttributeError) as error:
         pytest.fail(f"Unusable speaker alignment did not preserve its prior reading: {error}")
-    assert [u.text for u in merged.utterances] == ["An example", "telling you what it thinks", "it thinks next example"]
+    assert [u.text for u in merged.utterances] == ["An example", "telling you what", "it thinks next example"]
     assert any(f.reason.startswith("alignment-text-mapping-unavailable:") for f in merged.flags)
     assert {f.utterance_id for f in merged.flags} <= {u.id for u in merged.utterances}
-    assert not merged.header.options["chunk_text_overlap"]["boundaries"][0]["merged"]
+    boundary = merged.header.options["chunk_text_overlap"]["boundaries"][0]
+    assert boundary["merged"] and boundary["reason"] == "partial-timed-overlap"
+    assert boundary["owner"] == b.id and boundary["retained_left_units"] == 3
 
 
 @pytest.mark.parametrize("speaker_fallback", [False, True])
@@ -549,13 +551,14 @@ def test_restored_segment_flags_keep_exact_targets_and_counts(speaker_fallback):
         segment(b, right, words=right_words, timing_origin="aligned", word_joiner=" "), end(b)], text_ownership=False)
     merged = merge_timing(source, candidate, raw_source=raw, plan=plan)
     targets = {u.text: u.id for u in merged.utterances}
-    expected = {"no-speech-low-logprob:": [targets[left]], "empty-output-in-vocal-region:": [targets[""]]}
+    expected_left = "An example telling you what"
+    expected = {"no-speech-low-logprob:": [targets[expected_left]], "empty-output-in-vocal-region:": [targets[""]]}
     for reason, identifiers in expected.items():
         assert [f.utterance_id for f in merged.flags if f.reason.startswith(reason)] == identifiers
     mapping_flags = [f for f in merged.flags if f.reason.startswith("alignment-text-mapping-unavailable:")]
     assert len(mapping_flags) == (2 if speaker_fallback else 0)
     if speaker_fallback:
-        assert {f.utterance_id for f in mapping_flags} == {targets[left], targets[""]}
+        assert {f.utterance_id for f in mapping_flags} == {targets[expected_left], targets[""]}
     assert len(merged.flags) == (4 if speaker_fallback else 2)
 
 

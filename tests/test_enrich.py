@@ -133,10 +133,16 @@ def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_
     units = [r for r in rows if r["kind"] == "utterance"]
     text = " ".join(u["text"] for u in units)
     assert "it thinks" in text
-    assert units[0]["text"] == (left if aligned == "right" else "An example telling you what")
-    assert units[1]["text"] == (right if aligned == "left" else "it thinks next example")
+    assert text == "An example telling you what it thinks next example"
+    assert units[0]["text"] == "An example telling you what"
+    assert units[1]["text"] == "it thinks next example"
     boundary, = header["options"]["chunk_text_overlap"]["boundaries"]
-    assert not boundary["merged"] and boundary["reason"] == "missing-incomplete-or-timed-output"
+    if aligned == "both":
+        assert not boundary["merged"] and boundary["reason"] == "missing-incomplete-or-timed-output"
+    else:
+        assert boundary["merged"] and boundary["reason"] == "partial-timed-overlap"
+        assert boundary["retained_left_units"] == 3
+        assert boundary["source_overlap"]["normalized_units"] == ["telling", "you", "what", "it", "thinks"]
     assert tree(Path(request["output.bundle_dir"])) == before
     assert verify_bundle(destination) == ()
 
