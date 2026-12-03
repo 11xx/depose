@@ -548,13 +548,45 @@ A sufficiently distinct real repetition at a boundary can still resemble
 shared context, so every decision remains auditable.
 
 Enrichment rebuilds chunk-only text from retained native rows before combining
-it with accepted word timing and recalculating boundary ownership. A mixed
-timed/untimed boundary retains uncertain context and records a declined text
-merge. Historical projections without ownership metadata replay without text
-cuts. If any window accepts alignment, the enriched output applies text
-ownership to its remaining chunk-only windows and records those decisions in
-its own header. If no window accepts alignment, the source text and ownership
-header pass through unchanged. Fully removed text segments produce no utterance
-or subtitle cue, and text review flags describe the owned text. Restored units
-use their regenerated native review flags; merge-level reviews retain their
-window attribution without duplicating flags for the same target and reason.
+it with accepted word timing and recalculating boundary ownership across
+remaining chunk-only pairs. When a boundary has a recorded overlap cut and only
+one neighbor is timed, reconciliation assigns one owner per overlapped portion
+using the timed window's pre-filter word ownership for that exact occurrence:
+
+- When the left window is timed and the right window remains chunk-only, the
+  right window omits the contiguous matched prefix that the left window keeps
+  (together with any original right-leading unmatched units) and restores only
+  the missing suffix. Keeping the full matched phrase preserves the original
+  prefix cut (`bounded-local-alignment`); keeping a proper prefix applies a
+  partial prefix cut (`partial-timed-overlap`); dropping the entire matched
+  phrase restores the raw right text and records a declined merge
+  (`missing-incomplete-or-timed-output`).
+- When the right window is timed and the left window remains chunk-only, the
+  left window omits the contiguous matched suffix that the right window keeps
+  in its core (along with any trailing unmatched left units beyond that split),
+  recording `partial-timed-overlap`. Dropping the entire matched phrase into
+  left padding leaves the left window intact and records
+  `missing-incomplete-or-timed-output`.
+- When a newly aligned window has a non-monotonic drop across the matched
+  phrase, or simultaneous prefix and suffix cuts on a chunk-only middle window
+  collide or leave empty text, safe partial recovery cannot be represented; the
+  merge declines that alignment and preserves the original selected coarse text
+  and timing. When both neighbors are timed, word-midpoint core ownership
+  governs each window and the boundary records
+  `missing-incomplete-or-timed-output`.
+
+Reconciled and deactivated boundaries preserve their original cut metadata in
+`source_overlap` alongside `retained_left_units`, so subsequent enrichments
+reconcile against that exact original cut independent of already-selected text
+even after a prior pass restored the full overlap or when the same phrase
+repeats legitimately elsewhere in a window. Unchanged chunk-only utterances on
+a reconciled boundary keep their prior IDs and supplier metadata; changed or
+restored chunk-only utterances link to the preceding rows through
+`source_utterance_ids`.
+
+Historical projections without ownership metadata replay without text cuts. If
+no window accepts alignment, the source text and ownership header pass through
+unchanged. Fully removed text segments produce no utterance or subtitle cue,
+and text review flags describe the owned text. Restored units use their
+regenerated native review flags; merge-level reviews retain their window
+attribution without duplicating flags for the same target and reason.
