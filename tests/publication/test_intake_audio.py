@@ -1,8 +1,11 @@
 import ctypes
+import fcntl
 import hashlib
 import json
+import math
 import os
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -16,6 +19,10 @@ _SAMPLES = """
 import math, os, struct, sys, time
 tone = struct.pack("<4800h", *(int(16384 * math.sin(i * math.tau / 120)) for i in range(4800)))
 """
+
+
+def _tone_pcm():
+    return struct.pack("<4800h", *(int(16384 * math.sin(i * math.tau / 120)) for i in range(4800)))
 
 
 def _source(monkeypatch, code, *args):
@@ -33,7 +40,7 @@ def _wait(predicate, timeout=8):
 def _probe(path):
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
-        check=True, capture_output=True, timeout=8,
+        stdin=subprocess.DEVNULL, check=True, capture_output=True, timeout=8,
     )
     info = json.loads(probe.stdout)
     stream, = info["streams"]
@@ -45,8 +52,8 @@ def _probe(path):
 
 def _decode(path, destination=subprocess.PIPE):
     return subprocess.run(
-        ["ffmpeg", "-v", "error", "-xerror", "-i", path, "-f", "s16le", "pipe:1"],
-        stdout=destination, stderr=subprocess.PIPE, check=True, timeout=15,
+        ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path, "-f", "s16le", "pipe:1"],
+        stdin=subprocess.DEVNULL, stdout=destination, stderr=subprocess.PIPE, check=True, timeout=15,
     ).stdout
 
 
@@ -225,28 +232,50 @@ def test_stalled_encoder_cleanup_is_bounded(tmp_path, monkeypatch):
     # A blocked encoder never lets finish report success or strand workers.
     workers = []
     spawn = audio._spawn
+    stopped = threading.Event()
+    backpressured = threading.Event()
+    select = audio.select.select
 
     def watch(*args, **kwargs):
         worker = spawn(*args, **kwargs)
+        if worker.stdin is not None:
+            fcntl.fcntl(worker.stdin, fcntl.F_SETPIPE_SZ, 4096)
         workers.append(worker)
         return worker
 
+    def observe_backpressure(rlist, wlist, xlist, timeout=None):
+        was_stopped = stopped.is_set()
+        result = select(rlist, wlist, xlist, timeout)
+        if was_stopped and wlist and not result[1]:
+            backpressured.set()
+        return result
+
     monkeypatch.setattr(audio, "_spawn", watch)
-    monkeypatch.setattr(audio, "_STOP_SECONDS", 0.3)
+    monkeypatch.setattr(audio.select, "select", observe_backpressure)
     _source(monkeypatch, "while True: os.write(1, tone)")
     path = tmp_path / "stalled.ogg"
     capture = audio.Capture(path)
     capture.start()
     try:
-        _wait(lambda: path.stat().st_size > 512)
+        _wait(lambda: path.stat().st_size > 512 or not capture._thread.is_alive())
+        assert capture._thread.is_alive(), f"capture ended during setup: {capture._error!r}"
         os.kill(workers[0].pid, signal.SIGSTOP)
-    finally:
-        started = time.monotonic()
-        with pytest.raises(audio.CaptureError, match="Timed out") as error:
+        stopped.set()
+        assert backpressured.wait(5)
+        monkeypatch.setattr(audio, "_STOP_SECONDS", 0.3)
+    except BaseException:
+        monkeypatch.setattr(audio, "_STOP_SECONDS", 0.3)
+        try:
             capture.finish()
+        except audio.CaptureError:
+            pass
+        raise
+    started = time.monotonic()
+    with pytest.raises(audio.CaptureError, match="Timed out") as error:
+        capture.finish()
     assert error.value.code == "capture-encoder-drain-timeout"
     assert time.monotonic() - started < 1.5
-    assert all(worker.returncode is not None for worker in workers)
+    assert len(workers) == 2 and all(worker.returncode is not None for worker in workers)
     assert path.stat().st_size > 512
 
 
@@ -313,25 +342,49 @@ open(sys.argv[1], "w").close()
 time.sleep(30)
 """, marker, bursts)
     path = tmp_path / "capture.ogg"
+    normal_stop = audio._STOP_SECONDS
+    output_progress = audio._OutputProgress
+    restored = False
+
+    def restore_worker_budget(fd):
+        nonlocal restored
+        if not restored:
+            restored = True
+            monkeypatch.setattr(audio, "_STOP_SECONDS", normal_stop)
+        return output_progress(fd)
+
+    # Snapshot the short source stop budget at pump entry while keeping the
+    # normal encoder idle budget during setup and finalization.
     monkeypatch.setattr(audio, "_STOP_SECONDS", 0.15)
+    monkeypatch.setattr(audio, "_OutputProgress", restore_worker_budget)
     select = audio.select.select
     paused = threading.Event()
     resume = threading.Event()
 
-    def pause_after_stop(*args):
-        if capture._stop.is_set() and not paused.is_set():
+    def pause_after_stop(rlist, wlist, xlist, timeout=None):
+        if capture._stop.is_set() and rlist and not paused.is_set():
             paused.set()
             assert resume.wait(5)
-        return select(*args)
+        return select(rlist, wlist, xlist, timeout)
 
     monkeypatch.setattr(audio.select, "select", pause_after_stop)
     capture = audio.Capture(path)
     capture.start()
-    _wait(lambda: marker.exists() and path.stat().st_size > 128)
-    capture._stop.set()
     try:
+        _wait(lambda: (marker.exists() and path.stat().st_size > 128) or not capture._thread.is_alive())
+        assert capture._thread.is_alive(), f"capture ended before pause: {capture._error!r}"
+        capture.request_stop()
         assert paused.wait(5)
-        time.sleep(0.20)
+        # Exceed source_budget + _TERMINATE_SECONDS so charging the whole
+        # pause to source_budget fails even if the source exits while paused.
+        time.sleep(0.45)
+    except BaseException:
+        resume.set()
+        try:
+            capture.finish()
+        except audio.CaptureError:
+            pass
+        raise
     finally:
         resume.set()
     assert capture.finish() == path
@@ -341,7 +394,6 @@ time.sleep(30)
 
 def test_finish_waits_for_durable_custody(tmp_path, monkeypatch):
     _source(monkeypatch, "os.write(1, tone); time.sleep(30)")
-    monkeypatch.setattr(audio, "_STOP_SECONDS", 0.1)
     syncing = threading.Event()
     release = threading.Event()
     finished = threading.Event()
@@ -368,15 +420,21 @@ def test_finish_waits_for_durable_custody(tmp_path, monkeypatch):
             finished.set()
 
     thread = threading.Thread(target=finish)
-    thread.start()
     try:
+        capture.request_stop()
         assert syncing.wait(5)
+        monkeypatch.setattr(audio, "_STOP_SECONDS", 0.1)
+        thread.start()
         with pytest.raises(audio.CaptureError, match="still open"):
             audio.salvage(path)
         assert not finished.wait(0.8)
     finally:
         release.set()
-        thread.join(5)
+        if thread.ident is not None:
+            thread.join(5)
+        elif capture._thread is not None and capture._thread.is_alive():
+            capture._thread.join(5)
+    assert not thread.is_alive()
     assert result == [path]
     assert len(_decode(path)) == 9600
 
@@ -425,7 +483,22 @@ def test_partial_sample_fails_but_preserves_complete_samples(tmp_path, monkeypat
 
 
 def test_stalled_encoder_finalization_is_bounded(tmp_path, monkeypatch):
-    monkeypatch.setattr(audio, "_STOP_SECONDS", 0.15)
+    workers = []
+    spawn = audio._spawn
+    finalizing = threading.Event()
+    finalize = audio._finalize_encoder
+
+    def watch(*args, **kwargs):
+        worker = spawn(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
+    def observe_finalize(encoder, fd):
+        finalizing.set()
+        return finalize(encoder, fd)
+
+    monkeypatch.setattr(audio, "_spawn", watch)
+    monkeypatch.setattr(audio, "_finalize_encoder", observe_finalize)
     marker = tmp_path / "eof"
     monkeypatch.setattr(audio, "_encoder_command", lambda: [sys.executable, "-c", """
 import pathlib, sys, time
@@ -437,12 +510,25 @@ time.sleep(30)
     path = tmp_path / "stalled.ogg"
     capture = audio.Capture(path)
     capture.start()
+    try:
+        capture.request_stop()
+        _wait(lambda: (marker.exists() and finalizing.is_set()) or not capture._thread.is_alive())
+        assert capture._thread.is_alive(), f"capture ended before finalization stall: {capture._error!r}"
+        monkeypatch.setattr(audio, "_STOP_SECONDS", 0.15)
+    except BaseException:
+        monkeypatch.setattr(audio, "_STOP_SECONDS", 0.15)
+        try:
+            capture.finish()
+        except audio.CaptureError:
+            pass
+        raise
     started = time.monotonic()
     with pytest.raises(audio.CaptureError, match="Timed out") as error:
         capture.finish()
-    assert marker.exists()
     assert error.value.code == "capture-encoder-finalize-timeout"
+    assert marker.exists()
     assert time.monotonic() - started < 1.5
+    assert len(workers) == 2 and all(worker.returncode is not None for worker in workers)
 
 
 def test_error_callback_can_finish_capture(tmp_path, monkeypatch):
@@ -467,21 +553,66 @@ def test_error_callback_can_finish_capture(tmp_path, monkeypatch):
 
 
 def test_encoder_making_output_progress_can_take_longer_than_idle_budget(tmp_path, monkeypatch):
-    monkeypatch.setattr(audio, "_STOP_SECONDS", 0.25)
-    command = audio._encoder_command()
-    # Simulate a sink that repeatedly stalls and resumes during finalization.
+    staged = tmp_path / "staged.ogg"
+    staged.write_bytes(subprocess.check_output(audio._encoder_command(), input=_tone_pcm(), timeout=8))
+    go = tmp_path / "go"
+    finalizing = threading.Event()
+    finalize = audio._finalize_encoder
+    expired = audio._OutputProgress.expired
+    renewals = 0
+
+    def observe_finalize(encoder, fd):
+        finalizing.set()
+        return finalize(encoder, fd)
+
+    def count_renewals(progress):
+        nonlocal renewals
+        previous = progress.idle_since
+        result = expired(progress)
+        if previous is not None and not result and progress.idle_since != previous:
+            renewals += 1
+        return result
+
+    monkeypatch.setattr(audio, "_finalize_encoder", observe_finalize)
+    monkeypatch.setattr(audio._OutputProgress, "expired", count_renewals)
+    # Stage a real Opus stream, then emit incremental chunks slower than one idle window.
     monkeypatch.setattr(audio, "_encoder_command", lambda: [sys.executable, "-c", """
-import os, subprocess, sys, time
-data = subprocess.check_output(sys.argv[1:])
-for offset in range(0, len(data), 64):
-    os.write(1, data[offset:offset + 64])
-    time.sleep(0.07)
-""", *command])
+import os, pathlib, sys, time
+data = pathlib.Path(sys.argv[1]).read_bytes()
+go = pathlib.Path(sys.argv[2])
+step = max(1, len(data) // 20)
+sys.stdin.buffer.read()
+os.write(1, data[:step])
+deadline = time.monotonic() + 5
+while not go.exists():
+    assert time.monotonic() < deadline
+    time.sleep(0.01)
+for offset in range(step, len(data), step):
+    os.write(1, data[offset:offset + step])
+    time.sleep(0.045)
+""", str(staged), str(go)])
     _source(monkeypatch, "os.write(1, tone); time.sleep(30)")
     path = tmp_path / "capture.ogg"
     capture = audio.Capture(path)
     capture.start()
+    try:
+        capture.request_stop()
+        _wait(lambda: (finalizing.is_set() and path.stat().st_size > 0) or not capture._thread.is_alive())
+        assert capture._thread.is_alive(), f"capture ended before output progress phase: {capture._error!r}"
+        monkeypatch.setattr(audio, "_STOP_SECONDS", 0.25)
+        started = time.monotonic()
+        go.touch()
+    except BaseException:
+        go.touch()
+        monkeypatch.setattr(audio, "_STOP_SECONDS", 0.25)
+        try:
+            capture.finish()
+        except audio.CaptureError:
+            pass
+        raise
     assert capture.finish() == path
+    assert time.monotonic() - started > 0.25
+    assert renewals >= 2
     assert len(_decode(path)) == 9600
 
 
