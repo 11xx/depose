@@ -22,7 +22,8 @@ from depose.jobs import JobStore
 from depose.local import transformer_worker
 from depose.local.assets import LocalPaths
 from depose.local.composition import merge_alignment
-from depose.local.models import verify_model
+from depose.local.models import import_model, verify_model
+from depose.local.runtime import install_runtime
 from depose.passes import window_texts
 from depose.project import project
 from depose.provider import ProviderPolicy, enrich, provide
@@ -33,6 +34,8 @@ from support.catalog import DIRECT_MEDIA, OBSERVED_ON
 from support.cloud import TransportTools
 from support.cohere_route import install
 from support.enrich import tree
+from support.local_assets import fake_installer
+from support.transformer_worker import model as fake_model
 
 P = Producer("example", "1")
 ROUTE = "elevenlabs:scribe-example"
@@ -802,7 +805,9 @@ def _run_public_enrich_scribe(tmp_path, monkeypatch, name, payloads, aligner, *,
     request = resolve(call=call)
     creds = credentials if credentials is not None else {"elevenlabs": True}
     policy = ProviderPolicy(request, as_of=as_of, credentials=creds, paths=LocalPaths())
-    install(policy, root / "models", "cpu")
+    align_root, _ = fake_model(root / "models", "qwen3-align")
+    import_model(align_root, paths=policy.paths, name="qwen3-align")
+    install_runtime("cpu", paths=policy.paths, engine="qwen3-align", installer=fake_installer)
     seen = []
 
     class FakeAlignBackend:
@@ -1577,21 +1582,12 @@ def test_unstructured_enrich_overlap_ownership_keeps_retained_and_restores_lost_
         assert body.count("next example") == 1
 
 
-@pytest.mark.landing_cases("False")
+@pytest.mark.landing_cases("True")
 @pytest.mark.parametrize("repeat", [False, True])
 def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stable_ids(tmp_path, monkeypatch, repeat):
-    """Successive enrichment after full loss reconciles the original cut without duplicating repeated occurrences."""
-    from depose.jobs import JobStore
-    from depose.local import transformer_worker
-    from depose.local.assets import LocalPaths
-    from depose.local.models import verify_model
-    from depose.provider import ProviderPolicy, enrich
-    from depose.setups import resolve
-    from support.cloud import TransportTools
-    from support.enrich import tree
-
+    """Successive enrichment after full loss reconciles the original cut and rejects unproven rewrites."""
     overlap = "telling you what it thinks"
-    left = f"{overlap} walking to the station beside the old city gates {overlap}" if repeat else f"An example {overlap}"
+    left = f"{overlap} 7 examples walking beside the old city gates {overlap}" if repeat else f"7 examples {overlap}"
     right = f"{overlap} next example"
     expected_count = 2 if repeat else 1
     phase = {"mode": "lost"}
@@ -1604,6 +1600,10 @@ def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stab
         if phase["mode"] == "lost":
             prefix = len(words) - 5
             starts = [1.0 + 0.35 * i for i in range(prefix)] + [8.08 + 0.14 * i for i in range(5)]
+        elif phase["mode"] == "unproven":
+            words = ["seven" if w == "7" else w for w in words]
+            prefix = len(words) - 2
+            starts = [1.0 + 0.30 * i for i in range(prefix)] + [8.12, 8.42]
         elif phase["mode"] == "partial":
             prefix = len(words) - 2
             starts = [1.0 + 0.30 * i for i in range(prefix)] + [8.12, 8.42]
@@ -1635,6 +1635,7 @@ def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stab
     with JobStore(root / "jobs-second") as store:
         for next_mode, expected_right in (
             ("lost", right),
+            ("unproven", right),
             ("retained", "next example"),
             ("partial", "it thinks next example"),
         ):
@@ -1654,7 +1655,12 @@ def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stab
             assert sec_text.count("telling you what") == expected_count
             assert sec_text.count("it thinks") == expected_count
             assert sec_primary["utterances"][1]["text"] == expected_right
-            if next_mode == "lost":
+            if next_mode == "unproven":
+                assert [u["id"] for u in sec_primary["utterances"]] == [u["id"] for u in first_primary["utterances"]]
+                assert [(u["text"], u["timing_origin"]) for u in sec_primary["utterances"]] == [
+                    (u["text"], u["timing_origin"]) for u in first_primary["utterances"]
+                ]
+            elif next_mode == "lost":
                 assert sec_primary["utterances"][1]["id"] == first_primary["utterances"][1]["id"]
             else:
                 assert sec_primary["utterances"][1]["source_unit"]["source_utterance_ids"] == [
@@ -1667,6 +1673,7 @@ def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stab
                 body = out.read_text()
                 assert body.count("telling you what") == expected_count
                 assert body.count("it thinks") == expected_count
+                assert "seven" not in body
     assert tree(src_bundle) == src_before
     assert tree(first_bundle) == first_before
 
@@ -2103,6 +2110,29 @@ def test_overlap_ownership_handles_repeated_words_chains_trailing_units_and_stru
         (u.text, u.id, u.timing_origin) for u in src_cu_carried.utterances
     ]
 
+    # 8. Repeat enrichment over a prior partial-aligned boundary rejects unproven normalization and keeps prior IDs.
+    partial_left_words = [
+        {"word": w, "start": 6.0 + i * 0.2 if i < 5 else 8.12 + (i - 5) * 0.3,
+         "end": 6.1 + i * 0.2 if i < 5 else 8.22 + (i - 5) * 0.3}
+        for i, w in enumerate(lt_mr.split())
+    ]
+    cand_rn_partial = project(
+        ({"record": "audio", "sample_rate": RATE},
+         *chunk_rows(rn_left, {"native": {"text": lt_mr, "words": partial_left_words,
+                                          "timing_origin": "aligned", "word_joiner": " "}}),
+         *chunk_rows(rn_right, {"native": {"text": rt_dr, "words": [], "word_joiner": " "}})),
+        plan_rn, map_rn, job_id=job, references=(), language="en", text_ownership=False,
+    )
+    prior_partial = merge_timing(src_rn, cand_rn_partial, aligned_windows=(rn_left.id,), raw_source=raw_rn, plan=plan_rn, language="en")
+    assert [(u.text, u.timing_origin) for u in prior_partial.utterances] == [
+        ("Mr examples telling you what", TimingOrigin.ALIGNED),
+        ("it thinks Dr examples", TimingOrigin.CHUNK_ONLY),
+    ]
+    repeat_unproven = merge_timing(prior_partial, cand_rn_left, aligned_windows=(rn_left.id,), raw_source=raw_rn, plan=plan_rn, language="en")
+    assert [(u.text, u.id, u.timing_origin) for u in repeat_unproven.utterances] == [
+        (u.text, u.id, u.timing_origin) for u in prior_partial.utterances
+    ]
+
 
 @pytest.mark.landing_cases("left-normalized", "right-normalized")
 @pytest.mark.parametrize("mode", ["left-normalized", "right-normalized", "left-normalized-with-unaffected"])
@@ -2174,91 +2204,3 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
         assert body.count("telling you what") == 1
         assert body.count("it thinks") == 1
         assert "seven" not in body and "two" not in body
-
-
-@pytest.mark.landing_cases("unproven")
-@pytest.mark.parametrize("second_mode", ["unproven", "proven"])
-def test_public_repeat_enrich_and_earlier_repeat_reject_unproven_correspondence(tmp_path, monkeypatch, second_mode):
-    """Repeat enrichment with unproven normalization keeps prior aligned state and exact repeat counts."""
-    overlap = "telling you what it thinks"
-    left = f"{overlap} 7 examples walking beside the old city gates {overlap}"
-    right = f"{overlap} next example"
-    phase = {"mode": "partial"}
-
-    def aligner(text):
-        words = text.split()
-        if text == right:
-            return [{"word": w, "start": None, "end": None, "matched": False} for w in words]
-        assert text == left
-        if phase["mode"] == "partial":
-            starts = [1.0 + 0.30 * i for i in range(len(words) - 2)] + [8.12, 8.42]
-            return [{"word": w, "start": s, "end": s + 0.1, "matched": True} for w, s in zip(words, starts)]
-        if phase["mode"] == "unproven":
-            rewritten = ["seven" if w == "7" else w for w in words]
-            starts = [1.0 + 0.30 * i for i in range(len(words) - 1)] + [8.42]
-            return [{"word": w, "start": s, "end": s + 0.1, "matched": True} for w, s in zip(rewritten, starts)]
-        starts = [1.0 + 0.30 * i for i in range(len(words))]
-        return [{"word": w, "start": s, "end": s + 0.1, "matched": True} for w, s in zip(words, starts)]
-
-    root, src_bundle, first_bundle, _, _, first_outcome, first_primary = _run_public_enrich_scribe(
-        tmp_path, monkeypatch, f"repeat-{second_mode}", [{"text": left}, {"text": right}], aligner,
-        duration=15, chunk_seconds=8, route="openai:gpt-transcribe", credentials={"openai": True},
-    )
-    assert first_outcome.status.processing is Processing.SUCCEEDED and first_outcome.problems == ()
-    assert verify_bundle(first_bundle) == ()
-    assert [(u["text"], u["timing_origin"]) for u in first_primary["utterances"]] == [
-        (f"{overlap} 7 examples walking beside the old city gates telling you what", "aligned"),
-        ("it thinks next example", "chunk-only"),
-    ]
-    first_header, first_rows = read_projection(first_bundle)
-    first_text = projection_text(first_header, (r for r in first_rows if isinstance(r, Utterance)))
-    assert first_text.count("telling you what") == 2
-    assert first_text.count("it thinks") == 2
-
-    policy = ProviderPolicy(resolve(), as_of=OBSERVED_ON, credentials={"openai": True}, paths=LocalPaths())
-
-    def fake_worker(request_path, output_path, **options):
-        assets = verify_model(options["model_digest"], paths=policy.paths)
-        return transformer_worker.run_worker(
-            request_path, output_path, engine="qwen3-align", device="cpu", compute_type="float32",
-            model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"],
-            hub_cache=root / "align-cache",
-        )
-
-    src_before, first_before = tree(src_bundle), tree(first_bundle)
-    with JobStore(root / "jobs-repeat") as store:
-        phase["mode"] = second_mode
-        second_dir = root / f"second-{second_mode}"
-        outcome = enrich(
-            first_bundle, align=True, language="en", profile="cpu", store=store, policy=policy,
-            runner=TransportTools(duration=15), worker=fake_worker, bundle_dir=second_dir,
-        )
-        assert outcome.status.processing is Processing.SUCCEEDED and outcome.problems == ()
-        assert verify_bundle(second_dir) == ()
-        doc = view(second_dir)
-        sec_primary = next(r for r in doc["readings"] if r["id"] == doc["primary_reading_id"])
-        sec_header, sec_rows = read_projection(second_dir)
-        sec_text = projection_text(sec_header, (r for r in sec_rows if isinstance(r, Utterance)))
-        assert sec_text.count("telling you what") == 2
-        assert sec_text.count("it thinks") == 2
-        if second_mode == "unproven":
-            assert [u["id"] for u in sec_primary["utterances"]] == [u["id"] for u in first_primary["utterances"]]
-            assert [(u["text"], u["timing_origin"]) for u in sec_primary["utterances"]] == [
-                (u["text"], u["timing_origin"]) for u in first_primary["utterances"]
-            ]
-        else:
-            assert [(u["text"], u["timing_origin"]) for u in sec_primary["utterances"]] == [
-                (left, "aligned"),
-                ("next example", "chunk-only"),
-            ]
-            assert sec_text.count(overlap) == 2
-        for fmt in ("srt", "vtt"):
-            out = root / f"second-{second_mode}.{fmt}"
-            convert(second_dir, format=fmt, output=out)
-            assert verify_conversion(second_dir, out) == ()
-            body = out.read_text()
-            assert body.count("telling you what") == 2
-            assert body.count("it thinks") == 2
-            assert "seven" not in body
-    assert tree(src_bundle) == src_before
-    assert tree(first_bundle) == first_before
