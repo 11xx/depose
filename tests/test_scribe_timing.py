@@ -2135,13 +2135,16 @@ def test_overlap_ownership_handles_repeated_words_chains_trailing_units_and_stru
 
 
 @pytest.mark.landing_cases("left-normalized", "right-normalized")
-@pytest.mark.parametrize("mode", ["left-normalized", "right-normalized", "left-normalized-with-unaffected"])
+@pytest.mark.parametrize("mode", [
+    "left-normalized", "right-normalized", "left-normalized-with-unaffected", "language-shift-with-unaffected",
+])
 def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_unproven(tmp_path, monkeypatch, mode):
     """Unproven alignment at a recorded-cut mixed boundary preserves prior text, timing, IDs, and verified exports."""
-    overlap = "telling you what it thinks"
+    third_window = mode.endswith("-with-unaffected")
+    overlap = "seven eight trees" if mode == "language-shift-with-unaffected" else "telling you what it thinks"
     left = f"7 examples {overlap}"
     right = f"{overlap} 2 examples" if mode == "right-normalized" else f"{overlap} next example"
-    texts = [left, right, "Final line"] if mode == "left-normalized-with-unaffected" else [left, right]
+    texts = [left, right, "Final line"] if third_window else [left, right]
     duration = 23 if len(texts) == 3 else 15
 
     def units(text, starts, replacement=None):
@@ -2154,11 +2157,12 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
         ]
 
     def aligner(text):
-        if mode in ("left-normalized", "left-normalized-with-unaffected") and text == left:
-            return units(text, [6.0, 6.2, 6.4, 6.6, 6.8, 8.12, 8.42], (0, "seven"))
+        if mode != "right-normalized" and text == left:
+            starts = [6.0 + 0.2 * i for i in range(len(text.split()) - 2)]
+            return units(text, [*starts, 8.12, 8.42], (0, "seven"))
         if mode == "right-normalized" and text == right:
             return units(text, [0.1, 0.3, 0.5, 1.1, 1.4, 2.0, 2.3], (5, "two"))
-        if mode == "left-normalized-with-unaffected" and text == "Final line":
+        if third_window and text == "Final line":
             return units(text, [2.0, 2.3])
         return units(text, [None] * len(text.split()))
 
@@ -2174,8 +2178,7 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
     enr_header, enr_rows = read_projection(enr_bundle)
     enr_utts = tuple(row for row in enr_rows if isinstance(row, Utterance))
     assert projection_text(enr_header, enr_utts) == expected_full
-    assert expected_full.count("telling you what") == 1
-    assert expected_full.count("it thinks") == 1
+    assert expected_full.count(overlap) == 1
 
     # Recorded-cut pair keeps exact coarse text, intervals, cue IDs, suppliers, and merged boundary.
     for idx in (0, 1):
@@ -2184,11 +2187,14 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
         assert enr_u["text"] == src_u["text"]
         assert (round(enr_u["start"], 6), round(enr_u["end"], 6)) == (round(src_u["start"], 6), round(src_u["end"], 6))
         assert enr_u["timing_origin"] == "chunk-only"
+        for layer in ("text", "timing"):
+            assert enr_u["layers"][layer] == src_u["layers"][layer]
     boundary = enr_header.options["chunk_text_overlap"]["boundaries"][0]
     assert boundary["merged"] and boundary["owner"] == "chunk-1"
-    assert boundary["normalized_units"] == ["telling", "you", "what", "it", "thinks"]
+    assert boundary["normalized_units"] == overlap.split()
+    assert boundary["language"] == src_header.options["chunk_text_overlap"]["boundaries"][0]["language"]
 
-    if mode == "left-normalized-with-unaffected":
+    if third_window:
         third = primary["utterances"][2]
         assert third["text"] == "Final line" and third["timing_origin"] == "aligned"
         expected_quality = ["aligned", "chunk-only"]
@@ -2201,6 +2207,6 @@ def test_public_enrich_preserves_recorded_cut_when_boundary_correspondence_is_un
         assert verify_conversion(enr_bundle, out) == ()
         assert descriptor.converter.options["timing_quality"] == expected_quality
         body = out.read_text()
-        assert body.count("telling you what") == 1
-        assert body.count("it thinks") == 1
-        assert "seven" not in body and "two" not in body
+        assert body.count(overlap) == 1
+        assert all(body.split().count(word) == 1 for word in overlap.split())
+        assert "seven examples" not in body and "two examples" not in body

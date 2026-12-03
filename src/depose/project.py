@@ -494,7 +494,7 @@ def _utterance_signature(utterances):
 def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only_windows,
                                   source_by_window, raw_by_window, contributed_by_window,
                                   original_units, raw_units, preserved_source_windows,
-                                  candidate_ownership, language):
+                                  candidate_ownership, declined_windows, language):
     prior_by_pair = {
         (b["left"], b["right"]): b
         for b in prior_boundaries
@@ -535,6 +535,9 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
         if origin is None:
             continue
         origins[pair] = origin
+        # A declined contribution leaves the selected cut in force on the next pass.
+        if left.id in declined_windows or right.id in declined_windows:
+            preserved_chunk_only.update(chunk_only_windows.intersection(pair))
         left_chunk_only = left.id in chunk_only_windows
         right_chunk_only = right.id in chunk_only_windows
         if left_chunk_only and right_chunk_only:
@@ -829,6 +832,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     if raw_source is not None and plan is not None and prior_boundaries:
         candidate_ownership = dict(candidate.window_ownership)
         completed = set(raw_source.completed_windows)
+        declined_windows = set()
         while True:
             contributed_by_window = {}
             for item in contributed:
@@ -853,11 +857,13 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                     raw_units=raw_units,
                     preserved_source_windows=preserved_source_windows,
                     candidate_ownership=candidate_ownership,
+                    declined_windows=declined_windows,
                     language=language,
                 )
             )
             if not unsafe_windows:
                 break
+            declined_windows.update(unsafe_windows)
             windows -= unsafe_windows
             preserved_source_windows -= unsafe_windows
             contributed = tuple(u for u in contributed
