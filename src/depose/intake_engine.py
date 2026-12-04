@@ -8,6 +8,7 @@ from pathlib import Path
 from . import keys, settings
 from .dictation import DictationEngine, resolve, service_options
 from .domain import ErrorCode, ProviderFailure
+from .native_timing import elapsed, measuring, timed
 from .pipeline.usage import NATIVE_DICTATION
 from .stage_tools import invalid, run
 
@@ -100,6 +101,7 @@ def _credential_failure(problem) -> tuple[str, dict | None]:
     return ErrorCode.CREDENTIAL_UNAVAILABLE.value, detail or None
 
 
+@timed("audio_check_ms")
 def _check_audio(path, runner):
     # Measure near-digital silence in dBFS without exporting decoded audio.
     measured = run(runner, ["ffmpeg", "-hide_banner", "-nostdin", "-xerror", "-nostats", "-v", "info",
@@ -162,7 +164,8 @@ class NativeEngine:
         if not callable(mark_exposed):
             raise NativeTranscriptionError("exposure")
         try:
-            request, policy, seconds = resolve({}, self._engine.request_usd, source=str(path.absolute()))
+            with measuring("route_resolve_ms"):
+                request, policy, seconds = resolve({}, self._engine.request_usd, source=str(path.absolute()))
         except (OSError, ValueError, TypeError, ProviderFailure):
             raise NativeTranscriptionError("settings") from None
         try:
@@ -171,6 +174,8 @@ class NativeEngine:
                                       worker=worker, check_audio=_check_audio, keep_ogg_opus=True, require_text=True)
         except Exception:
             raise NativeTranscriptionError("failed") from None
+        if (prepare := result.timings.get("prepare")) is not None:
+            elapsed("prepare_ms", prepare)
         if result.status != "succeeded" or result.partial or not (result.text or "").strip():
             code, detail = _failure_info(result)
             raise NativeTranscriptionError(code, detail=detail)

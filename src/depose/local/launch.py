@@ -11,6 +11,7 @@ import time
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
+from ..native_timing import measuring
 from ..request import TABLE
 from .admission import admit_gpu
 from .assets import LocalError, LocalPaths, read_json, verification_scratch
@@ -125,9 +126,10 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                 admission = admit_gpu(profile, memory_model, compute_type, margin,
                                       observer=admission_observer, **duration)
                 command[command.index("--device"):command.index("--device")] = ["--gpu-memory-margin-mb", str(margin)]
-                process = subprocess.Popen(command, env=worker_environment(assets.runtime, hub_cache,
-                                           gpu_uuid=admission.get("device_uuid")),
-                                           start_new_session=True, pass_fds=(lease,), **streams)
+                environment = worker_environment(assets.runtime, hub_cache, gpu_uuid=admission.get("device_uuid"))
+                with measuring("worker_start_ms"):
+                    process = subprocess.Popen(command, env=environment, start_new_session=True,
+                                               pass_fds=(lease,), **streams)
             except OSError as exc:
                 raise LocalError("engine-not-installed", f"worker cannot start: {exc}",
                                  f"depose local runtime install {engine} --profile {profile}") from exc
@@ -204,9 +206,10 @@ class WarmWorker:
             command[hub] = cache.name
             command.extend(["--warm-seconds", str(self.seconds), "--control-fd", str(write)])
             try:
-                process = subprocess.Popen(command, env=worker_environment(runtime, Path(cache.name)),
-                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    start_new_session=True, pass_fds=(lease, write), text=True)
+                environment = worker_environment(runtime, Path(cache.name))
+                with measuring("worker_start_ms"):
+                    process = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lease, write), text=True)
             finally:
                 os.close(write)
             self.process, self.response, self.cache, self.identity = process, response, cache, identity

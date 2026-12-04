@@ -36,6 +36,7 @@ from .local.families import compute_types
 from .local.licensing import apache_text
 from .local.models import resolve_model
 from .local.preflight import preflight
+from .native_timing import worker_rows
 from .prepare import prepare_audio_stage as prepare_audio
 from .project import project
 from .provider import ProviderPolicy, _observe, timing_basis, unverifiable_price
@@ -1336,6 +1337,7 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
         refs.append((yield from publish_file(worker_output, extension="jsonl", role="worker-output", field="worker-output")))
         reading = adapter.read(route.id, worker_output)
         rows = reading.stream
+        worker_rows(rows)
     if worker_log.exists():
         refs.append((yield from publish_file(worker_log, extension="txt", role="worker-log", field="worker-log")))
     terminal = next((row for row in reversed(rows) if row["record"] == "terminal"), None)

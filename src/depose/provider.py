@@ -27,6 +27,7 @@ from .request import Request
 from .local.assets import LocalError, LocalPaths
 from .local.models import model_status, resolve_model
 from .local.runtime import load_lock, runtime_status
+from .native_timing import timed
 from .prepare import SAMPLE_RATE
 from .segment import DEFAULT_PADDING_SECONDS, MIN_REGION_SECONDS, fixed_region_count
 
@@ -471,6 +472,7 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
     return routes
 
 
+@timed("observation_ms")
 def _observe(policy: ProviderPolicy, duration_seconds: float, *, include_local: bool = True):
     """Every route the request could take for audio of this length, with why each is or is not eligible."""
     query = Audio(duration_seconds)

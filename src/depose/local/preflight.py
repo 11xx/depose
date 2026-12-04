@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..native_timing import timed
 from .assets import HEX_DIGEST, LocalError, LocalPaths
 from .models import verify_model
 from .runtime import verify_runtime
@@ -22,6 +23,7 @@ class LocalAssets:
         return Path(self.model["path"])
 
 
+@timed("preflight_ms")
 def preflight(profile: str, model_digest: str, *, paths: LocalPaths | None = None,
               engine: str = "faster-whisper") -> LocalAssets:
     """Verify local bytes without importing engines or resolving remote aliases."""

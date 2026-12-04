@@ -10,6 +10,8 @@ import threading
 import time
 from functools import partial
 
+from .native_timing import collect
+
 
 class WorkerError(RuntimeError):
     def __init__(self, code, detail=None):
@@ -60,6 +62,7 @@ class RecordingEngine:
         self.lock = threading.Lock()
         self.closed = False
         self.warm_until = 0
+        self.timing = {}
         self.idle = True
 
     def warm(self):
@@ -78,6 +81,7 @@ class RecordingEngine:
             return self.worker
 
     def transcribe(self, path, mark_exposed):
+        self.timing = {}
         worker = self.warm()
         try:
             _send(worker.stream, {"path": str(path)})
@@ -85,6 +89,7 @@ class RecordingEngine:
                 reply = _receive(worker.stream)
                 if "reserve" not in reply:
                     self.warm_until = reply.get("warm_until", 0)
+                    self.timing = reply.get("timing", {})
                 if "error" in reply:
                     raise WorkerError(reply["error"], detail=reply.get("detail"))
                 if "text" in reply:
@@ -173,14 +178,17 @@ def run(stream):
                 if _receive(stream) is not True:
                     raise WorkerError("exposure")
 
-            try:
-                text = engine.transcribe(Path(request["path"]), reserve)
-            except NativeTranscriptionError as exc:
-                reply = {"error": exc.code}
-                if exc.detail:
-                    reply["detail"] = exc.detail
-            else:
-                reply = {"text": text}
+            with collect() as timing:
+                try:
+                    text = engine.transcribe(Path(request["path"]), reserve)
+                except NativeTranscriptionError as exc:
+                    reply = {"error": exc.code}
+                    if exc.detail:
+                        reply["detail"] = exc.detail
+                else:
+                    reply = {"text": text}
+            if timing:
+                reply["timing"] = timing
             if engine.warm_until:
                 reply["warm_until"] = engine.warm_until
             _send(stream, reply)

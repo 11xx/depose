@@ -5,11 +5,13 @@ import time
 from dataclasses import asdict
 
 from ..catalog import gpu_memory_requirement, aligner_memory_scaling
+from ..native_timing import local_admitted, timed
 from .assets import LocalError
 from .gpu import measure_gpu, selected_device
 
 
 
+@timed("gpu_admit_ms")
 def admit_gpu(profile, model, compute_type, margin_mb, *, observer=None, input_seconds=None):
     if type(margin_mb) is not int or margin_mb < 0:
         raise ValueError("GPU memory margin must be a nonnegative integer")
@@ -36,4 +38,5 @@ def admit_gpu(profile, model, compute_type, margin_mb, *, observer=None, input_s
             f"required {observation['required_mb']} MB "
             f"({observation['model_peak_mb']} model + {margin_mb} margin), free {observation['free_mb']} MB",
             recovery)
+    local_admitted()
     return observation

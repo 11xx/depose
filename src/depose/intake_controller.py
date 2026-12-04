@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from .intake_client import IntakeError
+from .native_timing import admission, stages
 
 
 _PASTE_FAILURES = {
@@ -352,8 +353,14 @@ class Controller:
                         take = take.update(state="processing", exposed=True, issue="")
                     clock.setdefault("admitted", time.monotonic_ns())
 
-                text = self.engine.transcribe(audio, exposed)
-                clock["text"] = time.monotonic_ns()
+                started = time.monotonic_ns()
+                try:
+                    text = self.engine.transcribe(audio, exposed)
+                    clock["text"] = time.monotonic_ns()
+                finally:
+                    timing = getattr(self.engine, "timing", None)
+                    admission(timing, clock, started)
+                    clock["stages"] = stages(timing)
                 if not text or not text.strip():
                     raise IntakeError("empty-transcript")
                 issue = "transcript-storage-failed"
@@ -427,10 +434,10 @@ class Controller:
                 release()
         if self.timing:
             pairs = (("start", "audio"), ("release", "sealed"), ("release", "admitted"),
-                     ("admitted", "text"), ("text", "paste"), ("release", "paste"))
+                     ("admitted", "text"), ("release", "text"), ("text", "paste"), ("release", "paste"))
             milliseconds = {f"{a}_to_{b}_ms": round((clock[b] - clock[a]) / 1e6, 1)
                             for a, b in pairs if a in clock and b in clock}
-            self.timing(identifier, issue, milliseconds)
+            self.timing(identifier, issue, {**milliseconds, **clock.get("stages", {})})
 
     def status(self):
         with self.lock:

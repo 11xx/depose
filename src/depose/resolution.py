@@ -14,6 +14,7 @@ from .domain import (
     ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none, json_bytes,
 )
 from .feature_requests import preferred as preferred_features, required as required_features, supports_request
+from .native_timing import timed
 from .region_policy import route_region_policy
 from .provider import ProviderPolicy, RouteObservation, _observe, unverifiable_price
 
@@ -74,6 +75,7 @@ def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str 
     return resolve_pass(policy, duration_seconds, route=route)[0]
 
 
+@timed("route_resolve_ms")
 def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str | None, layer_pool=False):
     """Return the plan and the pinned policy dispatch must use for this pass."""
     policy = replace(policy, as_of=policy.scope()["as_of"],
