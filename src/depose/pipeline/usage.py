@@ -13,6 +13,7 @@ from uuid import UUID
 from .. import _durability, catalog
 from ..adapters.fixture import ROUTE as FIXTURE_ROUTE
 from ..catalog.openrouter import corroborated_model
+from ..native_timing import cloud_attempts
 from ..domain import ErrorCode, Problem, Processing, ProviderFailure, cost_upper_bound, json_bytes
 from ..request import CALLER_TAG, RETENTION
 from ..result import STAGES, Cost, primary_reading, refused, reported_model, status_word
@@ -152,6 +153,11 @@ class Call:
         row = {"time": datetime.now(UTC).isoformat(), "surface": self.surface, "outcome": status,
                "timings": self.timer.timings() if timings is None else timings,
                **{key: value for key, value in measurements.items() if value is not None}}
+        if budget and budget.attempts is not None:
+            attempts = budget.attempts.document()
+            row.update(attempts)
+            if self.surface == NATIVE_DICTATION:
+                cloud_attempts(attempts)
         job = self.background.prepare(self, row, models) if self.lookup_seconds else None
         try:
             _append(row)
@@ -303,7 +309,7 @@ def _enriched_rows(lines, metadata):
                     with os.fdopen(_durability.open_regular(metadata, receipt), "rb") as update:
                         _check_file(update.fileno())
                         fields = json.load(update)
-                    for key in ("reported_usd", "provider_inference_seconds", "reported_model"):
+                    for key in ("reported_usd", "provider_inference_seconds", "reported_model", "upstream_attempts"):
                         if key in fields:
                             row[key] = fields[key]
             except (OSError, ValueError, TypeError, AttributeError):

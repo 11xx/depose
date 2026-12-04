@@ -5,7 +5,7 @@ import json
 import math
 import time
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -23,6 +23,7 @@ from .adapters.response import observations
 from . import catalog
 from .catalog.openrouter import corroborated_model
 from .cloud_retry import TRANSIENT, attempt_limit, billing, edge_retryable, wait as retry_wait
+from .cloud_attempts import measure_http, trace_event
 from .cloud_pacing import PACER
 from . import keys
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
@@ -188,6 +189,7 @@ class HTTPTransport:
         self.trust_env = trust_env
         self._keys = {}
         self._session = ContextVar("inference_session", default=None)
+        self._pool = ContextVar("relay_connection_pool", default=None)
 
     def key(self, backend):
         session = self._session.get()
@@ -218,8 +220,18 @@ class HTTPTransport:
                 self._session.reset(token)
 
     @contextmanager
+    def connection_pool(self):
+        """Reuse connections without extending the lifetime of a take's credentials."""
+        with ExitStack() as stack:
+            token = self._pool.set(_InferenceSession(stack))
+            try:
+                yield
+            finally:
+                self._pool.reset(token)
+
+    @contextmanager
     def connection(self, timeout):
-        session = self._session.get()
+        session = self._pool.get() or self._session.get()
         if session is None:
             with self.client(timeout) as client:
                 yield client
@@ -260,6 +272,7 @@ class HTTPTransport:
 
         def trace(event, _info):
             nonlocal body_sent
+            trace_event(event)
             if event.endswith(".send_request_body.complete"):
                 body_sent = True
 
@@ -565,7 +578,8 @@ class CloudEngine:
                 context.budget.upload_estimate += Fraction(str(request_data["estimated_cost_usd"]))
             context.budget.commit(request_data["estimated_cost_usd"])
             try:
-                response = self.transport(request)
+                with measure_http(request_data) if context.budget.attempts is not None else nullcontext():
+                    response = self.transport(request)
             except (TransportUnavailable, httpx.ConnectError, httpx.ConnectTimeout):
                 context.budget.refund(request_data["estimated_cost_usd"])
                 if settle:
@@ -916,6 +930,8 @@ class CloudEngine:
                         request_data.update(status=status.value, retry_scheduled=False,
                                             wait_state="cancelled", problems=[])
                     request_data["wait_elapsed_seconds"] = max(0.0, time.monotonic() - wait_started)
+                if context.budget.attempts is not None:
+                    context.budget.attempts.record(request_data)
                 request_evidence = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-request", PRODUCER,
                     {}, Status(status), tuple(r for r in (planned.record, price_ref, request_ref, response_ref, wait_ref) if r), request_data))
                 refs.append(request_evidence)

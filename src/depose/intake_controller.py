@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
+from .cloud_attempts import summary as attempt_summary
 from .intake_client import IntakeError
 from .native_timing import admission, stages
 
@@ -385,6 +386,8 @@ class Controller:
                     timing = getattr(self.engine, "timing", None)
                     admission(timing, clock, started)
                     clock["stages"] = stages(timing)
+                    if isinstance(timing, dict):
+                        clock["attempts"] = attempt_summary(timing)
                 if not text or not text.strip():
                     raise IntakeError("empty-transcript")
                 issue = "transcript-storage-failed"
@@ -461,7 +464,7 @@ class Controller:
                      ("admitted", "text"), ("release", "text"), ("text", "paste"), ("release", "paste"))
             milliseconds = {f"{a}_to_{b}_ms": round((clock[b] - clock[a]) / 1e6, 1)
                             for a, b in pairs if a in clock and b in clock}
-            self.timing(identifier, issue, {**milliseconds, **clock.get("stages", {})})
+            self.timing(identifier, issue, {**milliseconds, **clock.get("stages", {}), **clock.get("attempts", {})})
 
     def status(self):
         with self.lock:

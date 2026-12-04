@@ -6,6 +6,11 @@ from functools import wraps
 from math import isfinite
 from time import monotonic_ns
 
+def cloud_attempts(fields):
+    if (timing := _current.get()) is not None:
+        timing.update(fields)
+
+
 _STAGES = frozenset({
     "audio_check_ms", "prepare_ms", "route_resolve_ms", "observation_ms",
     "preflight_ms", "gpu_admit_ms", "worker_start_ms", "model_load_ms", "inference_ms",

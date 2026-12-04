@@ -25,6 +25,7 @@ from .domain import (ContextCurrency, ErrorCode, EvidenceRecord, Fallback,
     ReferenceIntegrity, ResultKind, Selection, Sha256, Status, json_bytes)
 from .evidence import _verified_bundle
 from . import keys, layer_plan
+from .cloud_attempts import AttemptTelemetry
 from .cloud import HTTPTransport, cloud_engine, continue_rate_limited, inference_transport
 from .cloud_generation import reconcile_stage, enrich_result, cost_report, prepare_reconciliation
 from .engines import CloudBudget, EngineContext, reporting
@@ -617,6 +618,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
     cloud_budget = CloudBudget(dispatch_guard=dispatch_guard, defer_generation=may_defer)
     if measurement:
         measurement.budget = cloud_budget
+        if measurement.surface in usage.EXPOSURE_SURFACES and request[RETENTION] == "receipt":
+            cloud_budget.attempts = AttemptTelemetry()
     lookup_transport = http_transport
     cloud_outputs = []
     source_custody = custody_ref = None

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from functools import partial
 
 from .native_timing import collect
@@ -165,48 +166,51 @@ def run(stream):
     from .intake_engine import NativeEngine, NativeTranscriptionError
     from .intake_route import RouteSnapshot
     engine = None
-    try:
+    with ExitStack() as stack:
         try:
-            engine = NativeEngine()
-        except NativeTranscriptionError as exc:
-            _send(stream, {"error": exc.code})
-            return
-        while True:
             try:
-                request = _receive(stream)
-            except EOFError:
-                engine.finish_metadata()
+                engine = NativeEngine()
+            except NativeTranscriptionError as exc:
+                _send(stream, {"error": exc.code})
                 return
-            if request == {"stop": True}:
-                return
-
-            def reserve():
-                _send(stream, {"reserve": True})
-                if _receive(stream) is not True:
-                    raise WorkerError("exposure")
-
-            with collect() as timing:
+            if pool := getattr(engine, "connection_pool", None):
+                stack.enter_context(pool())
+            while True:
                 try:
-                    options = {"routing": RouteSnapshot.parse(request["routing"])} if "routing" in request else {}
-                    if "sealed_peak" in request:
-                        options["sealed_peak"] = SealedPeak.parse(request["sealed_peak"])
-                    text = engine.transcribe(Path(request["path"]), reserve, **options)
-                except (TypeError, ValueError):
-                    reply = {"error": "settings"}
-                except NativeTranscriptionError as exc:
-                    reply = {"error": exc.code}
-                    if exc.detail:
-                        reply["detail"] = exc.detail
-                else:
-                    reply = {"text": text}
-            if timing:
-                reply["timing"] = timing
-            if engine.warm_until:
-                reply["warm_until"] = engine.warm_until
-            _send(stream, reply)
-    finally:
-        if engine:
-            engine.close()
+                    request = _receive(stream)
+                except EOFError:
+                    engine.finish_metadata()
+                    return
+                if request == {"stop": True}:
+                    return
+
+                def reserve():
+                    _send(stream, {"reserve": True})
+                    if _receive(stream) is not True:
+                        raise WorkerError("exposure")
+
+                with collect() as timing:
+                    try:
+                        options = {"routing": RouteSnapshot.parse(request["routing"])} if "routing" in request else {}
+                        if "sealed_peak" in request:
+                            options["sealed_peak"] = SealedPeak.parse(request["sealed_peak"])
+                        text = engine.transcribe(Path(request["path"]), reserve, **options)
+                    except (TypeError, ValueError):
+                        reply = {"error": "settings"}
+                    except NativeTranscriptionError as exc:
+                        reply = {"error": exc.code}
+                        if exc.detail:
+                            reply["detail"] = exc.detail
+                    else:
+                        reply = {"text": text}
+                if timing:
+                    reply["timing"] = timing
+                if engine.warm_until:
+                    reply["warm_until"] = engine.warm_until
+                _send(stream, reply)
+        finally:
+            if engine:
+                engine.close()
 
 
 if __name__ == "__main__":

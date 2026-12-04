@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from .adapters.cloud import generation_route
 from .cloud import HTTPTransport, inference_transport
+from .cloud_attempts import MAX_ATTEMPTS as MAX_DIAGNOSTIC_ATTEMPTS, upstream_metadata
 from .cloud_generation import reconcile_stage, valid_generation_id
 from .engines import CloudBudget
 from .pipeline import usage
@@ -64,6 +65,10 @@ class MetadataJob:
         fields = {"reported_usd": usage.call_cost(budget).reported_usd,
                   "provider_inference_seconds": usage.inference_seconds(budget),
                   "reported_model": model if model in self.models else None}
+        upstream = [attempt for data, _ in budget.reconciled.values() if data["route"] == self.route
+                    for attempt in upstream_metadata(data.get("generation", {}).get("metadata") or {})]
+        if upstream:
+            fields["upstream_attempts"] = upstream[:MAX_DIAGNOSTIC_ATTEMPTS]
         update = {key: value for key, value in fields.items() if value is not None}
         if update:
             usage.complete_dictation(self.path, self.receipt, update)

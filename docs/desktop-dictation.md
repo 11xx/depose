@@ -141,4 +141,10 @@ Emacs server discovery is automatic. To pin a socket, set `server` to its name o
 
 The recorder writes one content-free timing record to its service journal after each finished attempt. Read it with `journalctl --user -u depose-intake.service -o cat`. Each record identifies the take, outcome, and measured intervals in milliseconds. The release clock starts when the recorder handles key-up. Admission marks the pre-upload spend check for cloud dictation or completed resource admission for local dictation. Text marks the completed reading, and paste marks acknowledgment of the addressed shortcut. The record can include time from release to text and durations for audio checking, preparation, route resolution, route observation, preflight, resource admission, process launch, model loading and inference. Route resolution and route observation can overlap. Process launch measures starting the worker process, while model and inference durations come from the worker. Unreached stages have no timing value.
 
+Cloud dictation receipts and native journal records can include up to eight
+attempt summaries with the route, status, observed HTTP phases and backoff.
+The receipt can also include upstream provider observations if OpenRouter
+reports them through generation metadata. Audio, transcript text, request
+headers and provider error bodies are excluded from these timing summaries.
+
 The desktop controller and indicator can stay warm between takes. The inference process shares adjacent calls, then retires after a short idle interval. A loaded local model keeps its configured warm interval. Pending receipt reconciliation can finish separately from paste. An interrupted recording remains in its take directory. The list command reports the stage that failed, and retry salvages playable Opus pages before transcribing.

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -202,6 +203,10 @@ class NativeEngine:
         if local and local.process is not None and local.process.poll() is None:
             return local.last_finished + local.seconds
         return 0
+
+    def connection_pool(self):
+        pool = getattr(self._engine.transport, "connection_pool", None)
+        return pool() if pool else nullcontext()
 
     def finish_metadata(self):
         self._engine.metadata.finish_pending()

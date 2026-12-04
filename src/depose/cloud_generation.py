@@ -14,6 +14,7 @@ from fractions import Fraction
 from .pipeline.effects import publish_bytes, record_to
 from .adapters.cloud import cloud_adapter, generation_route
 from .adapters.openrouter import generation_identity
+from .cloud_attempts import MAX_ATTEMPTS as MAX_DICTATION_ATTEMPTS
 from .cloud_pacing import _seconds
 from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderFailure, Status, json_bytes
 from .stage_tools import json_object
@@ -186,7 +187,14 @@ class GenerationLookupStage:
                                         name: data[name] for name, kinds in WITHHELD_FIELDS.items()
                                         if type(data.get(name)) in kinds and math.isfinite(data[name])}}
                                 elif self.metadata_only:
-                                    data = _export_fields(data, {"model", "total_cost", "generation_time"})
+                                    exported = _export_fields(
+                                        data, {"model", "total_cost", "generation_time", "provider_name", "latency"})
+                                    if isinstance(data.get("provider_responses"), list):
+                                        exported["provider_responses"] = [
+                                            _export_fields(attempt, ("id", "model_permaslug", "provider_name", "status", "latency"))
+                                            for attempt in data["provider_responses"][:MAX_DICTATION_ATTEMPTS]
+                                            if isinstance(attempt, dict)]
+                                    data = exported
                                 metadata, state = data, "available"
                                 break
                             state = "invalid-generation-response"

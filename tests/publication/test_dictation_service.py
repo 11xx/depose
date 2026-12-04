@@ -468,3 +468,38 @@ def test_service_limits_are_opt_in_and_isolated_from_evidence_spend(service):
                            model="dictation")
     assert (status, failure["error"]) == (402, "cost-ceiling-exceeded")
     assert not setup_capped.requests
+
+
+def test_dictation_connection_pool_reauthorizes_each_take(monkeypatch):
+    from types import SimpleNamespace
+
+    import httpx
+
+    from depose.cloud import HTTPRequest, HTTPTransport, inference_transport
+
+    authorizations = []
+    keys = iter(("synthetic-first-key", "synthetic-second-key"))
+    created = []
+
+    def reply(request):
+        authorizations.append(request.headers["Authorization"])
+        return httpx.Response(200, stream=httpx.ByteStream(b'{"text":"synthetic"}'))
+
+    transport = HTTPTransport(transport=httpx.MockTransport(reply), trust_env=False)
+    original = transport.client
+
+    def client(timeout):
+        connection = original(timeout)
+        created.append(connection)
+        return connection
+
+    monkeypatch.setattr("depose.keys.resolve", lambda _: SimpleNamespace(value=next(keys)))
+    monkeypatch.setattr(transport, "client", client)
+    request = HTTPRequest("openrouter", "https://openrouter.ai/api/v1/audio/transcriptions", "application/json", b"{}")
+    with transport.connection_pool():
+        for _ in range(2):
+            with inference_transport(transport, HTTPTransport) as connection:
+                connection.prepare(request)
+                assert connection(request).status == 200
+    assert authorizations == ["Bearer synthetic-first-key", "Bearer synthetic-second-key"]
+    assert len(created) == 1 and created[0].is_closed

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
+from .cloud_attempts import AttemptTelemetry
 from .domain import EvidenceRecord, Problem, Processing, Reference, Sha256
 from .prepare import PreparedAudio
 from .provider import ProviderPolicy, RouteObservation
@@ -53,6 +54,7 @@ class CloudBudget:
     dispatch_costs: dict[int, Callable] = field(default_factory=dict)
     defer_generation: bool = False
     generation_required: bool = False
+    attempts: AttemptTelemetry | None = None
 
     @property
     def actual_cost_usd(self):
