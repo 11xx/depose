@@ -106,7 +106,7 @@ class DictationEngine:
         setup = (request.setup, request["routing.model"], seconds)
         if self.warm_setup != setup:
             self.close_warm()
-        if not seconds or request[RETENTION] == "none" or not request["routing.model"]:
+        if seconds == 0 or request[RETENTION] == "none" or not request["routing.model"]:
             self.close_warm()
             return None
         if self.warm is None:

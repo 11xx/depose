@@ -364,8 +364,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.control_fd is None:
         if args.request is None or args.output is None or args.warm_seconds is not None:
             parser.error("--request and --output are required for one attempt")
-    elif args.request is not None or args.output is not None or not args.warm_seconds or args.warm_seconds < 1:
-        parser.error("warm workers require a control descriptor and a positive idle expiry")
+    elif (args.request is not None or args.output is not None
+            or args.warm_seconds is not None and args.warm_seconds < 1):
+        parser.error("a controlled worker accepts only a positive idle expiry when supplied")
     token = verification_scratch.set(args.verification_scratch)
     previous = {signum: signal.signal(signum, _interrupt) for signum in (signal.SIGINT, signal.SIGTERM)}
     try:

@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import _durability, settings, xdg
+from .adapters.local import supports_model_residency
 from .domain import ProviderFailure, json_bytes
 from .intake_client import IntakeError
 from .private_state import private_directory
@@ -73,8 +74,8 @@ def _resolved(configured, name, source, *, dictionary):
     if not _setup_name(name) or name not in setups.names(configured):
         raise IntakeError("The selected dictation setup is missing")
     cap = configured.service_limits.get("request_usd")
-    request, policy, seconds = resolve({"model": name}, cap, source=source, configured=configured,
-                                       resolve_dictionary=dictionary)
+    request, policy, _ = resolve({"model": name}, cap, source=source, configured=configured,
+                                 resolve_dictionary=dictionary)
     if request[RETENTION] == "none":
         raise IntakeError("Native capture requires a recoverable recording")
     engine, _, profile = named_route(request)
@@ -101,6 +102,7 @@ def _resolved(configured, name, source, *, dictionary):
     snapshot = RouteSnapshot(name, "local" if local else "cloud", not local,
                              request["routing.model"], profile, request["routing.compute_type"],
                              policy.require_zdr, digest)
+    seconds = configured.warm_seconds.get(name) if local and supports_model_residency(engine) else 0
     return snapshot, request, policy, seconds
 
 
@@ -147,13 +149,18 @@ class Routes:
         return self._resolve(self._override() or "dictation")
 
     def auto_preload(self, snapshot):
+        from .surface import route_selector
+
         if snapshot.network_eligible or snapshot.pinned_route is None:
             return False
         try:
+            engine, _, _ = route_selector(snapshot.pinned_route)
             configured = settings.read(self.config)
         except _CONFIG_ERRORS:
             return False
-        return snapshot.setup in configured.preload_on_start and configured.warm_seconds.get(snapshot.setup, 0) > 0
+        return (supports_model_residency(engine)
+                and configured.preload_on_start.get(snapshot.setup, True)
+                and configured.warm_seconds.get(snapshot.setup) != 0)
 
     def show(self):
         setup = None

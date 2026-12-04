@@ -1,6 +1,6 @@
 # Depose Dictation
 
-Hold a key to record, then release it to transcribe and paste in the originating Hyprland window. A compact, bottom-centered pill shows the microphone level, processing and delivery status. Successful feedback can show the last eight words for 3.5 seconds. The resident recorder requests visual feedback as soon as it receives a key press. The microphone opens for that take and the inference worker warms while you speak. Key release stops capture immediately. The next take can start while the preceding file finishes syncing. The sidecar records only between start and stop. Transcription can continue while the next recording is underway.
+Hold a key to record, then release it to transcribe and paste in the originating Hyprland window. A compact, bottom-centered pill shows the microphone level, processing and delivery status. Successful feedback can show the last eight words for 3.5 seconds. The resident recorder requests visual feedback as soon as it receives a key press. The microphone opens for that take. A supported local model starts loading while you speak. Key release stops capture immediately. The next take can start while the preceding file finishes syncing. The sidecar records only between start and stop. Transcription can continue while the next recording is underway.
 
 The recorder needs PipeWire-Pulse or PulseAudio, `parec`, FFmpeg with libopus, and FFprobe. Desktop delivery uses `hyprctl` with Lua dispatcher support and a native client for the Wayland ext or wlr data-control protocol on a single seat. A packaged owner can be installed alongside the Python module. Otherwise Depose builds the owner once in its private cache using a C compiler and the Wayland client headers. Pass the compositor's `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` to the user systemd manager. On Arch, the recording and delivery dependencies include `libpulse`, `ffmpeg` and `wayland`.
 
@@ -147,11 +147,16 @@ The receipt can also include upstream provider observations if OpenRouter
 reports them through generation metadata. Audio, transcript text, request
 headers and provider error bodies are excluded from these timing summaries.
 
-The desktop controller and indicator can stay warm between takes. The inference process shares adjacent calls, then retires after a short idle interval. For faster-whisper, `[setups.NAME.service]` can set `warm_seconds` from 0 to 3600.
-Zero selects a worker that exits after each take. A positive value keeps a
-model on its admitted CPU or CUDA device until the idle lease expires. CUDA
-reuse checks free memory on the same GPU. If admission fails, the take stays
-available for retry.
+A desktop setup that names a local faster-whisper model preloads it in the
+background after capture starts. The worker stays resident across takes without
+an idle deadline, including while a take uses a cloud route. It releases the
+model on explicit unload, recorder shutdown, or replacement by an incompatible
+local model. CUDA reuse checks free memory on the same GPU. If admission fails,
+the take stays available for retry.
+
+Under `[setups.NAME.service]`, set `warm_seconds = 0` to use a worker that exits
+after each take. Values from 1 to 3600 set an idle lease in seconds. Set
+`preload_on_start = false` to defer loading until inference.
 
 ```sh
 depose dictation model status
@@ -159,12 +164,13 @@ depose dictation model preload
 depose dictation model unload
 ```
 
-Preload requires a named setup with a pinned local faster-whisper model and a
-positive idle lease. It returns while loading runs in the background. Status
-shows the process, remaining lease, and last memory admission when resident.
-Unload waits for previously queued transcription and paste to finish, then
-reaps the worker. Subsequent takes load from the installed model files.
+Manual preload requires a setup naming a local faster-whisper model with
+residency enabled and returns while loading runs in the background. Status
+shows the process and last memory admission when resident. A null idle
+deadline means the worker has no automatic expiry. Unload waits for previously
+queued transcription and paste to finish, then reaps the worker. The next take
+can load the model again from the installed files.
 
-Set `preload_on_start = true` alongside `warm_seconds` to request preload at
-key-down. Capture starts before preload runs. Admission is checked again
-when the take transcribes. Pending receipt reconciliation can finish separately from paste. An interrupted recording remains in its take directory. The list command reports the stage that failed, and retry salvages playable Opus pages before transcribing.
+Pending receipt reconciliation can finish separately from paste. An interrupted
+recording remains in its take directory. The list command reports the stage
+that failed, and retry salvages playable Opus pages before transcribing.

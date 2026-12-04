@@ -168,7 +168,7 @@ class Settings:
     setups: dict
     dictionary_recipients: dict = field(default_factory=dict)
     warm_seconds: dict = field(default_factory=dict)
-    preload_on_start: frozenset = field(default_factory=frozenset)
+    preload_on_start: dict = field(default_factory=dict)
     service_limits: dict = field(default_factory=dict)
     keep_dictation_history: bool = False
     dictation_paste: dict = field(default_factory=dict)
@@ -227,7 +227,7 @@ def read(path: Path | None = None) -> Settings:
         config_dir = resolve_strict(path).parent
     except (OSError, RuntimeError) as exc:
         raise refusal("config", f"{path}: config: {getattr(exc, 'strerror', None) or type(exc).__name__}") from None
-    setups, allowed, warm_seconds, preload_on_start = {}, {}, {}, set()
+    setups, allowed, warm_seconds, preload_on_start = {}, {}, {}, {}
     for name, fields in named.items():
         if shown_name(name) != name:
             raise unknown_key("setups.(name withheld)", str(path))
@@ -251,11 +251,12 @@ def read(path: Path | None = None) -> Settings:
                 raise refusal("service.warm_seconds", "Setup service.warm_seconds must be an integer from 0 to 3600")
             if type(preload) is not bool:
                 raise refusal("service.preload_on_start", "Setup service.preload_on_start must be boolean")
-            warm_seconds[name] = seconds
-            if preload:
-                preload_on_start.add(name)
+            if "warm_seconds" in service:
+                warm_seconds[name] = seconds
+            if "preload_on_start" in service:
+                preload_on_start[name] = preload
         setups[name] = _resolve_config_paths(flatten(fields, f"{path}: [setups.{name}]"), config_dir)
     return Settings(_resolve_config_paths(flatten(document, str(path)), config_dir), setups,
-                    dictionary_recipients=allowed, warm_seconds=warm_seconds, preload_on_start=frozenset(preload_on_start),
+                    dictionary_recipients=allowed, warm_seconds=warm_seconds, preload_on_start=preload_on_start,
                     service_limits=limits,
                     keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste)

@@ -10,7 +10,7 @@ from functools import partial
 from pathlib import Path
 
 from . import keys, settings
-from .adapters.local import local_adapter
+from .adapters.local import supports_model_residency
 from .dictation import DictationEngine, resolve, service_options
 from .domain import ErrorCode, ProviderFailure
 from .intake_client import IntakeError
@@ -191,7 +191,8 @@ class NativeEngine:
         except (OSError, ValueError, TypeError, ProviderFailure, IntakeError):
             raise NativeTranscriptionError("settings") from None
         try:
-            worker = self._engine.warm_worker(request, seconds)
+            worker = (None if routing is not None and routing.network_eligible
+                      else self._engine.warm_worker(request, seconds))
             result = self._engine.run(request, policy, surface=NATIVE_DICTATION, mark_exposed=mark_exposed,
                                       worker=worker, check_audio=partial(_check_audio, sealed_peak=sealed_peak),
                                       keep_ogg_opus=True, require_text=True)
@@ -208,15 +209,16 @@ class NativeEngine:
     def warm_until(self):
         local = self._engine.warm
         if local and local.process is not None and local.process.poll() is None:
-            return local.last_finished + local.seconds
+            return None if local.seconds is None else local.last_finished + local.seconds
         return 0
 
     def model_status(self):
         worker = self._engine.warm
-        if not self.warm_until or self.warm_until <= time.monotonic():
+        deadline = self.warm_until
+        if deadline is not None and deadline <= time.monotonic():
             return {"state": "unloaded"}
         return {"state": "resident", "setup": self._engine.warm_setup[0], "pid": worker.process.pid,
-                "lease_until": self.warm_until, "admission": worker.last_admission}
+                "lease_until": deadline, "admission": worker.last_admission}
 
     def control_model(self, action, routing=None):
         if action == "unload":
@@ -226,14 +228,14 @@ class NativeEngine:
             raise NativeTranscriptionError("settings")
         try:
             request, policy, seconds = resolve_snapshot(routing, "-")
-            if not seconds:
+            if seconds == 0:
                 raise NativeTranscriptionError("settings")
             selector, pinned, observed = next(pass_selections(policy, 0))
             resolved, _ = resolve_pass(pinned, 0, route=selector, observed=observed)
             if not resolved.data or not resolved.data["routes"]:
                 raise NativeTranscriptionError("settings")
             route = RoutePlan.from_dict(resolved.data).routes[0].route
-            if route.backend != "local" or local_adapter(route.engine).composed:
+            if route.backend != "local" or not supports_model_residency(route.engine):
                 raise NativeTranscriptionError("settings")
             worker = self._engine.warm_worker(request, seconds)
             compute = request["routing.compute_type"] or compute_types(route.engine, route.profile)[0]

@@ -111,6 +111,10 @@ def local_adapter(engine) -> LocalAdapter:
     return LOCAL[engine]
 
 
+def supports_model_residency(engine):
+    return engine == DEFAULT_ENGINE
+
+
 def local_engines_with_segment_timing():
     return {adapter.engine for adapter in LOCAL.values() if adapter.native_segment_timing}
 

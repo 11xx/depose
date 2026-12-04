@@ -197,7 +197,7 @@ class WarmWorker:
                     assets.runtime.get("verification", {}).get("hashed_at"),
                     assets.model.get("verification", {}).get("hashed_at"), selected_device() if profile == "cuda" else None)
         if self.process is not None and (self.identity != identity or self.process.poll() is not None
-                or time.monotonic() - self.last_finished >= self.seconds):
+                or self.seconds is not None and time.monotonic() - self.last_finished >= self.seconds):
             self.close()
         resident = self.process.pid if self.process is not None and profile == "cuda" else None
         def observed(observation):
@@ -261,7 +261,9 @@ class WarmWorker:
             read, write = os.pipe()
             response = stack.enter_context(os.fdopen(read, "r", encoding="ascii"))
             command[hub] = str(hub_path)
-            command.extend(["--warm-seconds", str(self.seconds), "--control-fd", str(write)])
+            command.extend(["--control-fd", str(write)])
+            if self.seconds is not None:
+                command.extend(["--warm-seconds", str(self.seconds)])
             try:
                 environment = worker_environment(runtime, hub_path, gpu_uuid=gpu_uuid)
                 environment.update(HOME=cache.name, TMPDIR=cache.name, TMP=cache.name, TEMP=cache.name,

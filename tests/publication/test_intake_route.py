@@ -1,5 +1,7 @@
 """Native dictation takes retain their routing constraints through switching and retry."""
 
+import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +11,8 @@ from depose.intake_controller import Controller
 from depose.intake_engine import NativeEngine
 from depose.intake_route import Routes
 from depose.intake_store import History
+from depose.intake_worker import RecordingEngine
+from support.provider_surface import subprocess_assets
 
 
 LOCAL = '[setups.local_dictation.routing]\nbackend="local"\nmodel="local:faster-whisper:cuda:large-v3"\n'
@@ -119,3 +123,57 @@ def test_override_mode_and_removed_setup_fail_closed(tmp_path):
     assert routes.show()["setup"] == "local_dictation"
     assert routes.show()["network_eligible"] is None
     assert routes.reset()["setup"] == "dictation"
+
+
+def test_default_model_preloads_and_stays_resident_until_unload(tmp_path, monkeypatch):
+    env, _, _ = subprocess_assets(tmp_path, False)
+    for name in ("XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(name, env[name])
+    config = tmp_path / "config.toml"
+    config.write_text("[dictation]\nkeep_history=true\n" + LOCAL.replace(":cuda:", ":cpu:"))
+    routes = Routes(tmp_path / "state", config=config)
+    routes.set("local_dictation")
+    audio = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440",
+                            "-t", "1", "-c:a", "libopus", "-f", "ogg", "pipe:1"],
+                           capture_output=True, check=True, timeout=10).stdout
+
+    class Recorded(Capture):
+        def start(self):
+            self.path.write_bytes(audio)
+            self.path.chmod(0o600)
+
+    history = History(tmp_path / "takes")
+    engine = RecordingEngine({}, config=config)
+    service = Controller(history, Recorded, lambda path: path, engine, Indicator(), lambda: None,
+                         lambda *_: None, lambda: True, routes=routes)
+    try:
+        first = service.start()["id"]
+        drain(service)
+        loaded = service.model_status()
+        assert loaded["state"] == "resident" and loaded["lease_until"] is None
+        assert loaded["idle_remaining_ms"] is None
+        assert service.status()["state"] == "recording"
+        pid = loaded["pid"]
+        service.stop()
+        drain(service)
+        assert history.read(first).text() == "Example"
+        assert engine.idle and engine.timer is None
+        assert service.model_status()["pid"] == pid
+
+        assert service.unload_model()["state"] == "pending_unload"
+        drain(service)
+        assert service.model_status() == {"state": "unloaded"}
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+        last = service.start()["id"]
+        drain(service)
+        assert service.model_status()["pid"] != pid
+        with config.open("a") as stream:
+            stream.write("[setups.local_dictation.service]\nwarm_seconds = 0\n")
+        service.stop()
+        drain(service)
+        assert history.read(last).text() == "Example"
+        assert service.model_status() == {"state": "unloaded"}
+    finally:
+        service.close()

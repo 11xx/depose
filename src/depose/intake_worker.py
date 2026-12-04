@@ -1,4 +1,4 @@
-"""An inference process shared by consecutive takes, released when the recorder is idle."""
+"""An inference process shared by consecutive takes and resident models."""
 from __future__ import annotations
 
 import json
@@ -122,8 +122,12 @@ class RecordingEngine:
         with self.lock:
             if self.draining is not None and self.worker is None:
                 return {"state": "pending_unload"}
+            if self.worker is None or self.worker.process.poll() is not None:
+                return {"state": "unloaded"}
+            if self.warm_until is None:
+                return {**self.model, "idle_remaining_ms": None}
             remaining = self.warm_until - time.monotonic()
-            if self.worker is None or self.worker.process.poll() is not None or remaining <= 0:
+            if remaining <= 0:
                 return {"state": "unloaded"}
             return {**self.model, "idle_remaining_ms": round(remaining * 1000)}
 
@@ -163,7 +167,8 @@ class RecordingEngine:
             self._schedule_retirement()
 
     def _schedule_retirement(self):
-        if self.idle and self.worker is not None and self.timer is None and not self.closed:
+        if (self.warm_until is not None and self.idle and self.worker is not None
+                and self.timer is None and not self.closed):
             grace = max(2, self.warm_until - time.monotonic())
             self.timer = threading.Timer(grace, self._retire)
             self.timer.daemon = True
@@ -172,7 +177,11 @@ class RecordingEngine:
     def _retire(self):
         with self.lock:
             self.timer = None
-            if not self.idle or self.closed or self.worker is None or self.draining is not None:
+            if (self.warm_until is None or not self.idle or self.closed
+                    or self.worker is None or self.draining is not None):
+                return
+            if self.warm_until > time.monotonic():
+                self._schedule_retirement()
                 return
             worker, self.worker = self.worker, None
             self.draining = worker
@@ -264,8 +273,8 @@ def run(stream):
                         reply = {"text": text}
                 if timing:
                     reply["timing"] = timing
-                if engine.warm_until:
-                    reply["warm_until"] = engine.warm_until
+                if (deadline := engine.warm_until) != 0:
+                    reply["warm_until"] = deadline
                 if status := getattr(engine, "model_status", None):
                     reply["model"] = status()
                 _send(stream, reply)
