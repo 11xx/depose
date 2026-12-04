@@ -1,0 +1,185 @@
+"""Desktop dictation route selection and the routing constraint carried by a take."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from . import _durability, settings, xdg
+from .domain import ProviderFailure, json_bytes
+from .intake_client import IntakeError
+from .private_state import private_directory
+from .request import RETENTION
+
+_OVERRIDE = "dictation-route.json"
+_CONFIG_ERRORS = (ProviderFailure, OSError, ValueError, TypeError)
+_CLOUD_CREDENTIAL_ISSUES = frozenset({"credential-unavailable", "credential-rejected", "credential-store-locked"})
+
+
+@dataclass(frozen=True)
+class RouteSnapshot:
+    setup: str
+    route_kind: str
+    network_eligible: bool
+    pinned_route: str | None
+    profile: str | None
+    compute_type: str | None
+    zdr: bool
+    policy_sha256: str
+    version: int = 1
+
+    def wire(self):
+        return asdict(self)
+
+    @classmethod
+    def parse(cls, data):
+        if not isinstance(data, dict):
+            raise ValueError("invalid dictation route")
+        snapshot = cls(**data)
+        if (type(snapshot.version) is not int or snapshot.version != 1
+                or not _setup_name(snapshot.setup)
+                or snapshot.route_kind not in ("local", "cloud")
+                or type(snapshot.network_eligible) is not bool
+                or snapshot.network_eligible != (snapshot.route_kind == "cloud")
+                or snapshot.zdr is not True
+                or snapshot.profile not in (None, "cpu", "cuda")
+                or not _optional_token(snapshot.compute_type) or not _optional_token(snapshot.pinned_route)
+                or not isinstance(snapshot.policy_sha256, str)
+                or not re.fullmatch("[0-9a-f]{64}", snapshot.policy_sha256)):
+            raise ValueError("invalid dictation route")
+        return snapshot
+
+
+def _optional_token(value):
+    return value is None or (isinstance(value, str) and 0 < len(value) <= 256
+                             and all(char.isascii() and char.isprintable() for char in value))
+
+
+def _setup_name(value):
+    return isinstance(value, str) and bool(value) and settings.shown_name(value) == value
+
+
+def _resolved(configured, name, source, *, dictionary):
+    from . import setups
+    from .adapters.cloud import CLOUD
+    from .adapters.local import LOCAL
+    from .dictation import resolve
+    from .surface import named_route
+
+    if not _setup_name(name) or name not in setups.names(configured):
+        raise IntakeError("The selected dictation setup is missing")
+    cap = configured.service_limits.get("request_usd")
+    request, policy, seconds = resolve({"model": name}, cap, source=source, configured=configured,
+                                       resolve_dictionary=dictionary)
+    if request[RETENTION] == "none":
+        raise IntakeError("Native capture requires a recoverable recording")
+    engine, _, profile = named_route(request)
+    backend = request["routing.backend"]
+    if engine not in (None, *LOCAL, *CLOUD) or backend not in ("auto", "local", *CLOUD):
+        raise IntakeError("The selected setup is not a native dictation route")
+    disabled = request["routing.offline"] or not request["routing.cloud"]
+    local = engine in LOCAL or engine is None and (
+        backend == "local" or disabled or backend == "auto" and policy.prefer == "local")
+    if local:
+        policy = policy.with_values({"routing.offline": True, "routing.cloud": False, "routing.fallback": False,
+                                     "routing.backend": "local", "routing.prefer": "local"})
+        request = policy.request
+    elif disabled:
+        raise IntakeError("The selected setup forbids its network route")
+    routing = request.document()["routing"]
+    # Routing values and ceilings determine which models can receive the recording.
+    # Prompts, dictionary terms, credentials and paths never enter the snapshot.
+    digest = hashlib.sha256(json_bytes({
+        "routing": {key: value for key, value in routing.items() if key != "fixture_sha256"},
+        "cloud_routes": list(policy.cloud_route_order), "request_limit": policy.max_cost_usd,
+        "price_max_age": policy.price_max_age_days,
+    })).hexdigest()
+    snapshot = RouteSnapshot(name, "local" if local else "cloud", not local,
+                             request["routing.model"], profile, request["routing.compute_type"],
+                             policy.require_zdr, digest)
+    return snapshot, request, policy, seconds
+
+
+def resolve_snapshot(snapshot, source):
+    try:
+        actual, request, policy, seconds = _resolved(settings.read(), snapshot.setup, source, dictionary=True)
+    except _CONFIG_ERRORS as exc:
+        raise IntakeError("The take's dictation setup cannot be resolved") from exc
+    if actual != snapshot:
+        raise IntakeError("The take's dictation route changed before transcription")
+    return request, policy, seconds
+
+
+class Routes:
+    def __init__(self, root=None, *, config=None):
+        self.root = Path(root) if root is not None else xdg.root("STATE")
+        self.config = config
+
+    def _override(self):
+        try:
+            with private_directory(self.root) as directory:
+                with os.fdopen(_durability.open_regular(directory, _OVERRIDE), "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid() or info.st_size > 1024:
+                        raise ValueError("invalid dictation route file")
+                    data = json.load(stream)
+        except FileNotFoundError:
+            return None
+        except _CONFIG_ERRORS as exc:
+            raise IntakeError("The native dictation override is unreadable or invalid") from exc
+        if not isinstance(data, dict) or data.keys() != {"setup"} or not _setup_name(data["setup"]):
+            raise IntakeError("The native dictation override is unreadable or invalid")
+        return data["setup"]
+
+    def _resolve(self, setup):
+        try:
+            configured = settings.read(self.config)
+            snapshot, *_ = _resolved(configured, setup, "-", dictionary=False)
+        except _CONFIG_ERRORS as exc:
+            raise IntakeError("Check the selected dictation setup") from exc
+        return snapshot, configured.keep_dictation_history
+
+    def current(self):
+        return self._resolve(self._override() or "dictation")
+
+    def show(self):
+        setup = None
+        try:
+            setup = self._override()
+            snapshot, _ = self._resolve(setup or "dictation")
+        except IntakeError as exc:
+            return {"setup": setup, "route_kind": None, "network_eligible": None, "source": "override"
+                    if setup is not None else None, "drift": True, "issue": str(exc)}
+        return {"setup": snapshot.setup, "route_kind": snapshot.route_kind,
+                "network_eligible": snapshot.network_eligible, "pinned_route": snapshot.pinned_route,
+                "source": "override" if setup is not None else "config", "drift": False}
+
+    def set(self, setup):
+        self._resolve(setup)
+        with private_directory(self.root, create=True) as directory:
+            _durability.replace_bytes_at(directory, _OVERRIDE, json_bytes({"setup": setup}))
+        return self.show()
+
+    def reset(self):
+        try:
+            with private_directory(self.root) as directory:
+                os.unlink(_OVERRIDE, dir_fd=directory)
+                os.fsync(directory)
+        except FileNotFoundError:
+            pass
+        return self.show()
+
+    def retry(self, take, setup=None, *, accept_network=False):
+        prior = take.routing
+        selected = setup if setup is not None else (prior.setup if prior else self._override() or "dictation")
+        snapshot, _ = self._resolve(selected)
+        if prior is not None and snapshot.network_eligible != prior.network_eligible:
+            raise IntakeError("Retry requires the take's original local or network route class")
+        known_network = take.exposed and take.issue != "metadata-unavailable" or take.issue in _CLOUD_CREDENTIAL_ISSUES
+        if prior is None and snapshot.network_eligible and not (known_network or accept_network):
+            raise IntakeError("Confirm a network retry for this older take with --accept-network-upload")
+        return snapshot

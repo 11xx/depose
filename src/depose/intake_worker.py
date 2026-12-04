@@ -80,11 +80,14 @@ class RecordingEngine:
                 self.warm_until = 0
             return self.worker
 
-    def transcribe(self, path, mark_exposed):
+    def transcribe(self, path, mark_exposed, *, routing=None):
         self.timing = {}
         worker = self.warm()
         try:
-            _send(worker.stream, {"path": str(path)})
+            request = {"path": str(path)}
+            if routing is not None:
+                request["routing"] = routing.wire()
+            _send(worker.stream, request)
             while True:
                 reply = _receive(worker.stream)
                 if "reserve" not in reply:
@@ -157,6 +160,7 @@ def run(stream):
     from . import keys
     keys.adopt_one_off(_receive(stream))
     from .intake_engine import NativeEngine, NativeTranscriptionError
+    from .intake_route import RouteSnapshot
     engine = None
     try:
         try:
@@ -180,7 +184,10 @@ def run(stream):
 
             with collect() as timing:
                 try:
-                    text = engine.transcribe(Path(request["path"]), reserve)
+                    options = {"routing": RouteSnapshot.parse(request["routing"])} if "routing" in request else {}
+                    text = engine.transcribe(Path(request["path"]), reserve, **options)
+                except (TypeError, ValueError):
+                    reply = {"error": "settings"}
                 except NativeTranscriptionError as exc:
                     reply = {"error": exc.code}
                     if exc.detail:

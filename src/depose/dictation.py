@@ -29,8 +29,8 @@ from .surface import route_selector
 _TOKEN = re.compile(rb"[A-Za-z0-9._~+/=-]{32,256}")
 
 
-def resolve(form, ceiling, *, source="-"):
-    configured = settings.read()
+def resolve(form, ceiling, *, source="-", configured=None, resolve_dictionary=True):
+    configured = settings.read() if configured is None else configured
     model = form.get("model", "dictation")
     setup = model if model in setups.names(configured) else "dictation"
     fields = configured.values | setups.BUILT_IN.get(setup, {}) | configured.setups.get(setup, {})
@@ -67,7 +67,7 @@ def resolve(form, ceiling, *, source="-"):
     if setup != "notes":
         overrides["regions.mode"] = "off"
         overrides["regions.requires_regions"] = False
-    request = setups.resolve(setup=setup, call=overrides, settings=configured)
+    request = setups.resolve(setup=setup, call=overrides, settings=configured, resolve_dictionary=resolve_dictionary)
     order = DICTATION_ROUTES if not pinned and request["routing.setup_order"] == "protected" else ()
     return request, ProviderPolicy(request, cloud_route_order=order), configured.warm_seconds.get(setup, 0)
 

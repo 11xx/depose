@@ -8,6 +8,8 @@ from pathlib import Path
 from . import keys, settings
 from .dictation import DictationEngine, resolve, service_options
 from .domain import ErrorCode, ProviderFailure
+from .intake_client import IntakeError
+from .intake_route import resolve_snapshot
 from .native_timing import elapsed, measuring, timed
 from .pipeline.usage import NATIVE_DICTATION
 from .stage_tools import invalid, run
@@ -158,15 +160,17 @@ class NativeEngine:
             raise NativeTranscriptionError("settings") from None
         self._closed = False
 
-    def transcribe(self, path: Path, mark_exposed: Callable[[], None]) -> str:
+    def transcribe(self, path: Path, mark_exposed: Callable[[], None], *, routing=None) -> str:
         if self._closed:
             raise NativeTranscriptionError("closed")
         if not callable(mark_exposed):
             raise NativeTranscriptionError("exposure")
         try:
             with measuring("route_resolve_ms"):
-                request, policy, seconds = resolve({}, self._engine.request_usd, source=str(path.absolute()))
-        except (OSError, ValueError, TypeError, ProviderFailure):
+                source = str(path.absolute())
+                request, policy, seconds = resolve_snapshot(routing, source) if routing is not None else (
+                    resolve({}, self._engine.request_usd, source=source))
+        except (OSError, ValueError, TypeError, ProviderFailure, IntakeError):
             raise NativeTranscriptionError("settings") from None
         try:
             worker = self._engine.warm_worker(request, seconds)

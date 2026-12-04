@@ -37,7 +37,12 @@ def _handle(conn, controller):
         action = command["action"]
         if action == "preview" and command.keys() <= {"action", "phase", "text", "theme"}:
             result = _preview(controller, command)
-        elif command.keys() - {"action", "id", "accept_charge", "edge_tick"}:
+        elif action in ("route-show", "route-reset") and set(command) == {"action"} and controller.routes:
+            result = controller.routes.show() if action == "route-show" else controller.routes.reset()
+        elif (action == "route-set" and set(command) == {"action", "setup"}
+              and isinstance(command["setup"], str) and controller.routes):
+            result = controller.routes.set(command["setup"])
+        elif command.keys() - {"action", "id", "accept_charge", "edge_tick", "setup", "accept_network"}:
             raise ValueError
         elif action in ("start", "stop", "status") and len(command) == 1:
             result = getattr(controller, action)()
@@ -48,9 +53,14 @@ def _handle(conn, controller):
             result = controller.key(action, tick)
         elif action == "paste" and set(command) == {"action"}:
             result = controller.paste_last()
-        elif action in ("retry", "paste") and type(command.get("accept_charge", False)) is bool:
-            result = controller.submit(command["id"], paste_only=action == "paste",
-                                       accept_charge=command.get("accept_charge", False))
+        elif (action == "retry" and command.keys() <= {"action", "id", "accept_charge", "setup", "accept_network"}
+              and type(command.get("accept_charge", False)) is bool
+              and type(command.get("accept_network", False)) is bool
+              and ("setup" not in command or isinstance(command["setup"], str))):
+            result = controller.submit(command["id"], paste_only=False, accept_charge=command.get("accept_charge", False),
+                                       setup=command.get("setup"), accept_network=command.get("accept_network", False))
+        elif action == "paste" and set(command) == {"action", "id"}:
+            result = controller.submit(command["id"], paste_only=True, accept_charge=False)
         else:
             raise ValueError
     except IntakeError as exc:
@@ -179,12 +189,12 @@ def serve(listener, controller, shutdown):
 
 def _run_service():
     from . import settings
-    from .request import RETENTION
     from .intake_audio import Capture, salvage
     from .intake_desktop import Indicator, focused_target, paste_text
     from .intake_notify import CredentialNotifier
     from . import keys
     from .intake_worker import RecordingEngine
+    from .intake_route import Routes
 
     settings.read()
     path, explicit = settings.config_path()
@@ -200,12 +210,7 @@ def _run_service():
         if (listener.family != socket.AF_UNIX or listener.type != socket.SOCK_SEQPACKET
                 or listener.getsockname() != str(socket_path())):
             raise IntakeError("Unexpected dictation socket")
-        def keep():
-            config = settings.read()
-            if config.setups.get("dictation", {}).get(RETENTION) == "none":
-                raise IntakeError("Native capture requires a recoverable recording")
-            return config.keep_dictation_history
-
+        routes = Routes(config=override)
         history = History()
         history.recover()
         indicator = Indicator()
@@ -215,7 +220,8 @@ def _run_service():
             print(json.dumps({"dictation_take": identifier, "outcome": outcome, **milliseconds}),
                   file=sys.stderr, flush=True)
 
-        controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste, keep, timing)
+        controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste, lambda: True,
+                                timing, routes=routes)
         controller.notifier = notifier
         if hasattr(controller, "retry_after_unlock"):
             notifier.on_unlock_retry = controller.retry_after_unlock
@@ -347,6 +353,14 @@ def main(argv):
     retry = subs.add_parser("retry", help="Retry a saved take in the focused window")
     retry.add_argument("id")
     retry.add_argument("--accept-possible-charge", action="store_true")
+    retry.add_argument("--setup", help="Select a named setup for this retry")
+    retry.add_argument("--accept-network-upload", action="store_true",
+                       help="Permit a network retry for an older take with no recorded route")
+    route = subs.add_parser("route", help="Show or select the named desktop dictation setup")
+    route_actions = route.add_subparsers(dest="route_action", required=True)
+    route_actions.add_parser("show", help="Show the effective route and its source")
+    route_actions.add_parser("set", help="Persist a named setup for new recordings").add_argument("setup")
+    route_actions.add_parser("reset", help="Use the configured dictation setup")
     subs.add_parser("paste", help="Reinsert the latest transcript or a saved take by ID").add_argument("id", nargs="?")
     _indicator_commands(subs)
     if not argv:
@@ -372,11 +386,18 @@ def main(argv):
                 print(json.dumps(row))
             return 0
         command = {"action": args.action}
+        if args.action == "route":
+            command = {"action": f"route-{args.route_action}"}
+            if args.route_action == "set":
+                command["setup"] = args.setup
         if args.action in ("start", "stop", "status"):
             return edge(args.action)
         if args.action == "retry":
             command["id"] = args.id
             command["accept_charge"] = args.accept_possible_charge
+            command["accept_network"] = args.accept_network_upload
+            if args.setup is not None:
+                command["setup"] = args.setup
         elif args.action == "paste" and args.id is not None:
             command["id"] = args.id
         print(json.dumps(exchange(command)))

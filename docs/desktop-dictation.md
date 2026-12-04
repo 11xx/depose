@@ -50,7 +50,32 @@ The compositor session must export `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGN
 
 The packaged units are listed by `depose dictation units`. The installer writes its copies under the XDG data directory. User units and drop-ins in the XDG configuration directory take precedence.
 
-Bind a separate shortcut to `depose dictation paste` to reinsert the latest available words in the focused field. Bind the recording key's press to `depose dictation start` and release to `depose dictation stop`. Use compositor bindings that suppress repeats and consume the key. A release queues the completed take for the existing dictation setup. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
+Bind a separate shortcut to `depose dictation paste` to reinsert the latest available words in the focused field. Bind the recording key's press to `depose dictation start` and release to `depose dictation stop`. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
+
+## Switch between cloud and local dictation
+
+Use a named setup from the daemon's configuration. For example, on a machine
+with a verified faster-whisper CUDA runtime and the `large-v3` model:
+
+```toml
+[setups.local_dictation.routing]
+backend = "local"
+model = "local:faster-whisper:cuda:large-v3"
+```
+
+```sh
+depose dictation route show
+depose dictation route set local_dictation
+depose dictation route reset
+```
+
+The selection survives a service restart. Reset restores the default
+`dictation` setup. A switch applies to the next recording. An active or queued
+take keeps the routing selection from key-down. If its named setup is removed
+or its routing settings change before inference, the recorder saves its audio
+and reports a settings issue. Local dictation refuses network dispatch,
+including retries when the model cannot run. This selection applies to the
+desktop recorder. HTTP clients continue to select their setup in each request.
 
 ## Recordings, transcripts and retry
 
@@ -79,7 +104,10 @@ depose dictation paste
 depose dictation paste TAKE_ID
 ```
 
-`list` prints IDs, directories, status and any recorded failure. `retry` can recover the complete pages of an interrupted recording alongside its original. Samples still in the microphone or an incomplete page can be lost on abrupt termination. If a provider attempt may already have been sent, a new paid attempt requires `--accept-possible-charge`. Local credential failures (such as a locked GPG or Secret Service key store) happen before exposure is recorded, so retrying those saved takes does not require `--accept-possible-charge`. A saved transcript can be pasted again without transcribing. Restarting the service never automatically repeats an upload or paste.
+`list` prints IDs, directories, status and any recorded failure. `retry` can recover the complete pages of an interrupted recording alongside its original. Samples still in the microphone or an incomplete page can be lost on abrupt termination. If a provider attempt may already have been sent, a new paid attempt requires `--accept-possible-charge`. Local credential failures (such as a locked GPG or Secret Service key store) happen before exposure is recorded, so retrying those saved takes does not require `--accept-possible-charge`. To retry with a different setup of the same local or network class, pass
+`--setup NAME`. For an older recording with no saved routing decision or
+evidence of a cloud attempt, pass `--accept-network-upload` to authorize a
+network retry. A saved transcript can be pasted again without transcribing. Restarting the service never automatically repeats an upload or paste.
 
 When a cloud key store is locked, the indicator distinguishes it (`GPG key locked · audio saved`, `Keyring locked · audio saved`, or `Key store locked · audio saved`) from a provider HTTP 401/403 rejection (`Provider rejected key · audio saved`) or missing key (`Provider key missing · audio saved`). When a Freedesktop notification server is available on the user session bus, the daemon also posts a secret-free desktop notification explaining the cause and the matching CLI command. For a locked store on notification servers that support actions, the notification offers **Unlock & retry** and **Unlock only**, which run the store's interactive prompt only when clicked. After **Unlock & retry**, the saved take transcribes and pastes automatically if focus returned to its original window; if focus changed, the transcript is saved as `ready` for `depose dictation paste`. A subsequent successful delivery closes any lingering credential notification.
 
@@ -111,6 +139,6 @@ Emacs server discovery is automatic. To pin a socket, set `server` to its name o
 
 ## Timing and idle memory
 
-The recorder writes one content-free timing record to its service journal after each finished attempt. Read it with `journalctl --user -u depose-intake.service -o cat`. Each record identifies the take, outcome, and measured intervals in milliseconds. The release clock starts when the recorder handles key-up. Admission marks the pre-upload spend check for cloud dictation or completed resource admission for local dictation. Text marks the completed reading, and paste marks acknowledgment of the addressed shortcut. The record can include time from release to text and durations for audio checking, preparation, route resolution, route observation, preflight, resource admission, process launch, model loading and inference. Observation is part of route resolution. Process launch measures starting the worker process, while model and inference durations come from the worker. Unreached stages have no timing value.
+The recorder writes one content-free timing record to its service journal after each finished attempt. Read it with `journalctl --user -u depose-intake.service -o cat`. Each record identifies the take, outcome, and measured intervals in milliseconds. The release clock starts when the recorder handles key-up. Admission marks the pre-upload spend check for cloud dictation or completed resource admission for local dictation. Text marks the completed reading, and paste marks acknowledgment of the addressed shortcut. The record can include time from release to text and durations for audio checking, preparation, route resolution, route observation, preflight, resource admission, process launch, model loading and inference. Route resolution and route observation can overlap. Process launch measures starting the worker process, while model and inference durations come from the worker. Unreached stages have no timing value.
 
 The desktop controller and indicator can stay warm between takes. The inference process shares adjacent calls, then retires after a short idle interval. A loaded local model keeps its configured warm interval. Pending receipt reconciliation can finish separately from paste. An interrupted recording remains in its take directory. The list command reports the stage that failed, and retry salvages playable Opus pages before transcribing.

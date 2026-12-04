@@ -241,8 +241,10 @@ def test_native_daemon_scopes_capture_and_background_paste(tmp_path, monkeypatch
 
     monkeypatch.setattr(intake_desktop, "paste_text", paste_text)
 
-    def controller(history, capture, salvage, engine, indicator, focused, paste, keep, timing):
-        assert keep() is True
+    def controller(history, capture, salvage, engine, indicator, focused, paste, keep, timing, *, routes):
+        snapshot, keep_history = routes.current()
+        assert snapshot.setup == "dictation"
+        assert keep_history is True
         return SimpleNamespace(paste=paste, close=engine.close)
 
     def serve(listener, controller, shutdown):

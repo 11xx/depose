@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import _durability, xdg
+from .intake_route import RouteSnapshot
 from .private_state import private_directory as _directory
 
 
@@ -26,6 +27,7 @@ class Take:
     exposed: bool = False
     issue: str = ""
     paste_on_text: bool = False
+    routing: RouteSnapshot | None = None
 
     @property
     def id(self):
@@ -36,8 +38,11 @@ class Take:
         return self.path / "audio.opus"
 
     def record(self):
-        return json.dumps({"state": self.state, "keep": self.keep, "exposed": self.exposed,
-                           "issue": self.issue, "paste_on_text": self.paste_on_text}).encode()
+        data = {"state": self.state, "keep": self.keep, "exposed": self.exposed,
+                "issue": self.issue, "paste_on_text": self.paste_on_text}
+        if self.routing is not None:
+            data["routing"] = self.routing.wire()
+        return json.dumps(data).encode()
 
     def update(self, **changes):
         take = replace(self, **changes)
@@ -121,6 +126,8 @@ class History:
         if (data["state"] not in STATES or type(data["keep"]) is not bool or type(data["exposed"]) is not bool
                 or type(data.get("paste_on_text", False)) is not bool or not isinstance(data["issue"], str)):
             raise ValueError("invalid take state")
+        if "routing" in data:
+            data["routing"] = RouteSnapshot.parse(data["routing"])
         return Take(path, **data)
 
     def ids(self):

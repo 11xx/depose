@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .intake_client import IntakeError
 from .native_timing import admission, stages
@@ -71,7 +71,7 @@ class _RetiredTranscript:
 
 
 class Controller:
-    def __init__(self, history, capture, salvage, engine, indicator, focus, paste, keep, timing=None, notifier=None):
+    def __init__(self, history, capture, salvage, engine, indicator, focus, paste, keep, timing=None, notifier=None, routes=None):
         self.history = history
         self.capture = capture
         self.salvage = salvage
@@ -80,6 +80,7 @@ class Controller:
         self.focus = focus
         self.paste = paste
         self.keep = keep
+        self.routes = routes
         self.active = None
         self.visible_take = None
         self.timing = timing
@@ -128,7 +129,7 @@ class Controller:
             self._show("starting")
             target = self.focus()
             try:
-                keep = self.keep()
+                keep = True if self.routes else self.keep()
             except Exception as exc:
                 self._show("failed", text="Check dictation settings")
                 raise IntakeError("Check dictation settings before recording") from exc
@@ -149,6 +150,16 @@ class Controller:
                 self._show("failed", text=_CAPTURE_FAILURES.get(issue, "Microphone unavailable"))
                 raise IntakeError("Microphone unavailable; inspect the saved take") from exc
             self.clocks[take.id] = {"start": received, "audio": time.monotonic_ns()}
+            if self.routes:
+                try:
+                    route, keep = self.routes.current()
+                    take = take.update(keep=keep, routing=route)
+                except (IntakeError, OSError):
+                    take = replace(take, keep=True, issue="settings")
+                    try:
+                        take = take.update()
+                    except OSError:
+                        pass
             stopped = threading.Event()
             checkpoint = self.checkpoints.submit(self.history.checkpoint, take, stopped)
             self.active = (take, capture, target, stopped, checkpoint)
@@ -183,7 +194,7 @@ class Controller:
             self.processing.submit(self._work, take, target, sealing, checkpoint)
             return {"id": take.id, "state": "finishing"}
 
-    def submit(self, identifier, *, paste_only, accept_charge):
+    def submit(self, identifier, *, paste_only, accept_charge, setup=None, accept_network=False):
         with self.lock:
             if identifier in self.jobs or (self.active and identifier == self.active[0].id):
                 raise IntakeError("This take is already active")
@@ -197,9 +208,10 @@ class Controller:
                 raise IntakeError("Paste may already have been dispatched; use paste to insert again")
             if not text and take.exposed and not accept_charge:
                 raise IntakeError("A previous upload may have incurred a charge; use --accept-possible-charge")
+            routing = self.routes.retry(take, setup, accept_network=accept_network) if self.routes and not text else None
             target = self.focus()
             self._begin_delivery(identifier)
-            self.processing.submit(self._work, take, target, None)
+            self.processing.submit(self._work, take, target, None, routing=routing)
             return {"id": identifier, "state": "queued"}
 
     def paste_last(self):
@@ -300,10 +312,14 @@ class Controller:
                 return False
             if text or take.exposed or take.state not in ("failed", "interrupted"):
                 return False
+            try:
+                routing = self.routes.retry(take) if self.routes else None
+            except IntakeError:
+                return False
             original = self.failed_targets.pop(identifier, None)
             target = original if original is not None else self.focus()
             self._begin_delivery(identifier)
-            self.processing.submit(self._work, take, target, None, None, True)
+            self.processing.submit(self._work, take, target, None, None, True, routing=routing)
             return True
 
     def _notify_credential(self, identifier, issue, detail):
@@ -327,7 +343,7 @@ class Controller:
             except Exception:
                 pass
 
-    def _work(self, take, target, sealing, checkpoint=None, from_unlock=False):
+    def _work(self, take, target, sealing, checkpoint=None, from_unlock=False, *, routing=None):
         issue = "recording-incomplete"
         detail = None
         clock = self.clocks[take.id]
@@ -344,7 +360,10 @@ class Controller:
                     if audio is None:
                         raise IntakeError("No playable Opus pages")
                 if sealing is None:
-                    take = take.update(state="processing", issue="", paste_on_text=True)
+                    take = take.update(state="processing", issue="", paste_on_text=True, routing=take.routing or routing)
+                if self.routes and sealing is not None and take.routing is None:
+                    issue = "settings"
+                    raise IntakeError("No route was validated for this recording")
                 issue = "transcription-failed"
 
                 def exposed():
@@ -355,7 +374,9 @@ class Controller:
 
                 started = time.monotonic_ns()
                 try:
-                    text = self.engine.transcribe(audio, exposed)
+                    snapshot = routing or take.routing
+                    text = self.engine.transcribe(audio, exposed, routing=snapshot) if snapshot else (
+                        self.engine.transcribe(audio, exposed))
                     clock["text"] = time.monotonic_ns()
                 finally:
                     timing = getattr(self.engine, "timing", None)
@@ -441,9 +462,12 @@ class Controller:
 
     def status(self):
         with self.lock:
-            return {"state": "recording" if self.active else "processing" if self.jobs else "idle",
-                    "recording": self.active[0].id if self.active else None, "pending": sorted(self.jobs),
-                    "last_paste": self.last_paste}
+            status = {"state": "recording" if self.active else "processing" if self.jobs else "idle",
+                      "recording": self.active[0].id if self.active else None, "pending": sorted(self.jobs),
+                      "last_paste": self.last_paste}
+            if self.routes:
+                status["route"] = self.routes.show()
+            return status
 
     def close(self):
         with self.lock:
