@@ -25,8 +25,8 @@ from .cloud_turns import OPTIONS as TEXT_OPTIONS
 from .feature_requests import requested as requested_features, required as required_features, supports_request
 from .request import Request
 from .local.assets import LocalError, LocalPaths
-from .local.models import model_status, resolve_model
-from .local.runtime import load_lock, runtime_status
+from .local.models import model_status, resolve_model, verify_model
+from .local.runtime import load_lock, runtime_status, verify_runtime
 from .native_timing import timed
 from .prepare import SAMPLE_RATE
 from .segment import DEFAULT_PADDING_SECONDS, MIN_REGION_SECONDS, fixed_region_count
@@ -394,33 +394,83 @@ def _unsupported_features(row, policy):
                  if not supports_request(row, name, spec, policy)) if required else None
 
 
-def _local_routes(query, policy, snapshot, snapshot_digest):
+@dataclass(frozen=True)
+class LocalTarget:
+    engine: str
+    model: str
+    profile: str | None
+
+    def profiles(self):
+        return (self.profile,) if self.profile else ("cuda", "cpu")
+
+
+def _selected_assets(paths, target, selectors, target_digest):
+    models = {}
+    digests = {digest for _, selected in selectors for _, _, digest in selected if digest}
+    if target_digest:
+        digests.add(target_digest)
+    for digest in sorted(digests):
+        try:
+            models[digest] = {"verified": True, **verify_model(digest, paths=paths, force=False)}
+        except LocalError:
+            continue
+    runtimes = []
+    engines = {engine for _, stages in selectors for engine, _, _ in stages}
+    if target_digest and target_digest in models:
+        engines.add(models[target_digest]["manifest"]["engine"])
+    for engine in sorted(engines):
+        for profile in target.profiles():
+            try:
+                runtimes.append({"verified": True, **verify_runtime(profile, paths=paths, engine=engine)})
+            except LocalError:
+                continue
+    return models, runtimes
+
+
+def _local_routes(query, policy, snapshot, snapshot_digest, *, target=None):
     request, languages = policy.request, policy.languages
     paths = policy.paths or LocalPaths()
-    runtimes = runtime_status(paths)
-    models = {row["manifest_digest"]: row for row in model_status(paths)}
+    target_digest = None
+    if target:
+        try:
+            target_digest = resolve_model(target.model, paths)
+        except LocalError:
+            pass
     selectors = []
     assigned = set()
     for candidate in catalog.LOCAL_CANDIDATES:
+        if target and candidate.engine != target.engine:
+            continue
+        if target and target_digest is None and candidate.model != target.model:
+            continue
         stages = candidate.stages or (catalog.LocalStageCandidate(candidate.engine, candidate.model, candidate.gpu_memory),)
         selected = []
         for stage in stages:
             try:
                 model_digest = resolve_model(stage.model, paths)
-                assigned.add(model_digest)
             except LocalError:
                 model_digest = None
             selected.append((stage.engine, stage.model, model_digest))
-        selectors.append((candidate, selected))
-    for key in sorted(models.keys() - assigned):
+        if not target or candidate.model == target.model or selected[0][2] == target_digest:
+            selectors.append((candidate, selected))
+            assigned.update(digest for _, _, digest in selected if digest)
+    if target:
+        models, runtimes = _selected_assets(paths, target, selectors, target_digest)
+        arbitrary = {target_digest} if target_digest in models else set()
+    else:
+        runtimes = runtime_status(paths)
+        models = {row["manifest_digest"]: row for row in model_status(paths)}
+        arbitrary = models.keys()
+    for key in sorted(arbitrary - assigned):
         manifest = models[key].get("manifest", {})
         adapter = LOCAL.get(manifest.get("engine", DEFAULT_ENGINE))
         if adapter is not None and adapter.arbitrary_models:
             selectors.append((catalog.LocalCandidate(key, key, languages=None, gpu_memory=catalog.UNKNOWN_MEMORY),
                                   [(DEFAULT_ENGINE, key, key)]))
     routes = []
+    profiles = target.profiles() if target else ("cuda", "cpu")
     for candidate, selected in selectors:
-        for profile in ("cuda", "cpu"):
+        for profile in profiles:
             stages = []
             for engine, name, model_digest in selected:
                 model = models.get(model_digest, {})
@@ -473,14 +523,15 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
 
 
 @timed("observation_ms")
-def _observe(policy: ProviderPolicy, duration_seconds: float, *, include_local: bool = True):
+def _observe(policy: ProviderPolicy, duration_seconds: float, *, include_local: bool = True, local_target=None):
     """Every route the request could take for audio of this length, with why each is or is not eligible."""
     query = Audio(duration_seconds)
     policy = replace(policy, as_of=policy.scope()["as_of"])
     view = policy.catalog_view or catalog.read_view()
     snapshot, snapshot_digest = view.snapshot, view.digest
     try:
-        local = _local_routes(query, policy, snapshot, snapshot_digest) if include_local else ()
+        local = _local_routes(query, policy, snapshot, snapshot_digest, target=local_target) if local_target else (
+            _local_routes(query, policy, snapshot, snapshot_digest) if include_local else ())
         routes = (*local,
                   *_cloud_routes(query, policy, view))
     except LocalError as exc:

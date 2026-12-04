@@ -263,10 +263,10 @@ def _plan(request, policy, runner, custodian_runner=None):
     plans, problems = [], []
     charged_routes = {}
     original = False
-    for route, pass_policy in pass_selections(policy, duration):
+    for route, pass_policy, observed in pass_selections(policy, duration):
         if route in charged_routes:
             continue
-        resolved, pinned = resolve_pass(pass_policy, duration, route=route)
+        resolved, pinned = resolve_pass(pass_policy, duration, route=route, observed=observed)
         problems.extend(resolved.problems)
         if resolved.data is not None:
             plans.append(resolved.data)

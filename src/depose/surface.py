@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
@@ -28,6 +29,7 @@ from .cloud import HTTPTransport, cloud_engine, continue_rate_limited, inference
 from .cloud_generation import reconcile_stage, enrich_result, cost_report, prepare_reconciliation
 from .engines import CloudBudget, EngineContext, reporting
 from .jobs import AttemptOutcome, JobStore, default_job_directory
+from .local import launch as local_launch
 from .local.admission import admit_gpu
 from .local.assets import LocalError, LocalPaths, canonical_bytes
 from .local.launch import WarmWorker, launch_worker
@@ -39,7 +41,7 @@ from .local.preflight import preflight
 from .native_timing import worker_rows
 from .prepare import prepare_audio_stage as prepare_audio
 from .project import project
-from .provider import ProviderPolicy, _observe, timing_basis, unverifiable_price
+from .provider import LocalTarget, ProviderPolicy, _observe, timing_basis, unverifiable_price
 from .feature_requests import required as required_features, supports_request as feature_supported
 from .request import RETENTION, SCHEMA, TABLE, Request, refusal
 from .settings import normalize_path, resolve_existing_prefix
@@ -447,21 +449,31 @@ def pass_selections(policy, duration_seconds):
     None stands for a pass whose route planning chooses.
     """
     request = policy.request
-    primary = _route(policy, duration_seconds, request["routing.for"], *named_route(request))
-    yield primary, policy
+    primary, prepared, observed = _pass_selection(policy, duration_seconds, request["routing.for"], *named_route(request))
+    yield primary, prepared, observed
     if not request["routing.also"]:
         return
     seen = {primary}
     extra = policy.with_values({"routing.for": None, "routing.backend": "auto", "routing.model": None,
                                 "routing.profile": None, "routing.compute_type": None})
     for spec in dict.fromkeys(request["routing.also"]):
-        route = _route(extra, duration_seconds, None, *route_selector(spec))
+        route, prepared, observed = _pass_selection(extra, duration_seconds, None, *route_selector(spec))
         if route not in seen:
             seen.add(route)
-            yield route, extra
+            yield route, prepared, observed
 
 
-def _route(policy, duration_seconds, use_case, engine, model, profile):
+def _pass_selection(policy, duration, use_case, engine, model, profile):
+    observed = None
+    if not use_case and engine in {row.engine for row in catalog.LOCAL_CANDIDATES}:
+        policy = policy.with_values({"routing.prefer": "local", "routing.fallback": False})
+        policy = replace(policy, as_of=policy.scope()["as_of"], catalog_view=policy.catalog_view or catalog.read_view())
+        observed = _observe(policy, duration, local_target=LocalTarget(engine, model, profile))
+    route = _route(policy, duration, use_case, engine, model, profile, observed=observed)
+    return route, policy, observed
+
+
+def _route(policy, duration_seconds, use_case, engine, model, profile, *, observed=None):
     if use_case:
         return catalog.use_case_route(use_case)
     if policy.request["routing.backend"] == fixture.BACKEND and not engine:
@@ -470,7 +482,7 @@ def _route(policy, duration_seconds, use_case, engine, model, profile):
         return None
     if engine not in {row.engine for row in catalog.LOCAL_CANDIDATES}:
         return f"{engine}:{model}"
-    routes, _, _ = _observe(policy, duration_seconds)
+    routes, _, _ = observed if observed is not None else _observe(policy, duration_seconds)
     matches = [r for r in routes if r.backend == "local" and r.engine == engine and r.model == model]
     if not matches:
         try:
@@ -687,13 +699,17 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         if decision and decision.problems:
             yield from record_layer_decision(decision)
         early_pass = None
-        if raw.eligible(request, policy, acquired.facts):
+        explicit_engine, _, _ = named_route(request)
+        local_only = request["routing.backend"] == "local" or explicit_engine in {
+            row.engine for row in catalog.LOCAL_CANDIDATES}
+        local_only |= request["routing.offline"] or not policy.allow_cloud
+        if raw.eligible(request, policy, acquired.facts) and (decision or not local_only):
             if decision:
                 formats = {c.route: raw.source_format(acquired.facts, c.selected, c.policy.catalog_view)
                            for c in decision.passes}
             else:
-                selection, pass_policy = next(pass_selections(policy, duration))
-                early_pass = resolve_pass(pass_policy, duration, route=selection)
+                selection, pass_policy, observed = next(pass_selections(policy, duration))
+                early_pass = resolve_pass(pass_policy, duration, route=selection, observed=observed)
                 resolved, pinned = early_pass
                 routes = RoutePlan.from_dict(resolved.data).routes if resolved.data else ()
                 formats = {s.route.id: raw.source_format(acquired.facts, s, pinned.catalog_view) for s in routes}
@@ -715,8 +731,9 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 duration = prepared.duration
                 decision = requested_plan(policy, duration, acquired.facts)
             layer_plan_ref = yield from record_layer_decision(decision, planned.record)
-        selections = ((c.route, c.policy, c.plan) for c in decision.passes) if decision else (
-            (selection, pass_policy, None) for selection, pass_policy in pass_selections(policy, duration))
+        selections = ((c.route, c.policy, c.plan, None) for c in decision.passes) if decision else (
+            (selection, pass_policy, None, observed)
+            for selection, pass_policy, observed in pass_selections(policy, duration))
         passes = []
         region_results, region_maps, region_plans = {}, {}, {}
 
@@ -743,7 +760,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         confidence_chunks = {}
         completed_routes = set()
         observations_by_reading = {}
-        for selection, pass_policy, chosen_plan in selections:
+        for selection, pass_policy, chosen_plan, observed in selections:
             if selection in completed_routes:
                 continue
             if primary is not None and status.processing is Processing.CANCELLED:
@@ -757,7 +774,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             if chosen_plan is not None:
                 resolved = ProviderEnvelope("plan resolve", status=Status(), data=chosen_plan.to_dict())
             else:
-                resolved, pass_policy = early_pass or resolve_pass(pass_policy, duration, route=selection)
+                resolved, pass_policy = early_pass or resolve_pass(
+                    pass_policy, duration, route=selection, observed=observed)
             if resolved.data is None:
                 raise ProviderFailure(resolved.problems[0])
             plans.append(resolved.data)
@@ -1280,52 +1298,74 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
         nonlocal admission
         admission = value
 
-    try:
-        assets = preflight(route.profile, route.model_digest, paths=policy.paths, engine=route.engine)
-        if route.runtime_digest is not None and assets.runtime["record"]["identity_digest"] != route.runtime_digest:
-            raise LocalError("engine-not-installed", "runtime identity differs from the retained route observation",
-                             "Verify the runtime and submit a fresh job.")
-        model_acquisition = assets.model["acquisition"]
-        storage_kind = assets.model.get("storage_kind", "owned")
-        model_verification = assets.model.get("verification")
-        runtime_verification = assets.runtime.get("verification")
-        for role, value in (("model-manifest", assets.model["manifest"]), ("runtime-identity", assets.runtime["record"])):
-            refs.append((yield from publish_bytes(canonical_bytes(value), extension="json", role=role)))
-        licensing = assets.model["manifest"].get("licensing", {})
-        if licensing.get("text_artifact") is not None:
-            refs.append((yield from publish_file(apache_text()[1], extension="txt", role="licence-text", field="licence-text")))
-        if model_acquisition is not None:
-            refs.append((yield from publish_bytes(canonical_bytes(model_acquisition), extension="json",
-                                                   role="model-acquisition", field="model-acquisition")))
-        if worker is launch_worker or isinstance(worker, WarmWorker):
-            options = {"log_path": worker_log, "model_name": route.model,
-                       "gpu_memory_margin_mb": policy.gpu_memory_margin_mb,
-                       "admission_observer": observe_admission}
-        else:
-            model, duration = adapter.admission(route.model, planned.plan.chunks, planned.plan.sample_rate)
-            admit_gpu(route.profile, model, compute_type, policy.gpu_memory_margin_mb,
-                      observer=observe_admission, **duration)
-            options = {}
-        options.update(adapter.worker_options())
-        from contextlib import nullcontext
-        from .engines import quiet
-        from .local.launch import following
-        positions = {chunk.id: index for index, chunk in enumerate(planned.plan.chunks, 1)}
+    def load_failure(error):
+        recovery = recovery_route or route
+        cpu = "cpu" in available_local_profiles
+        problem = load_problem(error, recovery, compute_type, policy, cpu_available=cpu, preset=recovery_preset)
+        if problem.code is not ErrorCode.LOCAL_RESOURCES_UNAVAILABLE or recovery.profile == "cpu" or cpu:
+            return problem
+        # Check the alternate profile only when it can help recover a resource refusal.
+        try:
+            candidates, _, _ = _observe(policy, prepared.duration,
+                                        local_target=LocalTarget(recovery.engine, recovery.model, "cpu"))
+        except ProviderFailure:
+            return problem
+        if any(candidate.eligible and candidate.engine == recovery.engine and candidate.profile == "cpu"
+               and candidate.model_digest == recovery.model_digest for candidate in candidates):
+            return load_problem(error, recovery, compute_type, policy, cpu_available=True, preset=recovery_preset)
+        return problem
 
-        def started(row):
-            if row["record"] == "chunk-start" and row["chunk"]["id"] in positions:
-                progress("chunk", route=route.id, chunk=positions[row["chunk"]["id"]], chunks=len(positions))
-        with nullcontext() if progress in (None, quiet) else following(worker_output, started):
-            code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
-                          compute_type=compute_type, paths=policy.paths, **options)
+    try:
+        with ExitStack() as stack:
+            owned = worker is local_launch.launch_worker or isinstance(worker, WarmWorker)
+            lease = (stack.enter_context(local_launch.worker_runtime_lease(route.profile, policy.paths or LocalPaths(),
+                                                                           route.engine)) if owned else None)
+            assets = preflight(route.profile, route.model_digest, paths=policy.paths, engine=route.engine)
+            if route.runtime_digest is not None and assets.runtime["record"]["identity_digest"] != route.runtime_digest:
+                raise LocalError("engine-not-installed", "runtime identity differs from the retained route observation",
+                                 "Verify the runtime and submit a fresh job.")
+            model_acquisition = assets.model["acquisition"]
+            storage_kind = assets.model.get("storage_kind", "owned")
+            model_verification = assets.model.get("verification")
+            runtime_verification = assets.runtime.get("verification")
+            for role, value in (("model-manifest", assets.model["manifest"]), ("runtime-identity", assets.runtime["record"])):
+                refs.append((yield from publish_bytes(canonical_bytes(value), extension="json", role=role)))
+            licensing = assets.model["manifest"].get("licensing", {})
+            if licensing.get("text_artifact") is not None:
+                refs.append((yield from publish_file(apache_text()[1], extension="txt", role="licence-text", field="licence-text")))
+            if model_acquisition is not None:
+                refs.append((yield from publish_bytes(canonical_bytes(model_acquisition), extension="json",
+                                                       role="model-acquisition", field="model-acquisition")))
+            if worker is launch_worker or isinstance(worker, WarmWorker):
+                options = {"log_path": worker_log, "model_name": route.model,
+                           "gpu_memory_margin_mb": policy.gpu_memory_margin_mb,
+                           "admission_observer": observe_admission}
+            else:
+                model, duration = adapter.admission(route.model, planned.plan.chunks, planned.plan.sample_rate)
+                admit_gpu(route.profile, model, compute_type, policy.gpu_memory_margin_mb,
+                          observer=observe_admission, **duration)
+                options = {}
+            if lease is not None:
+                options["verified"] = (assets, lease)
+            options.update(adapter.worker_options())
+            from contextlib import nullcontext
+            from .engines import quiet
+            from .local.launch import following
+            positions = {chunk.id: index for index, chunk in enumerate(planned.plan.chunks, 1)}
+
+            def started(row):
+                if row["record"] == "chunk-start" and row["chunk"]["id"] in positions:
+                    progress("chunk", route=route.id, chunk=positions[row["chunk"]["id"]], chunks=len(positions))
+            with nullcontext() if progress in (None, quiet) else following(worker_output, started):
+                code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
+                              compute_type=compute_type, paths=policy.paths, **options)
     except LocalError as exc:
         reason = exc.code if cloud_fallback_allowed(exc.code) else "worker-start-failed"
         if exc.detail.startswith("worker cannot start"):
             reason = "worker-start-failed"
         if reason == "local-resources-unavailable":
             load_error = {"code": reason, "message": exc.detail, "gpu_admission": admission}
-            failure = load_problem(load_error, recovery_route or route, compute_type, policy,
-                                   cpu_available="cpu" in available_local_profiles, preset=recovery_preset)
+            failure = load_failure(load_error)
         else:
             failure = _unavailable(reason, exc.detail, route.id)
     except OSError:
@@ -1356,8 +1396,7 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
         terminal_error = terminal.get("error") or {}
         load_error = terminal_error if terminal_error.get("code") in ("model-not-verified", "engine-not-installed") else (
             load_failed.get("error") or terminal_error)
-        failure = load_problem(load_error, recovery_route or route, compute_type, policy,
-                               cpu_available="cpu" in available_local_profiles, preset=recovery_preset)
+        failure = load_failure(load_error)
     elif not rows and worker_status is not Processing.CANCELLED and failure is None:
         failure = _unavailable("worker-start-failed", "Local worker produced no start evidence", route.id)
     if any(row["record"] == "chunk-start" for row in rows):

@@ -76,7 +76,8 @@ def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str 
 
 
 @timed("route_resolve_ms")
-def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str | None, layer_pool=False):
+def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str | None, layer_pool=False,
+                 observed=None):
     """Return the plan and the pinned policy dispatch must use for this pass."""
     policy = replace(policy, as_of=policy.scope()["as_of"],
                      catalog_view=policy.catalog_view or catalog.read_view())
@@ -111,7 +112,7 @@ def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str 
                                      ModelCapabilities(), catalog.DYNAMIC_MEDIA,
                                      price_observed_on=quote.observed_on, explicit_only=True)
         policy = replace(policy, catalog_view=catalog.CatalogView((*policy.catalog_view.rows, quote.apply(row))))
-    return _resolve_plan(policy, duration_seconds, route, dynamic, layer_pool=layer_pool), policy
+    return _resolve_plan(policy, duration_seconds, route, dynamic, layer_pool=layer_pool, observed=observed), policy
 
 
 def _fixture_pass(policy, duration):
@@ -155,7 +156,7 @@ def _dynamic_refusal(policy, route, duration, reason, *, code=ErrorCode.INVALID_
                             problems=(Problem.make(code, f"{route}: {reason}", arguments={"route": route}),))
 
 
-def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False):
+def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False, observed=None):
     request = policy.request
     use_case = catalog.presets.canonical_use_case(request["routing.for"])
     backend, sort = request["routing.backend"], request["routing.sort"]
@@ -181,8 +182,8 @@ def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False)
         if preset not in catalog.PRESETS:
             return _invalid("Unknown transcription preset", preset=preset)
     try:
-        observations, snapshot_digest, scope = _observe(policy, duration_seconds,
-                                                       include_local=policy.prefer == "local" or policy.fallback)
+        observations, snapshot_digest, scope = observed if observed is not None else _observe(
+            policy, duration_seconds, include_local=policy.prefer == "local" or policy.fallback)
     except ProviderFailure as exc:
         return ProviderEnvelope("plan resolve", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
     if route is None:

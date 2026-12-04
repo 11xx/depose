@@ -1413,7 +1413,7 @@ def test_pipeline_fallback_keeps_typed_cause_and_only_eligible_profiles(media, m
                 return HTTPResponse(403, b'{"error":{"message":"Synthetic cloud refusal"}}')
             return HTTPResponse(200, b'{"text":"Authorized cloud fallback."}')
 
-        def local_routes(*_):
+        def local_routes(*_, **__):
             if label == "observation-refused":
                 raise LocalError("engine-not-installed", "Synthetic runtime lock failure", "Restore the lock")
             if label == "no-cloud-escalation":
@@ -1700,7 +1700,7 @@ def test_production_pipeline_reuses_only_matching_region_maps_and_abstains_witho
     local = RouteObservation(local_id, "local", "faster-whisper", "large-v3", "cpu",
         str(Sha256.of(b"synthetic model")), None, None, None, "native", "native", ("en",),
         "unqualified", {}, CostEstimate(10, 0, 0), ())
-    monkeypatch.setattr(provider, "_local_routes", lambda *_: (local,))
+    monkeypatch.setattr(provider, "_local_routes", lambda *_, **__: (local,))
 
     for label, selected, follow, expected in (
         ("different-policy", [vocal(2), low(7), vocal(10)], True, Processing.SUCCEEDED),
@@ -1713,7 +1713,7 @@ def test_production_pipeline_reuses_only_matching_region_maps_and_abstains_witho
         composed = label == "all-omitted-composed"
         selected_local = local if not composed else replace(
             local, id="local:cohere-transcribe:cpu:cohere-transcribe", engine="cohere-transcribe", model="cohere-transcribe")
-        monkeypatch.setattr(provider, "_local_routes", lambda *_: (selected_local,))
+        monkeypatch.setattr(provider, "_local_routes", lambda *_, **__: (selected_local,))
         call = {"source.location": str(source), "routing.model": selected_local.id,
                 "hints.languages": () if composed else ("en",), "regions.mode": "gate", "regions.padding_seconds": 0,
                 "regions.min_skip_seconds": 2, "features.speakers": "prefer"}
@@ -2058,7 +2058,7 @@ def test_partial_cloud_continuation_preserves_completed_work_without_crossing_to
     local = RouteObservation("local:faster-whisper:cpu:large-v3", "local", "faster-whisper", "large-v3", "cpu",
         str(Sha256.of(b"synthetic model")), None, None, None, "native", "native", ("en",),
         "unqualified", {}, CostEstimate(4, 0, 0), ())
-    monkeypatch.setattr(provider, "_local_routes", lambda *_: (local,))
+    monkeypatch.setattr(provider, "_local_routes", lambda *_, **__: (local,))
     request = resolve(call={"source.location": str(source), "regions.mode": "off", "routing.prefer": "cloud",
         "routing.fallback": True, "audio.chunk_seconds": 2, "cloud.pacing_max_interval_seconds": 0,
         "cloud.retry_max_attempts": 1, "cloud.retry_rate_limit_max_attempts": 1})
@@ -2105,7 +2105,7 @@ def test_pipeline_aligns_only_qualified_text_and_preserves_language_pass_authori
     local = RouteObservation(local_id, "local", "faster-whisper", "large-v3", "cpu",
         str(Sha256.of(b"synthetic model")), None, None, None, "native", "native", ("en",),
         "unqualified", {}, CostEstimate(1, 0, 0), ())
-    monkeypatch.setattr(provider, "_local_routes", lambda *_: (local,))
+    monkeypatch.setattr(provider, "_local_routes", lambda *_, **__: (local,))
     monkeypatch.setattr(provider, "_aligner_available", lambda _: True)
 
     for label, cloud, hinted, shape, state, expected in (

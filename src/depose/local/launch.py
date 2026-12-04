@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from ..native_timing import measuring
@@ -67,20 +67,25 @@ def following(output_path: Path, observe, *, interval: float = 0.1):
         thread.join()
 
 
-def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_digest: str,
-                  compute_type: str, paths: LocalPaths | None = None, log_path: Path | None = None,
-                  model_name: str | None = None, gpu_memory_margin_mb: int | None = None,
-                  admission_observer=None, engine: str = "faster-whisper", warm=None) -> int:
-    """Run one verified attempt in the owned interpreter and a fresh hub cache."""
-    paths = paths or LocalPaths()
+@contextmanager
+def worker_runtime_lease(profile, paths, engine):
     try:
         _, lock_digest, _ = load_lock(profile, engine=engine)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("engine-not-installed", str(exc),
                          f"depose local runtime install {engine} --profile {profile}") from exc
-    root = paths.runtimes / engine / lock_digest
-    with runtime_lock(root) as lease:
-        assets = preflight(profile, model_digest, paths=paths, engine=engine)
+    with runtime_lock(paths.runtimes / engine / lock_digest) as lease:
+        yield lock_digest, lease
+
+
+def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_digest: str,
+                  compute_type: str, paths: LocalPaths | None = None, log_path: Path | None = None,
+                  model_name: str | None = None, gpu_memory_margin_mb: int | None = None,
+                  admission_observer=None, engine: str = "faster-whisper", warm=None, verified=None) -> int:
+    """Run one verified attempt in the owned interpreter and a fresh hub cache."""
+    paths = paths or LocalPaths()
+    with (nullcontext(verified[1]) if verified else worker_runtime_lease(profile, paths, engine)) as (lock_digest, lease):
+        assets = verified[0] if verified else preflight(profile, model_digest, paths=paths, engine=engine)
         if assets.runtime["record"]["lock_digest"] != lock_digest:
             raise LocalError("runtime-lock-invalid", "runtime lock changed during preflight",
                              "Retry the transcription with the current packaged lock.")
