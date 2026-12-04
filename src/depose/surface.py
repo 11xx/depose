@@ -469,7 +469,10 @@ def _pass_selection(policy, duration, use_case, engine, model, profile):
     if not use_case and engine in {row.engine for row in catalog.LOCAL_CANDIDATES}:
         policy = policy.with_values({"routing.prefer": "local", "routing.fallback": False})
         policy = replace(policy, as_of=policy.scope()["as_of"], catalog_view=policy.catalog_view or catalog.read_view())
-        observed = _observe(policy, duration, local_target=LocalTarget(engine, model, profile))
+        # Composed stages use alternate-profile observations to describe recovery
+        # after a partial inference. Keep their full planner view.
+        target = LocalTarget(engine, model, profile) if not local_adapter(engine).composed else None
+        observed = _observe(policy, duration, local_target=target)
     route = _route(policy, duration, use_case, engine, model, profile, observed=observed)
     return route, policy, observed
 
@@ -1363,6 +1366,8 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
                 code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
                               compute_type=compute_type, paths=policy.paths, **options)
     except LocalError as exc:
+        if isinstance(worker, WarmWorker) and exc.code in ("model-not-verified", "engine-not-installed"):
+            worker.close()
         reason = exc.code if cloud_fallback_allowed(exc.code) else "worker-start-failed"
         if exc.detail.startswith("worker cannot start"):
             reason = "worker-start-failed"

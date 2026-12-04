@@ -205,7 +205,7 @@ def _load_model(model_path, device, compute_type, hub_cache):
 def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
                model_manifest_digest: str, hub_cache: Path, device: str, compute_type: str,
                verification_dir: Path | None = None, gpu_memory_margin_mb: int = 512,
-               model_loader=_load_model) -> int:
+               model_loader=_load_model, configure_cache=True) -> int:
     """Stream native objects and explicit outcomes; never overwrite an attempt."""
     with output_path.open("x", encoding="utf-8") as stream:
         writer = RecordWriter(stream)
@@ -223,7 +223,8 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
         status = "complete"
         error = None
         try:
-            configure_offline(hub_cache)
+            if configure_cache:
+                configure_offline(hub_cache)
             if device not in ("cpu", "cuda") or not compute_type or compute_type in ("auto", "default"):
                 raise ValueError("worker requires an explicit device and compute type")
             if not HEX_DIGEST.fullmatch(model_manifest_digest):
@@ -307,6 +308,7 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
 
 def _serve_attempts(args, options):
     # The parent passes paths only. Each attempt still verifies its runtime input and writes its own stream.
+    configure_offline(args.hub_cache)
     loader = lru_cache(maxsize=1)(_load_model)
     with os.fdopen(args.control_fd, "w", encoding="ascii", buffering=1) as responses:
         while select.select([sys.stdin], [], [], args.warm_seconds)[0]:
@@ -316,7 +318,7 @@ def _serve_attempts(args, options):
             request, output, scratch = json.loads(line)
             token = verification_scratch.set(Path(scratch) if scratch else None)
             try:
-                code = run_worker(Path(request), Path(output), model_loader=loader, **options)
+                code = run_worker(Path(request), Path(output), model_loader=loader, configure_cache=False, **options)
                 # Mark the idle state before acknowledging the completed attempt.
                 if code:
                     loader.cache_clear()
@@ -346,8 +348,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.control_fd is None:
         if args.request is None or args.output is None or args.warm_seconds is not None:
             parser.error("--request and --output are required for one attempt")
-    elif args.request is not None or args.output is not None or args.device != "cpu" or not args.warm_seconds:
-        parser.error("warm workers require CPU, a control descriptor and an idle expiry")
+    elif args.request is not None or args.output is not None or not args.warm_seconds or args.warm_seconds < 1:
+        parser.error("warm workers require a control descriptor and a positive idle expiry")
     token = verification_scratch.set(args.verification_scratch)
     previous = {signum: signal.signal(signum, _interrupt) for signum in (signal.SIGINT, signal.SIGTERM)}
     try:

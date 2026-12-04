@@ -137,7 +137,11 @@ class DictationEngine:
         outcome = engine.execute(request, policy=policy, surface=surface, http_transport=self.transport,
                                  dispatch_guard=guard, background=None if surface == "replay" else self.metadata,
                                  **seams)
-        return engine.result(surface, outcome)
+        result = engine.result(surface, outcome)
+        if self.warm is not None and any(problem.code in (ErrorCode.MODEL_NOT_VERIFIED, ErrorCode.ENGINE_NOT_INSTALLED)
+                                      for problem in result.problems):
+            self.close_warm()
+        return result
 
 
 class Dictation(DictationEngine):

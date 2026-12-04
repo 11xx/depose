@@ -54,3 +54,19 @@ def check_chunk_margin(device, margin_mb, writer, chunk):
         raise LocalError("local-resources-unavailable",
             f"CUDA chunk boundary: free {free} MiB is below the {margin_mb} MiB margin",
             "Retain completed evidence; free GPU memory or select CPU/cloud for a fresh job.")
+
+
+def resident_memory(device_uuid, pid, *, runner=None):
+    """Observe the pinned process's CUDA allocation, if the driver exposes it."""
+    try:
+        result = (runner or subprocess.run)(
+            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=True)
+        for row in csv.reader(result.stdout.splitlines(), skipinitialspace=True):
+            if len(row) != 3 or row[0].strip() != device_uuid or row[1].strip() != str(pid):
+                continue
+            size = int(row[2].strip())
+            return size if size >= 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
+        return None
+    return None

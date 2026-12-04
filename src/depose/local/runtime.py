@@ -53,7 +53,7 @@ def runtime_lock(root: Path, *, exclusive: bool = False):
             fcntl.flock(stream.fileno(), mode | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise LocalError("runtime-in-use", f"runtime is in use: {root.name}",
-                             "Retry after workers and runtime maintenance finish.") from exc
+                             "Unload the dictation model or stop the worker before maintaining this runtime.") from exc
         yield stream.fileno()
 
 

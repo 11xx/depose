@@ -410,7 +410,7 @@ class Controller:
             detail = getattr(exc, "detail", None)
             allowed = {"empty", "silence", "partial", "exposure", "cancelled", "settings",
                        "dispatch-indeterminate", "cost-ceiling-exceeded", "cost-unverifiable",
-                       "worker-interrupted", "authority-missing", "credential-unavailable",
+                       "worker-interrupted", "local-resources-unavailable", "authority-missing", "credential-unavailable",
                        "credential-store-locked", "credential-rejected", "storage-failure", "invalid-request"}
             if issue == "transcription-failed" and (code in allowed or str(exc) == "empty-transcript"):
                 issue = code if code in allowed else "empty-transcript"
@@ -438,6 +438,7 @@ class Controller:
                                        "paste-dispatched": "Pasted · archive update failed",
                                        "worker-interrupted": "Transcription interrupted · audio saved",
                                        "transcription-failed": "Transcription failed · audio saved",
+                                       "local-resources-unavailable": "Local memory unavailable · audio saved",
                                        "transcript-storage-failed": "Transcript save failed · inspect take",
                                        "dispatch-indeterminate": "Provider reply missing · audio saved",
                                        "settings": "Check dictation settings · audio saved",

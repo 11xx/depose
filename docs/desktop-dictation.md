@@ -147,4 +147,8 @@ The receipt can also include upstream provider observations if OpenRouter
 reports them through generation metadata. Audio, transcript text, request
 headers and provider error bodies are excluded from these timing summaries.
 
-The desktop controller and indicator can stay warm between takes. The inference process shares adjacent calls, then retires after a short idle interval. A loaded local model keeps its configured warm interval. Pending receipt reconciliation can finish separately from paste. An interrupted recording remains in its take directory. The list command reports the stage that failed, and retry salvages playable Opus pages before transcribing.
+The desktop controller and indicator can stay warm between takes. The inference process shares adjacent calls, then retires after a short idle interval. For faster-whisper, `[setups.NAME.service]` can set `warm_seconds` from 0 to 3600.
+Zero selects a worker that exits after each take. A positive value keeps a
+model on its admitted CPU or CUDA device until the idle lease expires. CUDA
+reuse checks free memory on the same GPU. If admission fails, the take stays
+available for retry. Pending receipt reconciliation can finish separately from paste. An interrupted recording remains in its take directory. The list command reports the stage that failed, and retry salvages playable Opus pages before transcribing.

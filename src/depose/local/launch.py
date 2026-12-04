@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from ..native_timing import measuring
+from ..private_state import private_directory
 from ..request import TABLE
 from .admission import admit_gpu
 from .assets import LocalError, LocalPaths, read_json, verification_scratch
@@ -19,6 +20,7 @@ from .preflight import preflight
 from .runtime import isolated_environment, load_lock, runtime_lock, worker_package
 from .worker import WorkerRequest
 from .families import compute_types, window_seconds
+from .gpu import selected_device
 from .transformer_worker import parse_request
 
 
@@ -92,7 +94,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
         if compute_type not in compute_types(engine, profile):
             raise ValueError("unsupported precision for the selected runtime family")
         if engine == "faster-whisper":
-            WorkerRequest.from_dict(read_json(request_path))
+            request = WorkerRequest.from_dict(read_json(request_path))
         else:
             request, _ = parse_request(read_json(request_path), engine)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -114,18 +116,18 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                 command.extend(["--engine", engine, "--manifest",
                                 assets.model.get("manifest_path", str(assets.model_path / "model-manifest.json")),
                                 "--approved-hub", str(paths.hub.resolve())])
-            if warm is not None and engine == "faster-whisper" and profile == "cpu":
-                admit_gpu(profile, model_name or model_digest, compute_type,
-                          gpu_memory_margin_mb if gpu_memory_margin_mb is not None else
-                          TABLE["local.gpu_memory_margin_mb"].default, observer=admission_observer)
-                return warm.run(command, assets.runtime, lease, request_path, output_path, scratch)
+            margin = (TABLE["local.gpu_memory_margin_mb"].default if gpu_memory_margin_mb is None
+                      else gpu_memory_margin_mb)
+            if warm is not None and engine == "faster-whisper":
+                duration = sum(chunk.input_end - chunk.input_start for chunk in request.chunks)
+                return warm.run(command, assets, lease, request_path, output_path, scratch, paths,
+                                profile=profile, model=model_name or model_digest, compute_type=compute_type,
+                                margin=margin, duration=duration, observer=admission_observer)
             try:
                 streams = {}
                 if log_path is not None:
                     log = stack.enter_context(log_path.open("xb"))
                     streams = {"stdout": log, "stderr": log}
-                margin = (TABLE["local.gpu_memory_margin_mb"].default if gpu_memory_margin_mb is None
-                          else gpu_memory_margin_mb)
                 memory_model = engine if engine != "faster-whisper" else model_name or model_digest
                 duration = {"input_seconds": window_seconds(request.chunks)} if engine == "qwen3-align" else {}
                 admission = admit_gpu(profile, memory_model, compute_type, margin,
@@ -151,49 +153,71 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
 
 
 class WarmWorker:
-    """Reuse one verified CPU worker while its setup remains active."""
+    """Lease a verified faster-whisper process on CPU or an admitted CUDA device."""
 
     def __init__(self, seconds):
         self.seconds = seconds
         self.process = self.response = self.cache = self.identity = None
+        self.device_uuid = self.log_thread = None
         self.last_finished = 0.0
 
     def __call__(self, *args, **kwargs):
         return launch_worker(*args, **kwargs, warm=self)
 
     def close(self):
-        if self.process is not None:
-            with suppress(OSError):
-                self.process.stdin.close()
-            try:
-                self.process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-            self.response.close()
-            self.cache.cleanup()
-            self.process = self.response = self.cache = self.identity = None
+        if self.process is None:
+            return
+        with suppress(OSError):
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.response.close()
+        if self.log_thread:
+            self.log_thread.join()
+        self.cache.cleanup()
+        self.process = self.response = self.cache = self.identity = None
+        self.device_uuid = self.log_thread = None
 
-    def run(self, command, runtime, lease, request, output, scratch):
-        # The fresh preflight ran above. The command suffix contains model/runtime/device identity.
+    def ready(self, command, assets, lease, paths, *, profile, model, compute_type, margin, observer):
+        command = list(command)
         for option in ("--request", "--output", "--verification-scratch"):
             if option in command:
                 index = command.index(option)
                 del command[index:index + 2]
+        command.extend(["--gpu-memory-margin-mb", str(margin)])
         hub = command.index("--hub-cache") + 1
-        identity = (*command[:hub], *command[hub + 1:])
+        identity = (*command[:hub], *command[hub + 1:], assets.runtime["record"]["identity_digest"],
+                    assets.runtime.get("verification", {}).get("hashed_at"),
+                    assets.model.get("verification", {}).get("hashed_at"), selected_device() if profile == "cuda" else None)
         if self.process is not None and (self.identity != identity or self.process.poll() is not None
                 or time.monotonic() - self.last_finished >= self.seconds):
             self.close()
+        resident = self.process.pid if self.process is not None and profile == "cuda" else None
+        admission = admit_gpu(profile, model, compute_type, margin, observer=observer, resident_pid=resident,
+                              device_uuid=self.device_uuid)
+        device_uuid = admission.get("device_uuid")
+        if profile == "cuda" and (not device_uuid or admission.get("free_mb") is None):
+            raise LocalError("local-resources-unavailable", "CUDA residency requires a measured GPU",
+                             "Verify that nvidia-smi can inspect the pinned device, or use a zero idle lease.")
         if self.process is None:
-            self._start(command, hub, runtime, lease, identity)
+            self._start(command, hub, assets.runtime, lease, identity, paths=paths, gpu_uuid=device_uuid)
+
+    def run(self, command, assets, lease, request, output, scratch, paths, *, profile, model, compute_type,
+            margin, duration, observer):
+        self.ready(command, assets, lease, paths, profile=profile, model=model, compute_type=compute_type,
+                   margin=margin, observer=observer)
         try:
             self.process.stdin.write(json.dumps([str(request), str(output), str(scratch) if scratch else None]) + "\n")
             self.process.stdin.flush()
-            if not select.select([self.response], [], [], 120)[0]:
+            if not select.select([self.response], [], [], max(120, 30 + 4 * duration))[0]:
                 raise OSError("Warm worker timed out")
             code = int(self.response.readline())
             self.last_finished = time.monotonic()
+            if code:
+                self.close()
             return code
         except (OSError, ValueError):
             self.close()
@@ -202,20 +226,47 @@ class WarmWorker:
             self.close()
             return 130
 
-    def _start(self, command, hub, runtime, lease, identity):
-        with ExitStack() as stack:
-            cache = tempfile.TemporaryDirectory(prefix="depose-warm-")
+    def _start(self, command, hub, runtime, lease, identity, *, paths, gpu_uuid):
+        root = paths.cache / "warm-workers"
+        with private_directory(root, create=True), ExitStack() as stack:
+            cache = tempfile.TemporaryDirectory(prefix="lease-", dir=root)
             stack.callback(cache.cleanup)
+            cache_path = Path(cache.name)
+            hub_path = cache_path / "hub"
+            hub_path.mkdir(mode=0o700)
             read, write = os.pipe()
             response = stack.enter_context(os.fdopen(read, "r", encoding="ascii"))
-            command[hub] = cache.name
+            command[hub] = str(hub_path)
             command.extend(["--warm-seconds", str(self.seconds), "--control-fd", str(write)])
             try:
-                environment = worker_environment(runtime, Path(cache.name))
+                environment = worker_environment(runtime, hub_path, gpu_uuid=gpu_uuid)
+                environment.update(HOME=cache.name, TMPDIR=cache.name, TMP=cache.name, TEMP=cache.name,
+                                   XDG_CACHE_HOME=cache.name, XDG_DATA_HOME=cache.name,
+                                   XDG_CONFIG_HOME=cache.name, XDG_STATE_HOME=cache.name,
+                                   CUDA_CACHE_PATH=str(cache_path / "cuda"))
                 with measuring("worker_start_ms"):
                     process = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lease, write), text=True)
+                        stderr=subprocess.PIPE, start_new_session=True, pass_fds=(lease, write), text=True,
+                        encoding="utf-8", errors="replace")
             finally:
                 os.close(write)
             self.process, self.response, self.cache, self.identity = process, response, cache, identity
+            self.device_uuid = gpu_uuid
+            self.log_thread = threading.Thread(target=_capture_warm_log,
+                                               args=(process.stderr, cache_path / "stderr.log"), daemon=True)
+            self.log_thread.start()
             stack.pop_all()
+
+
+def _capture_warm_log(stream, path):
+    limit = 64 * 1024
+    with stream:
+        try:
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as log:
+                while block := stream.buffer.read(4096):
+                    if limit:
+                        limit -= log.write(block[:limit])
+        except OSError:
+            # Continue draining the pipe if private scratch fills.
+            while stream.buffer.read(4096):
+                pass

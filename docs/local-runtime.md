@@ -260,6 +260,18 @@ The launcher accepts `gpu_memory_margin_mb`, `model_name` and an optional
 `admission_observer` callback. A standalone launch with an unclassified model
 uses the conservative catalog requirement.
 
+Faster-whisper dictation can lease a local worker across takes with
+`warm_seconds` in the selected setup. CUDA leases pin the admitted GPU UUID.
+Before a resident attempt the admission check subtracts the worker's measured
+VRAM from the catalog peak and reserves the remaining headroom plus the
+configured margin. If per-process memory is unavailable, admission reserves
+the full peak plus margin. The regular chunk-boundary check also applies.
+
+Each take verifies the selected runtime and model. A changed identity retires
+the resident worker. Its lease directory and bounded private stderr file are
+removed when it closes. Exit releases the GPU allocation and the runtime usage
+lock so maintenance can continue.
+
 ## Faster-whisper worker requests and output
 
 `depose.local.launch.launch_worker(request_path, output_path,

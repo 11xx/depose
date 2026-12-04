@@ -31,6 +31,7 @@ _KEY_REASONS = frozenset({
 _MESSAGES = {
     "settings": "Check the dictation setup and service limits",
     "closed": "The dictation engine is closed",
+    "local-resources-unavailable": "The local model does not have enough available device memory",
     "silence": "The recording is silent",
     "empty": "Transcription returned no text",
     "partial": "Transcription did not cover the complete recording",
