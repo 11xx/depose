@@ -202,6 +202,17 @@ def _load_model(model_path, device, compute_type, hub_cache):
                                        local_files_only=True, download_root=str(hub_cache))
 
 
+def verify_worker_model(model_path, model_manifest_digest, verification_dir):
+    if not HEX_DIGEST.fullmatch(model_manifest_digest):
+        raise ValueError("model manifest digest must be SHA-256")
+    try:
+        observation = verify_manifest(model_path, read_json(model_path / MODEL_MANIFEST), model_manifest_digest,
+                                      use_cache=True, verification_dir=verification_dir)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise LocalError("model-not-verified", str(exc), "depose local model import DIR") from exc
+    return observation
+
+
 def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
                model_manifest_digest: str, hub_cache: Path, device: str, compute_type: str,
                verification_dir: Path | None = None, gpu_memory_margin_mb: int = 512,
@@ -227,13 +238,7 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
                 configure_offline(hub_cache)
             if device not in ("cpu", "cuda") or not compute_type or compute_type in ("auto", "default"):
                 raise ValueError("worker requires an explicit device and compute type")
-            if not HEX_DIGEST.fullmatch(model_manifest_digest):
-                raise ValueError("model manifest digest must be SHA-256")
-            try:
-                observation = verify_manifest(model_path, read_json(model_path / MODEL_MANIFEST), model_manifest_digest,
-                                              use_cache=True, verification_dir=verification_dir)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise LocalError("model-not-verified", str(exc), "depose local model import DIR") from exc
+            observation = verify_worker_model(model_path, model_manifest_digest, verification_dir)
             writer.emit("model-verified", storage_kind="owned", verification=observation)
             request = WorkerRequest.from_dict(read_json(request_path))
             if not request.audio_path.is_file():
@@ -315,7 +320,18 @@ def _serve_attempts(args, options):
             line = sys.stdin.readline()
             if not line:
                 break
-            request, output, scratch = json.loads(line)
+            command = json.loads(line)
+            if command == {"action": "preload"}:
+                try:
+                    verify_worker_model(args.model, args.model_manifest_digest, args.verification_dir)
+                    loader(args.model, args.device, args.compute_type, args.hub_cache)
+                except Exception:
+                    loader.cache_clear()
+                    print(3, file=responses, flush=True)
+                else:
+                    print(0, file=responses, flush=True)
+                continue
+            request, output, scratch = command
             token = verification_scratch.set(Path(scratch) if scratch else None)
             try:
                 code = run_worker(Path(request), Path(output), model_loader=loader, configure_cache=False, **options)

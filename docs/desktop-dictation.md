@@ -151,4 +151,20 @@ The desktop controller and indicator can stay warm between takes. The inference 
 Zero selects a worker that exits after each take. A positive value keeps a
 model on its admitted CPU or CUDA device until the idle lease expires. CUDA
 reuse checks free memory on the same GPU. If admission fails, the take stays
-available for retry. Pending receipt reconciliation can finish separately from paste. An interrupted recording remains in its take directory. The list command reports the stage that failed, and retry salvages playable Opus pages before transcribing.
+available for retry.
+
+```sh
+depose dictation model status
+depose dictation model preload
+depose dictation model unload
+```
+
+Preload requires a named setup with a pinned local faster-whisper model and a
+positive idle lease. It returns while loading runs in the background. Status
+shows the process, remaining lease, and last memory admission when resident.
+Unload waits for previously queued transcription and paste to finish, then
+reaps the worker. Subsequent takes load from the installed model files.
+
+Set `preload_on_start = true` alongside `warm_seconds` to request preload at
+key-down. Capture starts before preload runs. Admission is checked again
+when the take transcribes. Pending receipt reconciliation can finish separately from paste. An interrupted recording remains in its take directory. The list command reports the stage that failed, and retry salvages playable Opus pages before transcribing.

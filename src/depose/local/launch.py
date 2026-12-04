@@ -80,6 +80,14 @@ def worker_runtime_lease(profile, paths, engine):
         yield lock_digest, lease
 
 
+def worker_command(assets, paths, profile, compute_type, hub_cache, module):
+    package = worker_package(assets.runtime["record"])
+    return [str(assets.python), "-I", "-B", "-m", f"{package}.local.{module}",
+            "--model", str(assets.model_path.resolve()), "--model-manifest-digest", assets.model["manifest_digest"],
+            "--hub-cache", str(hub_cache.resolve()), "--verification-dir", str(paths.verifications.absolute()),
+            "--device", profile, "--compute-type", compute_type]
+
+
 def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_digest: str,
                   compute_type: str, paths: LocalPaths | None = None, log_path: Path | None = None,
                   model_name: str | None = None, gpu_memory_margin_mb: int | None = None,
@@ -102,14 +110,9 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
             raise FileExistsError(output_path)
         with tempfile.TemporaryDirectory(prefix=".worker-hub-", dir=output_path.parent) as temporary, ExitStack() as stack:
             hub_cache = Path(temporary)
-            worker = "worker" if engine == "faster-whisper" else "transformer_worker"
-            module = f"{worker_package(assets.runtime['record'])}.local.{worker}"
-            command = [str(assets.python), "-I", "-B", "-m", module,
-                       "--request", str(request_path.resolve()), "--output", str(output_path.resolve()),
-                       "--model", str(assets.model_path.resolve()), "--model-manifest-digest",
-                       assets.model["manifest_digest"], "--hub-cache", str(hub_cache.resolve()),
-                       "--verification-dir", str(paths.verifications.absolute()),
-                       "--device", profile, "--compute-type", compute_type]
+            module = "worker" if engine == "faster-whisper" else "transformer_worker"
+            command = worker_command(assets, paths, profile, compute_type, hub_cache, module)
+            command.extend(["--request", str(request_path.resolve()), "--output", str(output_path.resolve())])
             if (scratch := verification_scratch.get()) is not None:
                 command.extend(["--verification-scratch", str(scratch)])
             if engine != "faster-whisper":
@@ -159,6 +162,7 @@ class WarmWorker:
         self.seconds = seconds
         self.process = self.response = self.cache = self.identity = None
         self.device_uuid = self.log_thread = None
+        self.last_admission = {}
         self.last_finished = 0.0
 
     def __call__(self, *args, **kwargs):
@@ -196,7 +200,14 @@ class WarmWorker:
                 or time.monotonic() - self.last_finished >= self.seconds):
             self.close()
         resident = self.process.pid if self.process is not None and profile == "cuda" else None
-        admission = admit_gpu(profile, model, compute_type, margin, observer=observer, resident_pid=resident,
+        def observed(observation):
+            self.last_admission = {key: observation[key] for key in (
+                "status", "device", "free_mb", "required_mb", "resident_mb", "residual_mb", "device_uuid")
+                if key in observation}
+            if observer:
+                observer(observation)
+
+        admission = admit_gpu(profile, model, compute_type, margin, observer=observed, resident_pid=resident,
                               device_uuid=self.device_uuid)
         device_uuid = admission.get("device_uuid")
         if profile == "cuda" and (not device_uuid or admission.get("free_mb") is None):
@@ -209,10 +220,23 @@ class WarmWorker:
             margin, duration, observer):
         self.ready(command, assets, lease, paths, profile=profile, model=model, compute_type=compute_type,
                    margin=margin, observer=observer)
+        return self._exchange([str(request), str(output), str(scratch) if scratch else None], max(120, 30 + 4 * duration))
+
+    def preload(self, *, engine, profile, model_digest, compute_type, paths, model_name, margin):
+        with worker_runtime_lease(profile, paths, engine) as (lock_digest, lease):
+            assets = preflight(profile, model_digest, paths=paths, engine=engine)
+            if assets.runtime["record"]["lock_digest"] != lock_digest:
+                raise LocalError("engine-not-installed", "runtime lock changed during preload", "Retry model preload.")
+            command = worker_command(assets, paths, profile, compute_type, paths.cache, "worker")
+            self.ready(command, assets, lease, paths, profile=profile, model=model_name,
+                       compute_type=compute_type, margin=margin, observer=None)
+            return self._exchange({"action": "preload"}, 120)
+
+    def _exchange(self, command, timeout):
         try:
-            self.process.stdin.write(json.dumps([str(request), str(output), str(scratch) if scratch else None]) + "\n")
+            self.process.stdin.write(json.dumps(command) + "\n")
             self.process.stdin.flush()
-            if not select.select([self.response], [], [], max(120, 30 + 4 * duration))[0]:
+            if not select.select([self.response], [], [], timeout)[0]:
                 raise OSError("Warm worker timed out")
             code = int(self.response.readline())
             self.last_finished = time.monotonic()

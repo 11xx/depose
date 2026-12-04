@@ -42,6 +42,10 @@ def _handle(conn, controller):
         elif (action == "route-set" and set(command) == {"action", "setup"}
               and isinstance(command["setup"], str) and controller.routes):
             result = controller.routes.set(command["setup"])
+        elif action in ("model-status", "model-preload", "model-unload") and set(command) == {"action"}:
+            handler = {"model-status": controller.model_status, "model-preload": controller.preload_model,
+                       "model-unload": controller.unload_model}[action]
+            result = handler()
         elif command.keys() - {"action", "id", "accept_charge", "edge_tick", "setup", "accept_network"}:
             raise ValueError
         elif action in ("start", "stop", "status") and len(command) == 1:
@@ -362,6 +366,11 @@ def main(argv):
     route_actions.add_parser("set", help="Persist a named setup for new recordings").add_argument("setup")
     route_actions.add_parser("reset", help="Use the configured dictation setup")
     subs.add_parser("paste", help="Reinsert the latest transcript or a saved take by ID").add_argument("id", nargs="?")
+    model = subs.add_parser("model", help="Inspect or control the desktop local model")
+    model_actions = model.add_subparsers(dest="model_action", required=True)
+    model_actions.add_parser("status", help="Show local model residency")
+    model_actions.add_parser("preload", help="Load the selected local model without recording")
+    model_actions.add_parser("unload", help="Release the model after previously queued work")
     _indicator_commands(subs)
     if not argv:
         parser.print_help()
@@ -390,6 +399,8 @@ def main(argv):
             command = {"action": f"route-{args.route_action}"}
             if args.route_action == "set":
                 command["setup"] = args.setup
+        if args.action == "model":
+            command = {"action": f"model-{args.model_action}"}
         if args.action in ("start", "stop", "status"):
             return edge(args.action)
         if args.action == "retry":

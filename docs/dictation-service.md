@@ -56,7 +56,7 @@ also requires ZDR qualification. Automatic dictation has no local fallback. A na
 local-only backend keeps its audio on the machine. On a verified faster-whisper CPU or CUDA setup,
 `[setups.NAME.service]` can set `warm_seconds` to an idle expiry of up to 3600 seconds.
 Its default is zero. A warm worker starts with a request, expires after its own idle
-interval, and exits when the service exits. Write-free requests use a fresh worker.
+interval, and exits when the service exits. Write-free requests use a fresh worker. The desktop model commands control the native recorder's own worker.
 
 ## Recovery and accounting
 

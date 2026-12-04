@@ -82,6 +82,8 @@ class Controller:
         self.paste = paste
         self.keep = keep
         self.routes = routes
+        self.model_pending = None
+        self.model_issue = None
         self.active = None
         self.visible_take = None
         self.timing = timing
@@ -170,6 +172,9 @@ class Controller:
                     warm()
                 except OSError:
                     pass
+            if take.routing is not None and self.routes and self.routes.auto_preload(take.routing):
+                if self.engine.model_status().get("setup") != take.routing.setup:
+                    self._queue_model("preload", take.routing)
             return take.describe()
 
     def stop(self):
@@ -467,6 +472,50 @@ class Controller:
                             for a, b in pairs if a in clock and b in clock}
             self.timing(identifier, issue, {**milliseconds, **clock.get("stages", {}), **clock.get("attempts", {})})
 
+    def model_status(self):
+        with self.lock:
+            status = self.engine.model_status()
+            if self.model_pending:
+                status["state"] = self.model_pending
+            if self.model_issue:
+                status["issue"] = self.model_issue
+            return status
+
+    def preload_model(self):
+        with self.lock:
+            if not self.routes:
+                raise IntakeError("Dictation setup controls are unavailable")
+            route, _ = self.routes.current()
+            if route.network_eligible or route.pinned_route is None:
+                raise IntakeError("Select a pinned local dictation setup to preload")
+            return self._queue_model("preload", route)
+
+    def unload_model(self):
+        with self.lock:
+            return self._queue_model("unload")
+
+    def _queue_model(self, action, routing=None):
+        pending = "pending_unload" if action == "unload" else "loading"
+        if self.model_pending in (pending, "pending_unload"):
+            return self.model_status()
+        self.model_pending, self.model_issue = pending, None
+        self.processing.submit(self._model_work, action, pending, routing)
+        return self.model_status()
+
+    def _model_work(self, action, pending, routing):
+        issue = None
+        try:
+            self.engine.control_model(action, routing=routing)
+        except (IntakeError, OSError, RuntimeError) as exc:
+            code = getattr(exc, "code", None)
+            issue = code if code in ("settings", "local-resources-unavailable") else "model-control-failed"
+        finally:
+            with self.lock:
+                if self.model_pending == pending:
+                    self.model_pending, self.model_issue = None, issue
+                if not self.jobs and not self.active and (release := getattr(self.engine, "release", None)):
+                    release()
+
     def status(self):
         with self.lock:
             status = {"state": "recording" if self.active else "processing" if self.jobs else "idle",
@@ -474,6 +523,7 @@ class Controller:
                       "last_paste": self.last_paste}
             if self.routes:
                 status["route"] = self.routes.show()
+                status["model"] = self.model_status()
             return status
 
     def close(self):

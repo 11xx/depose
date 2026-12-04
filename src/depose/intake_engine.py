@@ -3,17 +3,23 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
 from . import keys, settings
+from .adapters.local import local_adapter
 from .dictation import DictationEngine, resolve, service_options
 from .domain import ErrorCode, ProviderFailure
 from .intake_client import IntakeError
 from .intake_route import resolve_snapshot
+from .local.assets import LocalError, LocalPaths
+from .local.families import compute_types
 from .native_timing import elapsed, measuring, timed
+from .resolution import RoutePlan, resolve_pass
+from .surface import pass_selections
 from .pipeline.usage import NATIVE_DICTATION
 from .stage_tools import invalid, run
 
@@ -204,6 +210,46 @@ class NativeEngine:
         if local and local.process is not None and local.process.poll() is None:
             return local.last_finished + local.seconds
         return 0
+
+    def model_status(self):
+        worker = self._engine.warm
+        if not self.warm_until or self.warm_until <= time.monotonic():
+            return {"state": "unloaded"}
+        return {"state": "resident", "setup": self._engine.warm_setup[0], "pid": worker.process.pid,
+                "lease_until": self.warm_until, "admission": worker.last_admission}
+
+    def control_model(self, action, routing=None):
+        if action == "unload":
+            self._engine.close_warm()
+            return self.model_status()
+        if action != "preload" or routing is None or routing.network_eligible or routing.pinned_route is None:
+            raise NativeTranscriptionError("settings")
+        try:
+            request, policy, seconds = resolve_snapshot(routing, "-")
+            if not seconds:
+                raise NativeTranscriptionError("settings")
+            selector, pinned, observed = next(pass_selections(policy, 0))
+            resolved, _ = resolve_pass(pinned, 0, route=selector, observed=observed)
+            if not resolved.data or not resolved.data["routes"]:
+                raise NativeTranscriptionError("settings")
+            route = RoutePlan.from_dict(resolved.data).routes[0].route
+            if route.backend != "local" or local_adapter(route.engine).composed:
+                raise NativeTranscriptionError("settings")
+            worker = self._engine.warm_worker(request, seconds)
+            compute = request["routing.compute_type"] or compute_types(route.engine, route.profile)[0]
+            if worker.preload(engine=route.engine, profile=route.profile, model_digest=route.model_digest,
+                              compute_type=compute,
+                              paths=policy.paths or LocalPaths(), model_name=route.model,
+                              margin=policy.gpu_memory_margin_mb):
+                raise NativeTranscriptionError("failed")
+        except LocalError as exc:
+            if exc.code in ("engine-not-installed", "model-not-verified"):
+                self._engine.close_warm()
+            code = exc.code if exc.code == "local-resources-unavailable" else "settings"
+            raise NativeTranscriptionError(code) from None
+        except (IntakeError, OSError, ValueError, TypeError, ProviderFailure):
+            raise NativeTranscriptionError("settings") from None
+        return self.model_status()
 
     def connection_pool(self):
         pool = getattr(self._engine.transport, "connection_pool", None)

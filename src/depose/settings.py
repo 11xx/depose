@@ -168,6 +168,7 @@ class Settings:
     setups: dict
     dictionary_recipients: dict = field(default_factory=dict)
     warm_seconds: dict = field(default_factory=dict)
+    preload_on_start: frozenset = field(default_factory=frozenset)
     service_limits: dict = field(default_factory=dict)
     keep_dictation_history: bool = False
     dictation_paste: dict = field(default_factory=dict)
@@ -226,7 +227,7 @@ def read(path: Path | None = None) -> Settings:
         config_dir = resolve_strict(path).parent
     except (OSError, RuntimeError) as exc:
         raise refusal("config", f"{path}: config: {getattr(exc, 'strerror', None) or type(exc).__name__}") from None
-    setups, allowed, warm_seconds = {}, {}, {}
+    setups, allowed, warm_seconds, preload_on_start = {}, {}, {}, set()
     for name, fields in named.items():
         if shown_name(name) != name:
             raise unknown_key("setups.(name withheld)", str(path))
@@ -242,11 +243,19 @@ def read(path: Path | None = None) -> Settings:
         if isinstance(fields, dict) and "service" in fields:
             fields = dict(fields)
             service = fields.pop("service")
-            seconds = service.get("warm_seconds") if isinstance(service, dict) and set(service) == {"warm_seconds"} else None
+            if not isinstance(service, dict) or not service or set(service) - {"warm_seconds", "preload_on_start"}:
+                raise refusal("service.warm_seconds", "Setup service accepts warm_seconds and preload_on_start")
+            seconds = service.get("warm_seconds", 0)
+            preload = service.get("preload_on_start", False)
             if type(seconds) is not int or not 0 <= seconds <= 3600:
                 raise refusal("service.warm_seconds", "Setup service.warm_seconds must be an integer from 0 to 3600")
+            if type(preload) is not bool:
+                raise refusal("service.preload_on_start", "Setup service.preload_on_start must be boolean")
             warm_seconds[name] = seconds
+            if preload:
+                preload_on_start.add(name)
         setups[name] = _resolve_config_paths(flatten(fields, f"{path}: [setups.{name}]"), config_dir)
     return Settings(_resolve_config_paths(flatten(document, str(path)), config_dir), setups,
-                    dictionary_recipients=allowed, warm_seconds=warm_seconds, service_limits=limits,
+                    dictionary_recipients=allowed, warm_seconds=warm_seconds, preload_on_start=frozenset(preload_on_start),
+                    service_limits=limits,
                     keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste)

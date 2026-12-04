@@ -64,6 +64,7 @@ class RecordingEngine:
         self.closed = False
         self.warm_until = 0
         self.timing = {}
+        self.model = {"state": "unloaded"}
         self.idle = True
 
     def warm(self):
@@ -79,6 +80,7 @@ class RecordingEngine:
                     self.worker.stream.close()
                 self.worker = self.spawn(self.credentials)
                 self.warm_until = 0
+                self.model = {"state": "unloaded"}
             return self.worker
 
     def transcribe(self, path, mark_exposed, *, routing=None, sealed_peak=None):
@@ -94,7 +96,7 @@ class RecordingEngine:
             while True:
                 reply = _receive(worker.stream)
                 if "reserve" not in reply:
-                    self.warm_until = reply.get("warm_until", 0)
+                    self._model_reply(reply)
                     self.timing = reply.get("timing", {})
                 if "error" in reply:
                     raise WorkerError(reply["error"], detail=reply.get("detail"))
@@ -108,6 +110,50 @@ class RecordingEngine:
                     _send(worker.stream, False)
                 else:
                     _send(worker.stream, True)
+        except (OSError, EOFError, ValueError):
+            raise WorkerError("worker-interrupted") from None
+
+    def _model_reply(self, reply):
+        with self.lock:
+            self.warm_until = reply.get("warm_until", 0)
+            self.model = reply.get("model", {"state": "unloaded"})
+
+    def model_status(self):
+        with self.lock:
+            if self.draining is not None and self.worker is None:
+                return {"state": "pending_unload"}
+            remaining = self.warm_until - time.monotonic()
+            if self.worker is None or self.worker.process.poll() is not None or remaining <= 0:
+                return {"state": "unloaded"}
+            return {**self.model, "idle_remaining_ms": round(remaining * 1000)}
+
+    def control_model(self, action, *, routing=None):
+        with self.lock:
+            current, draining = self.worker, self.draining
+            if current is not None and current.process.poll() is None:
+                self.idle = False
+                if self.timer:
+                    self.timer.cancel()
+                    self.timer = None
+                worker = current
+            else:
+                worker = None
+        if worker is None:
+            if action == "unload":
+                if draining:
+                    draining.process.wait()
+                self._model_reply({})
+                return
+            worker = self.warm()
+        request = {"model_action": action}
+        if routing is not None:
+            request["routing"] = routing.wire()
+        try:
+            _send(worker.stream, request)
+            reply = _receive(worker.stream)
+            self._model_reply(reply)
+            if "error" in reply:
+                raise WorkerError(reply["error"])
         except (OSError, EOFError, ValueError):
             raise WorkerError("worker-interrupted") from None
 
@@ -183,6 +229,19 @@ def run(stream):
                     return
                 if request == {"stop": True}:
                     return
+                if "model_action" in request:
+                    try:
+                        routing = RouteSnapshot.parse(request["routing"]) if "routing" in request else None
+                        model = engine.control_model(request["model_action"], routing)
+                    except NativeTranscriptionError as exc:
+                        reply = {"error": exc.code, "model": engine.model_status()}
+                    except (TypeError, ValueError):
+                        reply = {"error": "settings", "model": engine.model_status()}
+                    else:
+                        reply = {"model": model}
+                    reply["warm_until"] = engine.warm_until
+                    _send(stream, reply)
+                    continue
 
                 def reserve():
                     _send(stream, {"reserve": True})
@@ -207,6 +266,8 @@ def run(stream):
                     reply["timing"] = timing
                 if engine.warm_until:
                     reply["warm_until"] = engine.warm_until
+                if status := getattr(engine, "model_status", None):
+                    reply["model"] = status()
                 _send(stream, reply)
         finally:
             if engine:

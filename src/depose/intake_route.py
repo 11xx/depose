@@ -146,6 +146,15 @@ class Routes:
     def current(self):
         return self._resolve(self._override() or "dictation")
 
+    def auto_preload(self, snapshot):
+        if snapshot.network_eligible or snapshot.pinned_route is None:
+            return False
+        try:
+            configured = settings.read(self.config)
+        except _CONFIG_ERRORS:
+            return False
+        return snapshot.setup in configured.preload_on_start and configured.warm_seconds.get(snapshot.setup, 0) > 0
+
     def show(self):
         setup = None
         try:
