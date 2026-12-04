@@ -1,8 +1,10 @@
 """Native file dictation for a serial background worker."""
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 from . import keys, settings
@@ -104,7 +106,15 @@ def _credential_failure(problem) -> tuple[str, dict | None]:
 
 
 @timed("audio_check_ms")
-def _check_audio(path, runner):
+def _check_audio(path, runner, *, sealed_peak=None):
+    if sealed_peak is not None:
+        with path.open("rb") as audio:
+            captured = hashlib.file_digest(audio, "sha256").hexdigest() == sealed_peak.sha256
+        if captured:
+            # A peak of one PCM unit is below -90 dBFS in signed 16-bit PCM.
+            if sealed_peak.peak <= 1:
+                raise invalid("source.silence", "The recording is silent")
+            return
     # Measure near-digital silence in dBFS without exporting decoded audio.
     measured = run(runner, ["ffmpeg", "-hide_banner", "-nostdin", "-xerror", "-nostats", "-v", "info",
                             "-i", str(path), "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"])
@@ -160,7 +170,7 @@ class NativeEngine:
             raise NativeTranscriptionError("settings") from None
         self._closed = False
 
-    def transcribe(self, path: Path, mark_exposed: Callable[[], None], *, routing=None) -> str:
+    def transcribe(self, path: Path, mark_exposed: Callable[[], None], *, routing=None, sealed_peak=None) -> str:
         if self._closed:
             raise NativeTranscriptionError("closed")
         if not callable(mark_exposed):
@@ -175,7 +185,8 @@ class NativeEngine:
         try:
             worker = self._engine.warm_worker(request, seconds)
             result = self._engine.run(request, policy, surface=NATIVE_DICTATION, mark_exposed=mark_exposed,
-                                      worker=worker, check_audio=_check_audio, keep_ogg_opus=True, require_text=True)
+                                      worker=worker, check_audio=partial(_check_audio, sealed_peak=sealed_peak),
+                                      keep_ogg_opus=True, require_text=True)
         except Exception:
             raise NativeTranscriptionError("failed") from None
         if (prepare := result.timings.get("prepare")) is not None:

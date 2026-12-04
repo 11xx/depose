@@ -79,7 +79,7 @@ desktop recorder. HTTP clients continue to select their setup in each request.
 
 ## Recordings, transcripts and retry
 
-Each take has a private directory under `$XDG_STATE_HOME/depose/dictation` (default `~/.local/state/depose/dictation`). `audio.opus` is mono Ogg Opus targeting 24 kb/s. Audio is encoded while the key is down. The engine can send compatible short recordings as captured, and applies the route's chunk planner to longer files. The transcript on disk contains the text offered for paste, including dictionary corrections.
+Each take has a private directory under `$XDG_STATE_HOME/depose/dictation` (default `~/.local/state/depose/dictation`). `audio.opus` is mono Ogg Opus targeting 24 kb/s. Audio is encoded while the key is down. A sealed fresh take uses the captured PCM peak for silence detection. Recovered and external audio are checked after decoding. The engine can send compatible short recordings as captured, and applies the route's chunk planner to longer files. The transcript on disk contains the text offered for paste, including dictionary corrections.
 
 Run the dictation daemon with `depose dictation daemon --config PATH` or set
 `DEPOSE_CONFIG` in the daemon's environment to select a different config.

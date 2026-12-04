@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import json
 import os
 import signal
@@ -79,6 +80,7 @@ def test_one_sample_is_playable_and_peak_is_normalized(tmp_path, monkeypatch):
         assert seen.wait(5)
         assert levels == [1.0]
         assert capture.finish() == path
+        assert capture.sealed_peak == audio.SealedPeak(32768, hashlib.sha256(path.read_bytes()).hexdigest())
         _probe(path)
         assert len(_decode(path)) == 2
         assert audio.salvage(path) == path

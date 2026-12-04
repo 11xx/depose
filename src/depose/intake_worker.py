@@ -80,13 +80,15 @@ class RecordingEngine:
                 self.warm_until = 0
             return self.worker
 
-    def transcribe(self, path, mark_exposed, *, routing=None):
+    def transcribe(self, path, mark_exposed, *, routing=None, sealed_peak=None):
         self.timing = {}
         worker = self.warm()
         try:
             request = {"path": str(path)}
             if routing is not None:
                 request["routing"] = routing.wire()
+            if sealed_peak is not None:
+                request["sealed_peak"] = sealed_peak.wire()
             _send(worker.stream, request)
             while True:
                 reply = _receive(worker.stream)
@@ -159,6 +161,7 @@ def run(stream):
     from pathlib import Path
     from . import keys
     keys.adopt_one_off(_receive(stream))
+    from .intake_audio import SealedPeak
     from .intake_engine import NativeEngine, NativeTranscriptionError
     from .intake_route import RouteSnapshot
     engine = None
@@ -185,6 +188,8 @@ def run(stream):
             with collect() as timing:
                 try:
                     options = {"routing": RouteSnapshot.parse(request["routing"])} if "routing" in request else {}
+                    if "sealed_peak" in request:
+                        options["sealed_peak"] = SealedPeak.parse(request["sealed_peak"])
                     text = engine.transcribe(Path(request["path"]), reserve, **options)
                 except (TypeError, ValueError):
                     reply = {"error": "settings"}

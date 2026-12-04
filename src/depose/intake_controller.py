@@ -188,7 +188,7 @@ class Controller:
             def seal():
                 path = capture.finish()
                 clock["sealed"] = time.monotonic_ns()
-                return path
+                return path, getattr(capture, "sealed_peak", None)
 
             sealing = self.finalizing.submit(seal)
             self.processing.submit(self._work, take, target, sealing, checkpoint)
@@ -348,7 +348,7 @@ class Controller:
         detail = None
         clock = self.clocks[take.id]
         try:
-            audio = sealing.result() if sealing is not None else None
+            audio, peak = sealing.result() if sealing is not None else (None, None)
             if checkpoint:
                 issue = "capture-checkpoint-failed"
                 checkpoint.result()
@@ -374,9 +374,12 @@ class Controller:
 
                 started = time.monotonic_ns()
                 try:
-                    snapshot = routing or take.routing
-                    text = self.engine.transcribe(audio, exposed, routing=snapshot) if snapshot else (
-                        self.engine.transcribe(audio, exposed))
+                    options = {}
+                    if (snapshot := routing or take.routing) is not None:
+                        options["routing"] = snapshot
+                    if peak is not None:
+                        options["sealed_peak"] = peak
+                    text = self.engine.transcribe(audio, exposed, **options)
                     clock["text"] = time.monotonic_ns()
                 finally:
                     timing = getattr(self.engine, "timing", None)

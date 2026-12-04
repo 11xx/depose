@@ -8,6 +8,7 @@ exercise the same pipeline with a synthetic PCM producer on stdout.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import select
 import shutil
@@ -19,9 +20,11 @@ import threading
 import time
 from array import array
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from ._durability import open_directory, open_regular
+from .domain import Sha256
 from .ogg_serial import _CRC
 
 _START_SECONDS = 3
@@ -42,6 +45,25 @@ if os.getppid() != int(sys.argv[1]):
     sys.exit("capture worker lost its parent")
 os.execv(sys.argv[2], sys.argv[2:])
 """
+
+
+@dataclass(frozen=True)
+class SealedPeak:
+    """The maximum PCM sample magnitude bound to a completed Opus stream."""
+
+    peak: int
+    sha256: str
+
+    def wire(self):
+        return {"peak": self.peak, "sha256": self.sha256}
+
+    @classmethod
+    def parse(cls, data):
+        if not isinstance(data, dict) or data.keys() != {"peak", "sha256"}:
+            raise ValueError("invalid sealed capture peak")
+        if type(data["peak"]) is not int or not 0 <= data["peak"] <= 32768:
+            raise ValueError("invalid sealed capture peak")
+        return cls(data["peak"], str(Sha256.parse(data["sha256"])))
 
 
 class CaptureError(RuntimeError):
@@ -119,6 +141,8 @@ class Capture:
         self._thread: threading.Thread | None = None
         self._level_changed = threading.Event()
         self._level = 0.0
+        self._peak = 0
+        self._sealed_peak: SealedPeak | None = None
 
     def start(self) -> None:
         """Create the private file and wait for the first complete microphone sample."""
@@ -148,6 +172,10 @@ class Capture:
         self._thread.join()
         self._check_error()
         return self.path
+
+    @property
+    def sealed_peak(self) -> SealedPeak | None:
+        return self._sealed_peak
 
     def _check_error(self) -> None:
         if self._startup_error is not None:
@@ -200,6 +228,9 @@ class Capture:
                     os.fsync(fd)
                 finally:
                     os.fsync(parent)
+            with os.fdopen(os.dup(fd), "rb") as audio:
+                audio.seek(0)
+                self._sealed_peak = SealedPeak(self._peak, hashlib.file_digest(audio, "sha256").hexdigest())
         finally:
             os.close(fd)
 
@@ -280,8 +311,7 @@ class Capture:
                 if pending:
                     samples += len(pending) // 2
                     self._ready.set()
-                    if self._on_level is not None:
-                        self._measure_level(pending)
+                    self._measure_level(pending)
                 quiet_since = None
             elif quiet_since is None:
                 quiet_since = now
@@ -330,8 +360,11 @@ class Capture:
         samples = array("h", pending)
         if sys.byteorder != "little":
             samples.byteswap()
-        self._level = max(max(samples), -min(samples)) / 32768
-        self._level_changed.set()
+        peak = max(max(samples), -min(samples))
+        self._peak = max(self._peak, peak)
+        if self._on_level is not None:
+            self._level = peak / 32768
+            self._level_changed.set()
 
 
 class _OutputProgress:
