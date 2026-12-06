@@ -77,9 +77,10 @@ class CaptureError(RuntimeError):
         self.code = code
 
 
-def _source_command() -> list[str]:
+def _source_command(device: str | None = None) -> list[str]:
+    target = "@DEFAULT_SOURCE@" if device is None else device
     return [
-        "parec", "--raw", "--device=@DEFAULT_SOURCE@", "--format=s16le",
+        "parec", "--raw", f"--device={target}", "--format=s16le",
         f"--rate={_RATE}", "--channels=1", "--latency-msec=40",
     ]
 
@@ -130,8 +131,9 @@ class Capture:
     """
 
     def __init__(self, path: Path, on_level: Callable[[float], None] | None = None,
-                 on_error: Callable[[], None] | None = None):
+                 on_error: Callable[[], None] | None = None, *, device: str | None = None):
         self.path = path
+        self._device = device
         self._on_level = on_level
         self._on_error = on_error
         self._stop = threading.Event()
@@ -237,7 +239,8 @@ class Capture:
     def _run_workers(self, fd: int) -> None:
         encoder = _spawn(_encoder_command(), stdin=subprocess.PIPE, stdout=fd)
         try:
-            source = _spawn(_source_command(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            command = _source_command() if self._device is None else _source_command(self._device)
+            source = _spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
             try:
                 if self._on_level is not None:
                     threading.Thread(target=self._deliver_levels, name="depose-capture-level",

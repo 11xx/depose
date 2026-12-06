@@ -33,17 +33,22 @@ def protocol_bindings(source):
 
 _SOURCE = Path(__file__).with_name("indicator")
 _CUSTOMIZER = ("customize", "customize_wayland", "picker")
+_MIC_PICKER = ("mic_picker", "customize_wayland")
 
 
 def build(output):
-    _build(output, ("main", "client"), layer_shell=True)
+    _build(output, ("main", "client", "draw", "theme"), layer_shell=True, presets=False)
 
 
 def build_customizer(output):
-    _build(output, _CUSTOMIZER, layer_shell=False)
+    _build(output, (*_CUSTOMIZER, "draw", "theme"), layer_shell=False, presets=True)
 
 
-def _build(output, sources, *, layer_shell):
+def build_mic_picker(output):
+    _build(output, _MIC_PICKER, layer_shell=False, presets=False)
+
+
+def _build(output, sources, *, layer_shell, presets):
     bindings = protocol_bindings(_SOURCE)
     if layer_shell:
         del bindings["cursor-shape"]
@@ -55,10 +60,10 @@ def _build(output, sources, *, layer_shell):
     flags = shlex.split(pkg_config("--cflags", "--libs", *packages))
     flags.extend(shlex.split(pkg_config("--static", "--cflags", "--libs", "umber")))
     output = Path(output).absolute()
-    files = [_SOURCE / f"{name}.c" for name in (*sources, "draw", "theme")]
+    files = [_SOURCE / f"{name}.c" for name in sources]
     with TemporaryDirectory(prefix=".depose-indicator-", dir=output.parent) as temporary:
         work = Path(temporary)
-        if not layer_shell:
+        if presets:
             pairs = _customizer_presets()
             literals = ",\n".join("    {" + ", ".join(json.dumps(json.dumps(theme)) for theme in pair) + "}"
                                    for pair in pairs)
@@ -87,14 +92,14 @@ def _customizer_presets():
             for preset in PRESETS]
 
 
-def ensure_customizer():
-    name = "depose-indicator-customize"
+def _ensure_helper(name, stems, builder, *, extra=b""):
     if binary := shutil.which(Path(sys.argv[0]).absolute().with_name(name)) or shutil.which(name):
         return Path(binary)
     digest = hashlib.sha256(Path(__file__).read_bytes())
-    digest.update(json.dumps(_customizer_presets(), sort_keys=True).encode())
+    if extra:
+        digest.update(extra)
     for file in sorted(_SOURCE.iterdir()):
-        if file.suffix in (".c", ".h") and file.stem in (*_CUSTOMIZER, "draw", "theme"):
+        if file.suffix in (".c", ".h") and file.stem in stems:
             digest.update(file.name.encode() + b"\0" + file.read_bytes())
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "depose" / "indicator"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -103,8 +108,25 @@ def ensure_customizer():
         raise RuntimeError("Indicator helper cache is not private")
     output = cache / f"{name}-{digest.hexdigest()}"
     if not output.is_file():
-        build_customizer(output)
+        builder(output)
     return output
+
+
+def ensure_customizer():
+    return _ensure_helper(
+        "depose-indicator-customize",
+        (*_CUSTOMIZER, "draw", "theme"),
+        build_customizer,
+        extra=json.dumps(_customizer_presets(), sort_keys=True).encode(),
+    )
+
+
+def ensure_mic_picker():
+    return _ensure_helper(
+        "depose-mic-picker",
+        (*_MIC_PICKER, "customize"),
+        build_mic_picker,
+    )
 
 
 if __name__ == "__main__":

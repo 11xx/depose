@@ -87,8 +87,9 @@ static void toplevel_configure(void *data, struct xdg_toplevel *toplevel, int32_
     (void)toplevel;
     (void)states;
     struct window *w = data;
-    w->pending_width = width > 0 ? width : STUDIO_WIDTH;
-    w->pending_height = height > 0 ? height : STUDIO_HEIGHT;
+    struct studio_window_spec spec = studio_spec(w->studio);
+    w->pending_width = width > 0 ? width : spec.width;
+    w->pending_height = height > 0 ? height : spec.height;
 }
 
 static void toplevel_close(void *data, struct xdg_toplevel *toplevel) {
@@ -285,8 +286,9 @@ static void pointer_at(struct window *w, wl_fixed_t x, wl_fixed_t y) {
 static void pointer_input(struct window *w, int button) {
     if (!w->configured)
         return;
-    float scale = fminf(w->width / (float)STUDIO_WIDTH, w->height / (float)STUDIO_HEIGHT);
-    float x = (w->width - STUDIO_WIDTH * scale) / 2, y = (w->height - STUDIO_HEIGHT * scale) / 2;
+    struct studio_window_spec spec = studio_spec(w->studio);
+    float scale = fminf(w->width / (float)spec.width, w->height / (float)spec.height);
+    float x = (w->width - spec.width * scale) / 2, y = (w->height - spec.height * scale) / 2;
     w->dirty |= studio_pointer(w->studio, (w->pointer_x - x) / scale, (w->pointer_y - y) / scale, button);
 }
 
@@ -624,9 +626,10 @@ static bool open_window(struct window *w) {
     if (!w->toplevel)
         return false;
     xdg_toplevel_add_listener(w->toplevel, &toplevel_events, w);
-    xdg_toplevel_set_app_id(w->toplevel, "depose-indicator-customize");
-    xdg_toplevel_set_title(w->toplevel, "Dictation indicator");
-    xdg_toplevel_set_min_size(w->toplevel, 640, 505);
+    struct studio_window_spec spec = studio_spec(w->studio);
+    xdg_toplevel_set_app_id(w->toplevel, spec.app_id);
+    xdg_toplevel_set_title(w->toplevel, spec.title);
+    xdg_toplevel_set_min_size(w->toplevel, spec.min_width, spec.min_height);
     if (w->scales && w->viewporter) {
         w->viewport = wp_viewporter_get_viewport(w->viewporter, w->surface);
         w->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(w->scales, w->surface);
@@ -684,10 +687,11 @@ static void close_window(struct window *w) {
 }
 
 int studio_window(struct studio *studio) {
-    struct window w = {.studio = studio, .pending_width = STUDIO_WIDTH, .pending_height = STUDIO_HEIGHT};
+    struct studio_window_spec spec = studio_spec(studio);
+    struct window w = {.studio = studio, .pending_width = spec.width, .pending_height = spec.height};
     w.display = wl_display_connect(NULL);
     if (!w.display) {
-        fprintf(stderr, "Indicator customizer: cannot connect to Wayland\n");
+        fprintf(stderr, "%s: cannot connect to Wayland\n", spec.label);
         return 1;
     }
     int result = 1;
@@ -714,7 +718,7 @@ int studio_window(struct studio *studio) {
     result = 0;
 done:
     if (result)
-        fprintf(stderr, "Indicator customizer: %s\n", why);
+        fprintf(stderr, "%s: %s\n", spec.label, why);
     close_window(&w);
     if (registry)
         wl_registry_destroy(registry);

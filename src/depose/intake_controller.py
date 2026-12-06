@@ -28,6 +28,7 @@ _PASTE_FAILURES = {
 _CAPTURE_FAILURES = {
     "capture-no-samples": "No microphone samples",
     "capture-start-timeout": "Microphone did not start",
+    "capture-source-unavailable": "Configured microphone unavailable",
     "capture-source-ended": "Microphone disconnected · audio saved",
     "capture-source-stop-timeout": "Microphone stalled · audio saved",
     "capture-encoder-drain-timeout": "Encoder stalled · audio saved",
@@ -72,7 +73,8 @@ class _RetiredTranscript:
 
 
 class Controller:
-    def __init__(self, history, capture, salvage, engine, indicator, focus, paste, keep, timing=None, notifier=None, routes=None):
+    def __init__(self, history, capture, salvage, engine, indicator, focus, paste, keep, timing=None, notifier=None,
+                 routes=None, source=None, source_available=None):
         self.history = history
         self.capture = capture
         self.salvage = salvage
@@ -82,6 +84,8 @@ class Controller:
         self.paste = paste
         self.keep = keep
         self.routes = routes
+        self.source = source
+        self.source_available = source_available
         self.model_pending = None
         self.model_issue = None
         self.active = None
@@ -133,6 +137,7 @@ class Controller:
             target = self.focus()
             try:
                 keep = True if self.routes else self.keep()
+                device = self.source() if self.source is not None else None
             except Exception as exc:
                 self._show("failed", text="Check dictation settings")
                 raise IntakeError("Check dictation settings before recording") from exc
@@ -142,8 +147,13 @@ class Controller:
                 self._show("failed", text="Recording storage unavailable")
                 raise IntakeError("Recording storage is unavailable") from exc
             self.visible_take = take.id
+            if device is not None and self.source_available is not None and not self.source_available(device):
+                take.update(state="failed", issue="capture-source-unavailable")
+                self._show("failed", text=_CAPTURE_FAILURES["capture-source-unavailable"])
+                raise IntakeError("Configured microphone is unavailable; check `depose dictation mic show`")
+            capture_kwargs = {"device": device} if device is not None else {}
             capture = self.capture(take.audio, on_level=lambda v: self._level(take.id, v),
-                                   on_error=lambda: self._lost_capture(take.id))
+                                   on_error=lambda: self._lost_capture(take.id), **capture_kwargs)
             try:
                 capture.start()
             except Exception as exc:
@@ -524,6 +534,13 @@ class Controller:
             if self.routes:
                 status["route"] = self.routes.show()
                 status["model"] = self.model_status()
+            if self.source is not None:
+                try:
+                    configured = self.source()
+                except Exception:
+                    status["source"] = {"configured": None, "issue": "settings"}
+                else:
+                    status["source"] = configured
             return status
 
     def close(self):

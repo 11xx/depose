@@ -145,6 +145,19 @@ static void update_picker(struct studio *s, enum umber_picker_drag channel) {
     s->theme = resolve(s, s->light);
 }
 
+struct studio_window_spec studio_spec(const struct studio *studio) {
+    (void)studio;
+    return (struct studio_window_spec){
+        .app_id = "depose-indicator-customize",
+        .title = "Dictation indicator",
+        .label = "Indicator customizer",
+        .width = STUDIO_WIDTH,
+        .height = STUDIO_HEIGHT,
+        .min_width = 640,
+        .min_height = 505,
+    };
+}
+
 double studio_now(void) {
     struct timespec time;
     clock_gettime(CLOCK_MONOTONIC, &time);

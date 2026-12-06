@@ -52,6 +52,28 @@ The packaged units are listed by `depose dictation units`. The installer writes 
 
 Bind a separate shortcut to `depose dictation paste` to reinsert the latest available words in the focused field. Bind the recording key's press to `depose dictation start` and release to `depose dictation stop`. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
 
+## Select the microphone
+
+By default, dictation captures from PipeWire/PulseAudio's `@DEFAULT_SOURCE@`. To pin a specific input source, set `source` under `[dictation]` in `config.toml`:
+
+```toml
+[dictation]
+source = "front_mic_mono"
+```
+
+The recorder reads `source` fresh on each key press, so changes apply to the next take without restarting `depose-intake.service`. When an explicitly configured source is missing or disconnected, capture refuses to fall back to a different device and reports the unavailable microphone on the indicator.
+
+```sh
+depose dictation mic
+depose dictation mic show --json
+depose dictation mic list
+depose dictation mic set front_mic_mono
+depose dictation mic reset
+depose dictation mic build
+```
+
+`depose dictation mic` (or `mic pick`) opens the native Wayland dropdown picker, lists available input sources alongside **System default**, and updates `[dictation].source` in `config.toml` while preserving unrelated settings and comments. `mic set` verifies that the source exists unless `--force` is passed. `mic reset` returns to the system default source. `mic build [DIR]` builds the `depose-mic-picker` binary into `DIR` (default `~/.local/bin`); otherwise Depose builds and caches it privately on first launch.
+
 ## Switch between cloud and local dictation
 
 Use a named setup from the daemon's configuration. For example, on a machine

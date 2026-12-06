@@ -15,8 +15,19 @@ enum studio_cursor {
     STUDIO_CURSOR_GRABBING,
 };
 
+struct studio_window_spec {
+    const char *app_id;
+    const char *title;
+    const char *label;
+    int width;
+    int height;
+    int min_width;
+    int min_height;
+};
+
 struct studio;
 
+struct studio_window_spec studio_spec(const struct studio *studio);
 double studio_now(void);
 bool studio_running(const struct studio *studio);
 bool studio_animate(const struct studio *studio, double now);

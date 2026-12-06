@@ -172,6 +172,7 @@ class Settings:
     service_limits: dict = field(default_factory=dict)
     keep_dictation_history: bool = False
     dictation_paste: dict = field(default_factory=dict)
+    dictation_source: str | None = None
 
 
 def read(path: Path | None = None) -> Settings:
@@ -206,9 +207,17 @@ def read(path: Path | None = None) -> Settings:
                               "`depose key set BACKEND`, or `depose key use BACKEND STORE` "
                               "for a key a store already holds")
     intake = document.pop("dictation", {})
-    if (not isinstance(intake, dict) or intake.keys() - {"keep_history", "paste"}
+    if (not isinstance(intake, dict) or intake.keys() - {"keep_history", "paste", "source"}
             or type(intake.get("keep_history", False)) is not bool):
-        raise refusal("dictation", "Native dictation accepts boolean keep_history and an application paste table")
+        raise refusal("dictation",
+                      "Native dictation accepts boolean keep_history, string source, and an application paste table")
+    dictation_source = None
+    if "source" in intake:
+        from .intake_source import validate_source
+        try:
+            dictation_source = validate_source(intake["source"])
+        except ValueError as exc:
+            raise refusal("dictation.source", str(exc)) from None
     paste = {}
     if "paste" in intake:
         from .intake_rules import parse_rules
@@ -259,4 +268,5 @@ def read(path: Path | None = None) -> Settings:
     return Settings(_resolve_config_paths(flatten(document, str(path)), config_dir), setups,
                     dictionary_recipients=allowed, warm_seconds=warm_seconds, preload_on_start=preload_on_start,
                     service_limits=limits,
-                    keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste)
+                    keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste,
+                    dictation_source=dictation_source)

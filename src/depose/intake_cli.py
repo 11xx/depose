@@ -199,6 +199,7 @@ def _run_service():
     from . import keys
     from .intake_worker import RecordingEngine
     from .intake_route import Routes
+    from .intake_source import source_available
 
     settings.read()
     path, explicit = settings.config_path()
@@ -226,6 +227,8 @@ def _run_service():
 
         controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste, lambda: True,
                                 timing, routes=routes)
+        controller.source = lambda: settings.read(override).dictation_source
+        controller.source_available = source_available
         controller.notifier = notifier
         if hasattr(controller, "retry_after_unlock"):
             notifier.on_unlock_retry = controller.retry_after_unlock
@@ -261,6 +264,129 @@ def _indicator_commands(subs):
     preview.add_argument("--text", help="Sample caption", default=None)
     build = actions.add_parser("build", help="Build the overlay and customizer")
     build.add_argument("directory", metavar="DIR", type=Path, nargs="?", default=Path.home() / ".local/bin")
+
+
+def _mic_commands(subs):
+    group = subs.add_parser("mic", help="Inspect or select the dictation microphone input")
+    actions = group.add_subparsers(dest="mic_action")
+    actions.add_parser("pick", help="Open the native microphone picker")
+    actions.add_parser("show", help="Show the configured and active microphone source").add_argument(
+        "--json", action="store_true")
+    listing = actions.add_parser("list", help="List available PipeWire/Pulse input sources")
+    listing.add_argument("--json", action="store_true")
+    listing.add_argument("--all", action="store_true", help="Include output monitor sources")
+    setter = actions.add_parser("set", help="Persist an explicit microphone source in config.toml")
+    setter.add_argument("source")
+    setter.add_argument("--force", action="store_true", help="Save even if the source is not currently connected")
+    actions.add_parser("reset", help="Use the system default input source")
+    build = actions.add_parser("build", help="Build the native microphone picker")
+    build.add_argument("directory", metavar="DIR", type=Path, nargs="?", default=Path.home() / ".local/bin")
+
+
+def _pick_mic(path, configured, sources, default_source, scheme):
+    from .intake_pill import ensure_mic_picker
+    from .intake_source import save_source, validate_source
+
+    payload = json.dumps({
+        "configured": configured,
+        "default_source": default_source,
+        "portal_scheme": scheme,
+        "config_path": str(path),
+        "sources": sources,
+    })
+    with subprocess.Popen([ensure_mic_picker(), "--options", payload],
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8") as window:
+        saved = False
+        chosen = None
+        try:
+            for line in window.stdout:
+                action = json.loads(line)
+                if not isinstance(action, dict) or action.get("action") != "save" or "source" not in action:
+                    raise ValueError("Unknown microphone picker action")
+                raw = action["source"]
+                chosen = None if raw is None else validate_source(raw)
+                saved = True
+        except (KeyError, TypeError, ValueError) as exc:
+            window.terminate()
+            raise IntakeError("Invalid response from the microphone picker") from exc
+        if window.wait():
+            raise IntakeError("Microphone picker failed")
+    if saved:
+        save_source(chosen, path)
+
+
+def _mic_main(args):
+    from . import settings
+    from .indicator_watch import PortalWatcher
+    from .intake_source import list_sources, save_source, validate_source
+
+    action = args.mic_action
+    if action == "build":
+        from .intake_pill import build_mic_picker
+
+        directory = args.directory.expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / "depose-mic-picker"
+        build_mic_picker(target)
+        print(target)
+        return
+    if action == "list":
+        sources, default_source = list_sources(include_monitors=args.all)
+        if args.json:
+            print(json.dumps({"default_source": default_source, "sources": sources}, indent=2))
+        else:
+            for item in sources:
+                marker = " (default)" if item["is_default"] else ""
+                print(f"{item['name']}\t{item['description']}{marker}")
+        return
+    path, _ = settings.config_path()
+    path = path.absolute()
+    if action == "reset":
+        save_source(None, path)
+        print(json.dumps({"config": str(path), "source": None}))
+        return
+    if action == "set":
+        source = validate_source(args.source)
+        if not args.force:
+            sources, _ = list_sources(include_monitors=True)
+            if not any(item["name"] == source for item in sources):
+                raise IntakeError(f"Unknown audio source {source!r}; pass --force to save an offline device")
+        save_source(source, path)
+        print(json.dumps({"config": str(path), "source": source}))
+        return
+
+    configured = settings.read(path).dictation_source
+    sources, default_source = list_sources(include_monitors=False)
+    available = True if configured is None else any(item["name"] == configured for item in sources)
+    if configured is not None and not available:
+        all_sources, _ = list_sources(include_monitors=True)
+        available = any(item["name"] == configured for item in all_sources)
+    if action == "show":
+        effective = configured or default_source
+        result = {
+            "path": str(path),
+            "configured": configured,
+            "default_source": default_source,
+            "effective": effective,
+            "available": available,
+        }
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(path)
+            if configured is None:
+                print(f"Configured: system default ({default_source or 'none'})")
+            else:
+                state = "available" if available else "unavailable"
+                print(f"Configured: {configured} ({state})")
+        return
+
+    portal = PortalWatcher()
+    try:
+        scheme = portal.scheme
+    finally:
+        portal.close()
+    _pick_mic(path, configured, sources, default_source, scheme)
 
 
 def _customize(path, config, scheme):
@@ -372,6 +498,7 @@ def main(argv):
     model_actions.add_parser("preload", help="Load the selected local model without recording")
     model_actions.add_parser("unload", help="Release the model after previously queued work")
     _indicator_commands(subs)
+    _mic_commands(subs)
     if not argv:
         parser.print_help()
         return 0
@@ -379,6 +506,9 @@ def main(argv):
     try:
         if args.action == "indicator":
             _indicator_main(args)
+            return 0
+        if args.action == "mic":
+            _mic_main(args)
             return 0
         if args.action == "units":
             print(Path(__file__).with_name("systemd"))
