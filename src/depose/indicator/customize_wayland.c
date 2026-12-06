@@ -283,13 +283,25 @@ static void pointer_at(struct window *w, wl_fixed_t x, wl_fixed_t y) {
     w->pointer_y = (float)wl_fixed_to_double(y);
 }
 
+static void logical_pointer(const struct window *w, float *lx, float *ly) {
+    struct studio_window_spec spec = studio_spec(w->studio);
+    float pw = w->pixel_width > 0 ? (float)w->pixel_width : (float)w->width;
+    float ph = w->pixel_height > 0 ? (float)w->pixel_height : (float)w->height;
+    float bx = w->width > 0 ? w->pointer_x * (pw / (float)w->width) : w->pointer_x;
+    float by = w->height > 0 ? w->pointer_y * (ph / (float)w->height) : w->pointer_y;
+    float scale = fminf(pw / (float)spec.width, ph / (float)spec.height);
+    float ox = (pw - spec.width * scale) / 2.f;
+    float oy = (ph - spec.height * scale) / 2.f;
+    *lx = (bx - ox) / scale;
+    *ly = (by - oy) / scale;
+}
+
 static void pointer_input(struct window *w, int button) {
     if (!w->configured)
         return;
-    struct studio_window_spec spec = studio_spec(w->studio);
-    float scale = fminf(w->width / (float)spec.width, w->height / (float)spec.height);
-    float x = (w->width - spec.width * scale) / 2, y = (w->height - spec.height * scale) / 2;
-    w->dirty |= studio_pointer(w->studio, (w->pointer_x - x) / scale, (w->pointer_y - y) / scale, button);
+    float lx, ly;
+    logical_pointer(w, &lx, &ly);
+    w->dirty |= studio_pointer(w->studio, lx, ly, button);
 }
 
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
@@ -572,9 +584,9 @@ static bool repaint(struct window *w, char *why, size_t size) {
                                      w->applied_scale / (float)SCALE_UNIT, now);
     bool hover_changed = false;
     if (w->pointer_inside) {
-        float scale = fminf(w->width / (float)STUDIO_WIDTH, w->height / (float)STUDIO_HEIGHT);
-        float x = (w->width - STUDIO_WIDTH * scale) / 2, y = (w->height - STUDIO_HEIGHT * scale) / 2;
-        hover_changed = studio_pointer(w->studio, (w->pointer_x - x) / scale, (w->pointer_y - y) / scale, -1);
+        float lx, ly;
+        logical_pointer(w, &lx, &ly);
+        hover_changed = studio_pointer(w->studio, lx, ly, -1);
         apply_cursor(w);
     }
     bool animated = studio_animate(w->studio, now);

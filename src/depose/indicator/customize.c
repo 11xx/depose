@@ -13,6 +13,8 @@
 #include <time.h>
 #include <umber_vulkan.h>
 
+enum { STUDIO_WIDTH = 760, STUDIO_HEIGHT = 600 };
+
 enum control {
     NO_CONTROL, SYSTEM, DARK, LIGHT, EDIT_DARK, EDIT_LIGHT, BACKDROP_DARK, BACKDROP_LIGHT,
     PHASE_FIRST, PHASE_LAST = PHASE_FIRST + 4,

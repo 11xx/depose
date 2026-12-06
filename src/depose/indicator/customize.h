@@ -5,8 +5,6 @@
 #include <stdint.h>
 #include <umber.h>
 
-enum { STUDIO_WIDTH = 760, STUDIO_HEIGHT = 600 };
-
 enum studio_cursor {
     STUDIO_CURSOR_DEFAULT,
     STUDIO_CURSOR_POINTER,
