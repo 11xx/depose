@@ -1,13 +1,20 @@
+#ifdef __clang__
+#pragma STDC FP_CONTRACT OFF
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "customize.h"
 
-#include <json-c/json.h>
-#include <linux/input-event-codes.h>
 #include <math.h>
+#include <stdalign.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include <gishur.h>
+#include <json-c/json.h>
+#include <linux/input-event-codes.h>
 #include <umber_vulkan.h>
 
 enum {
@@ -18,6 +25,14 @@ enum {
     MAX_ITEMS = 64,
     MAX_VISIBLE = 4,
     MAX_TEXT = 256,
+    DRAW_TEXT_CAP = MAX_TEXT + 8,
+    LAYOUT_MAX_NODES = 64,
+    LAYOUT_MAX_ATTACH = 8,
+    LAYOUT_MAX_DEPTH = 16,
+    LAYOUT_MAX_EVALS = 2048,
+    LAYOUT_MAX_TEXT_CALLS = 128,
+    LAYOUT_MAX_CACHE = 64,
+    LAYOUT_MEM_BYTES = 57344,
 };
 
 enum control {
@@ -31,8 +46,53 @@ enum control {
     CONTROL_COUNT
 };
 
+enum layout_id {
+    LY_BTN_TEXT_BASE = 32,
+    LY_TITLE = 64,
+    LY_SUBTITLE,
+    LY_SECTION,
+    LY_TRIGGER_TEXT,
+    LY_CHEVRON,
+    LY_CARD,
+    LY_STATUS_DOT,
+    LY_STATUS_TEXT,
+    LY_DEVICE_TEXT,
+    LY_HINT,
+    LY_DIVIDER,
+    LY_MENU_BOX,
+    LY_SCROLL_TRACK,
+    LY_ITEM_TITLE_BASE = 96,
+    LY_ITEM_SUB_BASE = 112,
+    LY_ANON_BASE = 1000,
+};
+
+enum text_style {
+    STYLE_125 = 0,
+    STYLE_13,
+    STYLE_135,
+    STYLE_21,
+};
+
+static const float style_sizes[] = {
+    [STYLE_125] = 12.5f,
+    [STYLE_13] = 13.0f,
+    [STYLE_135] = 13.5f,
+    [STYLE_21] = 21.0f,
+};
+
 struct control_box {
     float x, y, w, h;
+};
+
+struct depose_text_host {
+    umber *graphics;
+    float scale;
+};
+
+struct layout_builder {
+    gishur_ctx *ctx;
+    uint64_t anon_id;
+    gishur_status status;
 };
 
 struct item {
@@ -59,8 +119,10 @@ struct studio {
     struct control_box menu_box;
     umber_command commands[192];
     uint32_t count;
-    char draw_text[24][MAX_TEXT];
+    char draw_text[24][DRAW_TEXT_CAP];
     int text_used;
+    _Alignas(max_align_t) unsigned char layout_mem[LAYOUT_MEM_BYTES];
+    gishur_ctx *layout;
 };
 
 struct chrome {
@@ -68,18 +130,18 @@ struct chrome {
     uint32_t menu_bg, ok, warn;
 };
 
-#define RGB(hex) (((hex) & 255) << 16 | ((hex) & 0xff00) | ((hex) >> 16))
-#define OPAQUE(hex) (0xff000000 | RGB(hex))
+#define RGB(hex) (((hex) & 255U) << 16 | ((hex) & 0xff00U) | ((hex) >> 16))
+#define OPAQUE(hex) (0xff000000U | RGB(hex))
 
 static struct chrome chrome(bool light) {
-    return light ? (struct chrome){OPAQUE(0xf4f5f8), OPAQUE(0x172032), OPAQUE(0x4c5970), OPAQUE(0xc8d0de),
-                                   OPAQUE(0xe9edf4), OPAQUE(0xdfe6f2), OPAQUE(0x98a8c2), OPAQUE(0xd5e3f6),
-                                   OPAQUE(0x285793), OPAQUE(0x244e88), OPAQUE(0x1d4072),
-                                   OPAQUE(0xffffff), OPAQUE(0x18724a), OPAQUE(0xaa2942)} :
-                   (struct chrome){OPAQUE(0x151a24), OPAQUE(0xebf0fb), OPAQUE(0xb0bdd3), OPAQUE(0x414b61),
-                                   OPAQUE(0x222a3a), OPAQUE(0x2a3448), OPAQUE(0x5c6a86), OPAQUE(0x303f57),
-                                   OPAQUE(0x9bbff6), OPAQUE(0xa2c9ff), OPAQUE(0xb8d6ff),
-                                   OPAQUE(0x1c2331), OPAQUE(0x5ce0a0), OPAQUE(0xff6b6b)};
+    return light ? (struct chrome){OPAQUE(0xf4f5f8U), OPAQUE(0x172032U), OPAQUE(0x4c5970U), OPAQUE(0xc8d0deU),
+                                   OPAQUE(0xe9edf4U), OPAQUE(0xdfe6f2U), OPAQUE(0x98a8c2U), OPAQUE(0xd5e3f6U),
+                                   OPAQUE(0x285793U), OPAQUE(0x244e88U), OPAQUE(0x1d4072U),
+                                   OPAQUE(0xffffffU), OPAQUE(0x18724aU), OPAQUE(0xaa2942U)} :
+                   (struct chrome){OPAQUE(0x151a24U), OPAQUE(0xebf0fbU), OPAQUE(0xb0bdd3U), OPAQUE(0x414b61U),
+                                   OPAQUE(0x222a3aU), OPAQUE(0x2a3448U), OPAQUE(0x5c6a86U), OPAQUE(0x303f57U),
+                                   OPAQUE(0x9bbff6U), OPAQUE(0xa2c9ffU), OPAQUE(0xb8d6ffU),
+                                   OPAQUE(0x1c2331U), OPAQUE(0x5ce0a0U), OPAQUE(0xff6b6bU)};
 }
 
 struct studio_window_spec studio_spec(const struct studio *studio) {
@@ -98,7 +160,7 @@ struct studio_window_spec studio_spec(const struct studio *studio) {
 double studio_now(void) {
     struct timespec time;
     clock_gettime(CLOCK_MONOTONIC, &time);
-    return time.tv_sec + time.tv_nsec / 1e9;
+    return (double)time.tv_sec + (double)time.tv_nsec / 1e9;
 }
 
 bool studio_running(const struct studio *s) {
@@ -113,17 +175,20 @@ bool studio_animate(const struct studio *s, double now) {
 
 static void clamp_scroll(struct studio *s) {
     int max_scroll = s->item_count > MAX_VISIBLE ? s->item_count - MAX_VISIBLE : 0;
-    if (s->scroll < 0)
+    if (s->scroll < 0) {
         s->scroll = 0;
-    if (s->scroll > max_scroll)
+    }
+    if (s->scroll > max_scroll) {
         s->scroll = max_scroll;
+    }
 }
 
 static void reveal_selected(struct studio *s) {
-    if (s->selected < s->scroll)
+    if (s->selected < s->scroll) {
         s->scroll = s->selected;
-    else if (s->selected >= s->scroll + MAX_VISIBLE)
+    } else if (s->selected >= s->scroll + MAX_VISIBLE) {
         s->scroll = s->selected - MAX_VISIBLE + 1;
+    }
     clamp_scroll(s);
 }
 
@@ -131,10 +196,11 @@ static void emit_save(const struct studio *s) {
     struct json_object *message = json_object_new_object();
     json_object_object_add(message, "action", json_object_new_string("save"));
     const struct item *chosen = &s->items[s->selected];
-    if (chosen->is_default)
+    if (chosen->is_default) {
         json_object_object_add(message, "source", NULL);
-    else
+    } else {
         json_object_object_add(message, "source", json_object_new_string(chosen->name));
+    }
     puts(json_object_to_json_string_ext(message, JSON_C_TO_STRING_PLAIN));
     fflush(stdout);
     json_object_put(message);
@@ -152,8 +218,9 @@ static void select_item(struct studio *s, int index) {
 static void activate(struct studio *s, enum control id) {
     if (id == DROPDOWN) {
         s->open = !s->open;
-        if (s->open)
+        if (s->open) {
             reveal_selected(s);
+        }
     } else if (id >= ITEM_FIRST && id <= ITEM_LAST) {
         select_item(s, s->scroll + (int)(id - ITEM_FIRST));
     } else if (id == USE_DEFAULT) {
@@ -169,22 +236,25 @@ static void activate(struct studio *s, enum control id) {
 }
 
 static bool contains(struct control_box b, float x, float y) {
-    return b.w > 0 && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+    return b.w > 0.0f && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
 }
 
 static enum control hit(const struct studio *s, float x, float y) {
     if (s->open) {
         for (enum control id = ITEM_FIRST; id <= ITEM_LAST; id++) {
-            if (contains(s->controls[id], x, y))
+            if (contains(s->controls[id], x, y)) {
                 return id;
+            }
         }
-        if (contains(s->controls[DROPDOWN], x, y))
+        if (contains(s->controls[DROPDOWN], x, y)) {
             return DROPDOWN;
+        }
         return NO_CONTROL;
     }
     for (enum control id = DROPDOWN; id <= SAVE; id++) {
-        if (contains(s->controls[id], x, y))
+        if (contains(s->controls[id], x, y)) {
             return id;
+        }
     }
     return NO_CONTROL;
 }
@@ -198,8 +268,9 @@ bool studio_pointer(struct studio *s, float x, float y, int button) {
     if (button == 0) {
         enum control id = hit(s, x, y);
         s->hover = id;
-        if (s->pressed && s->pressed == id)
+        if (s->pressed && s->pressed == id) {
             activate(s, id);
+        }
         s->pressed = NO_CONTROL;
         return true;
     }
@@ -226,17 +297,19 @@ bool studio_pointer_leave(struct studio *s) {
 }
 
 bool studio_scroll(struct studio *s, float delta) {
-    if (delta == 0 || !s->open || s->item_count <= MAX_VISIBLE)
+    if (delta == 0.0f || !s->open || s->item_count <= MAX_VISIBLE) {
         return false;
+    }
     int prev = s->scroll;
-    s->scroll += delta > 0 ? 1 : -1;
+    s->scroll += delta > 0.0f ? 1 : -1;
     clamp_scroll(s);
     return s->scroll != prev;
 }
 
 enum studio_cursor studio_cursor(const struct studio *s) {
-    if (s->pressed || s->hover != NO_CONTROL)
+    if (s->pressed || s->hover != NO_CONTROL) {
         return STUDIO_CURSOR_POINTER;
+    }
     return STUDIO_CURSOR_DEFAULT;
 }
 
@@ -259,8 +332,9 @@ void studio_key(struct studio *s, uint32_t key, bool shift) {
         static const enum control order[] = {DROPDOWN, USE_DEFAULT, CANCEL, SAVE};
         int pos = 0;
         for (int i = 0; i < 4; i++) {
-            if (order[i] == s->focus)
+            if (order[i] == s->focus) {
                 pos = i;
+            }
         }
         s->focus = order[(pos + (shift ? 3 : 1)) % 4];
         return;
@@ -268,10 +342,12 @@ void studio_key(struct studio *s, uint32_t key, bool shift) {
     if (key == KEY_UP || key == KEY_DOWN) {
         if (s->open || s->focus == DROPDOWN || s->focus == NO_CONTROL) {
             int next = s->selected + (key == KEY_DOWN ? 1 : -1);
-            if (next < 0)
+            if (next < 0) {
                 next = 0;
-            if (next >= s->item_count)
+            }
+            if (next >= s->item_count) {
                 next = s->item_count - 1;
+            }
             s->selected = next;
             reveal_selected(s);
             s->focus = DROPDOWN;
@@ -290,54 +366,358 @@ void studio_key(struct studio *s, uint32_t key, bool shift) {
     }
 }
 
+static uint64_t text_rev(const char *text, uint32_t len) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (uint32_t i = 0; i < len; i++) {
+        hash ^= (unsigned char)text[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash ? hash : 1U;
+}
+
+static gishur_rev scale_env_rev(const umber *graphics, float scale) {
+    uint32_t bits = 0U;
+    memcpy(&bits, &scale, sizeof(bits));
+    return gishur_rev_make(((uint64_t)(graphics != NULL) << 32) | (uint64_t)bits | (UINT64_C(1) << 40));
+}
+
+static gishur_status depose_measure_text(void *user_data, gishur_id node_id, const gishur_text_spec *text,
+                                         const gishur_text_constraint *constraint,
+                                         gishur_paragraph_result *out_result) {
+    (void)node_id;
+    (void)constraint;
+    const struct depose_text_host *host = user_data;
+    if (!text || !out_result) {
+        return GISHUR_ERR_TEXT_MEASURE;
+    }
+    float size = text->style_id < (sizeof(style_sizes) / sizeof(style_sizes[0])) ? style_sizes[text->style_id] : 13.0f;
+    *out_result = (gishur_paragraph_result){0};
+    out_result->line_count = 1U;
+    if (!host || !host->graphics || host->scale <= 0.0f) {
+        out_result->width = (float)text->len * size * 0.55f;
+        out_result->height = size * 1.45f;
+        out_result->first_baseline = size * 1.10f;
+        out_result->last_baseline = out_result->first_baseline;
+        out_result->min_content_width = out_result->width;
+        out_result->max_content_width = out_result->width;
+        return GISHUR_OK;
+    }
+    umber_extent ext = umber_measure(host->graphics, text->utf8, text->len, size * host->scale, 400, 0, 0.0f, NULL, 0);
+    float measured_h = ext.line > 0.0f ? ext.line / host->scale : size * 1.45f;
+    out_result->width = ext.width / host->scale;
+    out_result->height = fmaxf(measured_h, size * 1.45f);
+    out_result->first_baseline = measured_h * 0.78f;
+    out_result->last_baseline = out_result->first_baseline;
+    out_result->min_content_width = out_result->width;
+    out_result->max_content_width = out_result->width;
+    return GISHUR_OK;
+}
+
+static bool ensure_layout(struct studio *s) {
+    if (s->layout) {
+        return true;
+    }
+    gishur_limits limits = {
+        .max_nodes = LAYOUT_MAX_NODES,
+        .max_attachments = LAYOUT_MAX_ATTACH,
+        .max_depth = LAYOUT_MAX_DEPTH,
+        .max_evals = LAYOUT_MAX_EVALS,
+        .max_text_calls = LAYOUT_MAX_TEXT_CALLS,
+        .max_cache_entries = LAYOUT_MAX_CACHE,
+    };
+    gishur_mem_desc mem = {
+        .data = s->layout_mem,
+        .size = sizeof(s->layout_mem),
+        .alignment = _Alignof(max_align_t),
+        .kind = GISHUR_STORAGE_RAW_BYTES,
+    };
+    return gishur_init(mem, &limits, &s->layout) == GISHUR_OK;
+}
+
+static gishur_node_idx push_node(struct layout_builder *b, const gishur_decl *decl) {
+    if (b->status != GISHUR_OK) {
+        return gishur_node_idx_invalid();
+    }
+    gishur_node_idx idx = gishur_node_idx_invalid();
+    b->status = gishur_node_push(b->ctx, decl, &idx);
+    return idx;
+}
+
+static gishur_id next_anon_id(struct layout_builder *b) {
+    return gishur_id_make(LY_ANON_BASE + b->anon_id++);
+}
+
+static gishur_node_idx push_box(struct layout_builder *b, gishur_id id, gishur_node_idx parent,
+                                gishur_axis axis, gishur_axis_sizing w, gishur_axis_sizing h,
+                                gishur_edges pad, float gap) {
+    gishur_decl d = gishur_decl_default(id, parent);
+    d.axis = axis;
+    d.width = w;
+    d.height = h;
+    d.padding = pad;
+    d.gap = gap;
+    return push_node(b, &d);
+}
+
+static gishur_node_idx push_spacer(struct layout_builder *b, gishur_node_idx parent,
+                                   gishur_axis_sizing w, gishur_axis_sizing h) {
+    return push_box(b, next_anon_id(b), parent, GISHUR_AXIS_HORIZONTAL, w, h, gishur_edges_all(0.0f), 0.0f);
+}
+
+static void push_text(struct layout_builder *b, gishur_id id, gishur_node_idx parent,
+                      const char *text, enum text_style style, gishur_axis_sizing w, gishur_axis_sizing h) {
+    uint32_t len = (uint32_t)strlen(text);
+    gishur_decl d = gishur_decl_default(id, parent);
+    d.rev = gishur_rev_make(text_rev(text, len));
+    d.width = w;
+    d.height = h;
+    d.flags = GISHUR_DECL_HAS_TEXT;
+    d.text.utf8 = text;
+    d.text.len = len;
+    d.text.style_id = (uint32_t)style;
+    (void)push_node(b, &d);
+}
+
+static void push_button_node(struct layout_builder *b, gishur_node_idx parent, enum control id,
+                             const char *text, float w, float h) {
+    gishur_decl btn = gishur_decl_default(gishur_id_make((uint64_t)id), parent);
+    btn.axis = GISHUR_AXIS_HORIZONTAL;
+    btn.width = gishur_size_fixed(w);
+    btn.height = gishur_size_fixed(h);
+    btn.main_align = GISHUR_ALIGN_CENTER;
+    btn.cross_align = GISHUR_ALIGN_CENTER;
+    btn.padding = gishur_edges_xy(4.0f, 0.0f);
+    gishur_node_idx bi = push_node(b, &btn);
+    push_text(b, gishur_id_make((uint64_t)(LY_BTN_TEXT_BASE + (int)id)), bi, text, STYLE_13,
+              gishur_size_fit(0.0f, 0.0f), gishur_size_fit(0.0f, 0.0f));
+}
+
+static void build_popover_layout(struct layout_builder *b, gishur_node_idx root, gishur_node_idx trigger,
+                                 const struct studio *s) {
+    int visible = s->item_count < MAX_VISIBLE ? s->item_count : MAX_VISIBLE;
+    bool scrollable = s->item_count > MAX_VISIBLE;
+
+    gishur_attach pop = {
+        .kind = GISHUR_ATTACH_POPOVER,
+        .flags = 0U,
+        .topology = gishur_topology_empty(),
+        .data.popover = {
+            .offset_x = 0.0f,
+            .offset_y = 4.0f,
+            .element_point = GISHUR_ANCHOR_LEFT_TOP,
+            .target_point = GISHUR_ANCHOR_LEFT_BOTTOM,
+        },
+    };
+    pop.topology.anchor_target = trigger;
+    gishur_attach_idx ai = gishur_attach_idx_invalid();
+    if (b->status == GISHUR_OK) {
+        b->status = gishur_attach_push(b->ctx, &pop, &ai);
+    }
+
+    gishur_decl menu = gishur_decl_default(gishur_id_make(LY_MENU_BOX), root);
+    menu.algo = GISHUR_ALGO_POPOVER;
+    menu.axis = GISHUR_AXIS_HORIZONTAL;
+    menu.width = gishur_size_fixed(492.0f);
+    menu.height = gishur_size_fit(0.0f, 0.0f);
+    menu.padding = gishur_edges_all(4.0f);
+    menu.attach = ai;
+    gishur_node_idx mi = push_node(b, &menu);
+
+    gishur_node_idx col = push_box(b, next_anon_id(b), mi, GISHUR_AXIS_VERTICAL,
+                                   gishur_size_grow(0.0f, 0.0f), gishur_size_fit(0.0f, 0.0f),
+                                   gishur_edges_all(0.0f), 0.0f);
+    for (int i = 0; i < visible; i++) {
+        gishur_node_idx row = push_box(b, gishur_id_make((uint64_t)(ITEM_FIRST + i)), col, GISHUR_AXIS_VERTICAL,
+                                       gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(38.0f),
+                                       gishur_edges_make(14.0f, 4.0f, 3.0f, 0.0f), 0.0f);
+        (void)push_box(b, gishur_id_make((uint64_t)(LY_ITEM_TITLE_BASE + i)), row, GISHUR_AXIS_HORIZONTAL,
+                       gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(17.0f), gishur_edges_all(0.0f), 0.0f);
+        (void)push_box(b, gishur_id_make((uint64_t)(LY_ITEM_SUB_BASE + i)), row, GISHUR_AXIS_HORIZONTAL,
+                       gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(10.5f * 1.45f), gishur_edges_all(0.0f), 0.0f);
+    }
+
+    if (scrollable) {
+        gishur_node_idx slot = push_box(b, next_anon_id(b), mi, GISHUR_AXIS_VERTICAL,
+                                        gishur_size_fixed(10.0f), gishur_size_grow(0.0f, 0.0f),
+                                        gishur_edges_make(5.0f, 1.0f, 2.0f, 2.0f), 0.0f);
+        (void)push_box(b, gishur_id_make(LY_SCROLL_TRACK), slot, GISHUR_AXIS_VERTICAL,
+                       gishur_size_grow(0.0f, 0.0f), gishur_size_grow(0.0f, 0.0f),
+                       gishur_edges_all(0.0f), 0.0f);
+    }
+}
+
+static gishur_status solve_picker_layout(struct studio *s, umber *graphics, float scale, gishur_frame *out_frame) {
+    if (!ensure_layout(s)) {
+        return GISHUR_ERR_NO_CAPACITY;
+    }
+    struct depose_text_host host = {.graphics = graphics, .scale = scale};
+    gishur_solve_config cfg = {
+        .viewport_width = (float)PICKER_WIDTH,
+        .viewport_height = (float)PICKER_HEIGHT,
+        .env_rev = scale_env_rev(graphics, scale),
+        .mode_flags = GISHUR_MODE_CORE | GISHUR_MODE_POPOVER,
+        .text_host = {.measure = depose_measure_text, .user_data = &host},
+    };
+    gishur_status st = gishur_frame_begin(s->layout, &cfg);
+    if (st != GISHUR_OK) {
+        return st;
+    }
+
+    struct layout_builder b = {.ctx = s->layout, .anon_id = 0U, .status = GISHUR_OK};
+    gishur_node_idx root = push_box(&b, next_anon_id(&b), gishur_node_idx_invalid(), GISHUR_AXIS_VERTICAL,
+                                    gishur_size_fixed((float)PICKER_WIDTH), gishur_size_fixed((float)PICKER_HEIGHT),
+                                    gishur_edges_make(24.0f, 24.0f, 20.0f, 18.0f), 0.0f);
+
+    push_text(&b, gishur_id_make(LY_TITLE), root, "Dictation microphone", STYLE_21,
+              gishur_size_fit(0.0f, 0.0f), gishur_size_fixed(32.0f));
+    push_text(&b, gishur_id_make(LY_SUBTITLE), root, "Applies to the next recording", STYLE_125,
+              gishur_size_fit(0.0f, 0.0f), gishur_size_fixed(32.0f));
+    push_text(&b, gishur_id_make(LY_SECTION), root, "Input source", STYLE_13,
+              gishur_size_fit(0.0f, 0.0f), gishur_size_fixed(24.0f));
+
+    gishur_decl trig = gishur_decl_default(gishur_id_make(DROPDOWN), root);
+    trig.axis = GISHUR_AXIS_HORIZONTAL;
+    trig.width = gishur_size_grow(0.0f, 0.0f);
+    trig.height = gishur_size_fixed(38.0f);
+    trig.cross_align = GISHUR_ALIGN_CENTER;
+    trig.padding = gishur_edges_make(12.0f, 6.0f, 0.0f, 0.0f);
+    trig.gap = 6.0f;
+    gishur_node_idx trigger = push_node(&b, &trig);
+    (void)push_box(&b, gishur_id_make(LY_TRIGGER_TEXT), trigger, GISHUR_AXIS_HORIZONTAL,
+                   gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(13.5f * 1.45f), gishur_edges_all(0.0f), 0.0f);
+    push_text(&b, gishur_id_make(LY_CHEVRON), trigger, s->open ? "^" : "v", STYLE_135,
+              gishur_size_fixed(18.0f), gishur_size_fixed(13.5f * 1.45f));
+
+    (void)push_spacer(&b, root, gishur_size_fixed(1.0f), gishur_size_fixed(12.0f));
+    gishur_node_idx card = push_box(&b, gishur_id_make(LY_CARD), root, GISHUR_AXIS_VERTICAL,
+                                    gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(60.0f),
+                                    gishur_edges_make(14.0f, 10.0f, 10.0f, 10.0f), 6.0f);
+    gishur_node_idx srow = push_box(&b, next_anon_id(&b), card, GISHUR_AXIS_HORIZONTAL,
+                                    gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(18.0f),
+                                    gishur_edges_all(0.0f), 8.0f);
+    gishur_node_idx dslot = push_box(&b, next_anon_id(&b), srow, GISHUR_AXIS_VERTICAL,
+                                     gishur_size_fixed(8.0f), gishur_size_fixed(14.0f),
+                                     gishur_edges_make(0.0f, 0.0f, 6.0f, 0.0f), 0.0f);
+    (void)push_box(&b, gishur_id_make(LY_STATUS_DOT), dslot, GISHUR_AXIS_HORIZONTAL,
+                   gishur_size_fixed(8.0f), gishur_size_fixed(8.0f), gishur_edges_all(0.0f), 0.0f);
+    (void)push_box(&b, gishur_id_make(LY_STATUS_TEXT), srow, GISHUR_AXIS_HORIZONTAL,
+                   gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(12.5f * 1.45f), gishur_edges_all(0.0f), 0.0f);
+    (void)push_box(&b, gishur_id_make(LY_DEVICE_TEXT), card, GISHUR_AXIS_HORIZONTAL,
+                   gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(11.5f * 1.45f), gishur_edges_all(0.0f), 0.0f);
+
+    (void)push_spacer(&b, root, gishur_size_fixed(1.0f), gishur_size_fixed(14.0f));
+    (void)push_box(&b, gishur_id_make(LY_HINT), root, GISHUR_AXIS_HORIZONTAL,
+                   gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(11.5f * 1.45f), gishur_edges_all(0.0f), 0.0f);
+    (void)push_spacer(&b, root, gishur_size_fixed(1.0f), gishur_size_grow(0.0f, 0.0f));
+    (void)push_box(&b, gishur_id_make(LY_DIVIDER), root, GISHUR_AXIS_HORIZONTAL,
+                   gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(1.0f), gishur_edges_all(0.0f), 0.0f);
+    (void)push_spacer(&b, root, gishur_size_fixed(1.0f), gishur_size_fixed(11.0f));
+
+    gishur_node_idx footer = push_box(&b, next_anon_id(&b), root, GISHUR_AXIS_HORIZONTAL,
+                                      gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(30.0f),
+                                      gishur_edges_all(0.0f), 0.0f);
+    push_button_node(&b, footer, USE_DEFAULT, "Use default", 112.0f, 30.0f);
+    (void)push_spacer(&b, footer, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(1.0f));
+    gishur_node_idx actions = push_box(&b, next_anon_id(&b), footer, GISHUR_AXIS_HORIZONTAL,
+                                       gishur_size_fit(0.0f, 0.0f), gishur_size_fixed(30.0f),
+                                       gishur_edges_all(0.0f), 10.0f);
+    push_button_node(&b, actions, CANCEL, "Cancel", 82.0f, 30.0f);
+    push_button_node(&b, actions, SAVE, "Save", 82.0f, 30.0f);
+
+    if (s->open) {
+        build_popover_layout(&b, root, trigger, s);
+    }
+
+    if (b.status != GISHUR_OK) {
+        gishur_frame_abort(s->layout);
+        return b.status;
+    }
+    return gishur_frame_commit(s->layout, out_frame);
+}
+
+static bool find_box(const gishur_frame *layout, uint64_t id, struct control_box *out) {
+    gishur_box box;
+    if (!gishur_frame_find_box(layout, gishur_id_make(id), NULL, &box)) {
+        return false;
+    }
+    *out = (struct control_box){box.x, box.y, box.width, box.height};
+    return true;
+}
+
+static void publish_controls(struct studio *s, const gishur_frame *layout) {
+    struct control_box next[CONTROL_COUNT] = {0};
+    for (enum control id = DROPDOWN; id < CONTROL_COUNT; id++) {
+        (void)find_box(layout, (uint64_t)id, &next[id]);
+    }
+    struct control_box menu = {0};
+    (void)find_box(layout, LY_MENU_BOX, &menu);
+    memcpy(s->controls, next, sizeof(s->controls));
+    s->menu_box = menu;
+}
+
 static umber_command *rect(struct studio *s, umber_kind kind, float x, float y, float w, float h,
                            float r, uint32_t color) {
     umber_command *c = &s->commands[s->count++];
-    *c = (umber_command){.kind = kind, .x = x, .y = y, .w = w, .h = h, .colour = color,
+    *c = (umber_command){.kind = (uint16_t)kind, .x = x, .y = y, .w = w, .h = h, .colour = color,
                          .radii = {r, r, r, r}};
     return c;
 }
 
 static void outline(struct studio *s, struct control_box b, float radius, uint32_t color) {
-    rect(s, UMBER_BORDER, b.x, b.y, b.w, b.h, radius, color)->p[0] = 1;
+    rect(s, UMBER_BORDER, b.x, b.y, b.w, b.h, radius, color)->p[0] = 1.0f;
 }
 
 static const char *fit_text(struct studio *s, umber *g, float scale, float size, float max_w, const char *text) {
-    if (!g || scale <= 0 || s->text_used >= 24)
+    if (!g || scale <= 0.0f || s->text_used >= 24) {
         return text;
-    char *dst = s->draw_text[s->text_used++];
-    snprintf(dst, MAX_TEXT, "%s", text);
-    size_t len = strlen(dst);
-    float limit = fmaxf(10.f, max_w - 2.f);
-    umber_extent ext = umber_measure(g, dst, (uint32_t)len, size * scale, 400, 0, 0, NULL, 0);
-    if (ext.width / scale <= limit)
-        return dst;
-    while (len > 0) {
-        len--;
-        while (len > 0 && ((unsigned char)dst[len] & 0xc0) == 0x80)
-            len--;
-        if (len + 4 >= MAX_TEXT)
-            continue;
-        memcpy(dst + len, "...", 4);
-        ext = umber_measure(g, dst, (uint32_t)(len + 3), size * scale, 400, 0, 0, NULL, 0);
-        if (ext.width / scale <= limit)
-            return dst;
     }
-    snprintf(dst, MAX_TEXT, "...");
+    char clean[DRAW_TEXT_CAP];
+    size_t len = 0;
+    for (; text[len] != '\0' && len < sizeof(clean) - 1; len++) {
+        char ch = text[len];
+        clean[len] = (ch == '\r' || ch == '\n') ? ' ' : ch;
+    }
+    clean[len] = '\0';
+
+    char *dst = s->draw_text[s->text_used++];
+    float limit = fmaxf(10.0f, max_w - 2.0f);
+    if (umber_ellipsize(g, clean, (uint32_t)len, size * scale, 400, 0, limit * scale,
+                        UMBER_ELLIPSIZE_END, dst, sizeof(s->draw_text[0]), NULL)) {
+        return dst;
+    }
+    memcpy(dst, clean, len + 1);
     return dst;
 }
 
 static void label(struct studio *s, const char *text, float x, float y, float w, float size, uint32_t color) {
-    umber_command *c = rect(s, UMBER_TEXT, x, y, w, size * 1.45f, 0, color);
+    umber_command *c = rect(s, UMBER_TEXT, x, y, w, size * 1.45f, 0.0f, color);
     c->text = text;
-    c->length = strlen(text);
+    c->length = (uint32_t)strlen(text);
     c->p[0] = size;
-    c->p[1] = 400;
+    c->p[1] = 400.0f;
 }
 
-static void button(struct studio *s, umber *g, float scale, struct chrome c, enum control id, const char *text,
-                   struct control_box b, bool primary) {
-    s->controls[id] = b;
+static void label_node(struct studio *s, const gishur_frame *layout, uint64_t id,
+                       const char *text, float min_w, float size, uint32_t color) {
+    gishur_node_idx idx = gishur_node_idx_invalid();
+    gishur_box box;
+    if (!gishur_frame_find_box(layout, gishur_id_make(id), &idx, &box)) {
+        return;
+    }
+    gishur_paragraph_result para;
+    float width = fmaxf(box.width + 2.0f, min_w);
+    if (gishur_frame_find_paragraph(layout, idx, &para)) {
+        width = fmaxf(width, para.width + 2.0f);
+    }
+    label(s, text, box.x, box.y, width, size, color);
+}
+
+static void button(struct studio *s, const gishur_frame *layout, struct chrome c, enum control id,
+                   const char *text, bool primary) {
+    struct control_box b = s->controls[id];
+    if (b.w <= 0.0f) {
+        return;
+    }
     bool hovered = !s->open && s->hover == id && (!s->pressed || s->pressed == id);
     bool down = !s->open && s->pressed == id && s->hover == id;
     uint32_t fill = primary ? (hovered || down ? c.tint_hover : c.tint) :
@@ -345,17 +725,109 @@ static void button(struct studio *s, umber *g, float scale, struct chrome c, enu
     uint32_t border = s->focus == id ? c.focus :
                       primary || down ? c.tint :
                       hovered ? c.hover_border : c.border;
-    rect(s, UMBER_FILL, b.x, b.y, b.w, b.h, 5, fill);
-    outline(s, b, 5, border);
-    float inset = 8, width = b.w - 12;
-    if (g && scale > 0) {
-        umber_extent ext = umber_measure(g, text, (uint32_t)strlen(text), 13 * scale, 400, 0, 0, NULL, 0);
-        float tw = ext.width / scale;
-        inset = fmaxf(4, (b.w - tw) / 2);
-        width = fmaxf(b.w - inset - 2, tw + 2);
+    rect(s, UMBER_FILL, b.x, b.y, b.w, b.h, 5.0f, fill);
+    outline(s, b, 5.0f, border);
+
+    struct control_box tb = {0};
+    float tx = b.x + 8.0f;
+    float ty = b.y + (b.h - 13.0f * 1.45f) * 0.5f;
+    float tw = b.w - 12.0f;
+    if (find_box(layout, (uint64_t)(LY_BTN_TEXT_BASE + (int)id), &tb)) {
+        tx = fmaxf(b.x + 4.0f, tb.x);
+        ty = tb.y;
+        tw = fmaxf(b.x + b.w - 2.0f - tx, tb.w + 2.0f);
     }
-    label(s, text, b.x + inset, b.y + (b.h - 13 * 1.45f) / 2, width, 13,
-          primary ? (s->light ? OPAQUE(0xffffff) : OPAQUE(0x172032)) : c.ink);
+    label(s, text, tx, ty, tw, 13.0f,
+          primary ? (s->light ? OPAQUE(0xffffffU) : OPAQUE(0x172032U)) : c.ink);
+}
+
+static void draw_menu_popover(struct studio *s, const gishur_frame *layout, umber *graphics,
+                              float scale, struct chrome c) {
+    if (!s->open || s->menu_box.w <= 0.0f) {
+        return;
+    }
+    struct control_box menu = s->menu_box;
+    umber_command *shadow = rect(s, UMBER_SHADOW, menu.x, menu.y + 4.0f, menu.w, menu.h, 7.0f,
+                                 s->light ? 0x26000000U : 0x55000000U);
+    shadow->p[0] = 10.0f;
+    rect(s, UMBER_FILL, menu.x, menu.y, menu.w, menu.h, 7.0f, c.menu_bg);
+    outline(s, menu, 7.0f, c.hover_border);
+
+    int visible = s->item_count < MAX_VISIBLE ? s->item_count : MAX_VISIBLE;
+    for (int i = 0; i < visible; i++) {
+        int idx = s->scroll + i;
+        const struct item *it = &s->items[idx];
+        enum control cid = (enum control)(ITEM_FIRST + i);
+        struct control_box rb = s->controls[cid];
+        if (rb.w <= 0.0f) {
+            continue;
+        }
+        bool is_sel = idx == s->selected;
+        bool is_hov = s->hover == cid;
+        if (is_sel || is_hov) {
+            rect(s, UMBER_FILL, rb.x, rb.y, rb.w, rb.h, 5.0f, is_sel ? c.selected : c.hover);
+        }
+        if (is_sel) {
+            rect(s, UMBER_FILL, rb.x + 4.0f, rb.y + 8.0f, 3.0f, rb.h - 16.0f, 1.5f, c.tint);
+        }
+        struct control_box t1b = {0};
+        struct control_box t2b = {0};
+        if (find_box(layout, (uint64_t)(LY_ITEM_TITLE_BASE + i), &t1b)) {
+            const char *t1 = fit_text(s, graphics, scale, 12.5f, t1b.w - 6.0f, it->title);
+            label(s, t1, t1b.x, t1b.y, t1b.w, 12.5f, c.ink);
+        }
+        if (find_box(layout, (uint64_t)(LY_ITEM_SUB_BASE + i), &t2b)) {
+            const char *t2 = fit_text(s, graphics, scale, 10.5f, t2b.w - 6.0f, it->subtitle);
+            label(s, t2, t2b.x, t2b.y, t2b.w, 10.5f, it->available ? c.quiet : c.warn);
+        }
+    }
+
+    struct control_box track = {0};
+    if (s->item_count > MAX_VISIBLE && find_box(layout, LY_SCROLL_TRACK, &track)) {
+        float thumb_h = fmaxf(20.0f, track.h * ((float)MAX_VISIBLE / (float)s->item_count));
+        float max_scroll = (float)(s->item_count - MAX_VISIBLE);
+        float thumb_y = track.y + (track.h - thumb_h) * ((float)s->scroll / max_scroll);
+        rect(s, UMBER_FILL, track.x, thumb_y, track.w, thumb_h, 2.0f, c.hover_border);
+    }
+}
+
+static void draw_status_card(struct studio *s, const gishur_frame *layout, umber *graphics,
+                             float scale, struct chrome c, const struct item *cur) {
+    struct control_box card = {0};
+    if (find_box(layout, LY_CARD, &card)) {
+        rect(s, UMBER_FILL, card.x, card.y, card.w, card.h, 6.0f, c.button);
+        outline(s, card, 6.0f, c.border);
+    }
+    struct control_box dot = {0};
+    if (find_box(layout, LY_STATUS_DOT, &dot)) {
+        rect(s, UMBER_FILL, dot.x, dot.y, dot.w, dot.h, 4.0f, cur->available ? c.ok : c.warn);
+    }
+
+    char status_buf[MAX_TEXT];
+    if (cur->is_default) {
+        snprintf(status_buf, sizeof(status_buf), "%s", cur->subtitle);
+    } else if (cur->available) {
+        snprintf(status_buf, sizeof(status_buf), "Ready · %s", cur->title);
+    } else {
+        snprintf(status_buf, sizeof(status_buf), "Unavailable · device not connected");
+    }
+    struct control_box sbox = {0};
+    if (find_box(layout, LY_STATUS_TEXT, &sbox)) {
+        const char *status_line = fit_text(s, graphics, scale, 12.5f, sbox.w - 4.0f, status_buf);
+        label(s, status_line, sbox.x, sbox.y, sbox.w, 12.5f, c.ink);
+    }
+
+    char device_buf[MAX_TEXT];
+    if (cur->is_default) {
+        snprintf(device_buf, sizeof(device_buf), "Device: @DEFAULT_SOURCE@");
+    } else {
+        snprintf(device_buf, sizeof(device_buf), "Device: %s", cur->name);
+    }
+    struct control_box dbox = {0};
+    if (find_box(layout, LY_DEVICE_TEXT, &dbox)) {
+        const char *device_line = fit_text(s, graphics, scale, 11.5f, dbox.w - 4.0f, device_buf);
+        label(s, device_line, dbox.x, dbox.y, dbox.w, 11.5f, c.quiet);
+    }
 }
 
 umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, float display_scale, double now) {
@@ -363,103 +835,59 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, float 
     (void)now;
     s->count = 0;
     s->text_used = 0;
-    memset(s->controls, 0, sizeof(s->controls));
-    s->menu_box = (struct control_box){0};
 
-    float scale = fminf(w / (float)PICKER_WIDTH, h / (float)PICKER_HEIGHT);
-    float ox = (w - PICKER_WIDTH * scale) / 2, oy = (h - PICKER_HEIGHT * scale) / 2;
+    float scale = fminf((float)w / (float)PICKER_WIDTH, (float)h / (float)PICKER_HEIGHT);
+    float ox = ((float)w - (float)PICKER_WIDTH * scale) * 0.5f;
+    float oy = ((float)h - (float)PICKER_HEIGHT * scale) * 0.5f;
     struct chrome c = chrome(s->light);
     const struct item *cur = &s->items[s->selected];
 
-    label(s, "Dictation microphone", 24, 20, 380, 21, c.ink);
-    label(s, "Applies to the next recording", 24, 52, 492, 12.5f, c.quiet);
+    gishur_frame layout = {0};
+    if (solve_picker_layout(s, graphics, scale, &layout) == GISHUR_OK) {
+        publish_controls(s, &layout);
+    } else if (s->layout) {
+        layout = gishur_committed_frame(s->layout);
+    }
+    if (layout.node_count == 0U) {
+        return (umber_frame){.clear = c.background};
+    }
 
-    label(s, "Input source", 24, 84, 200, 13, c.quiet);
-    struct control_box trigger = {24, 108, 492, 38};
-    s->controls[DROPDOWN] = trigger;
+    label_node(s, &layout, LY_TITLE, "Dictation microphone", 380.0f, 21.0f, c.ink);
+    label_node(s, &layout, LY_SUBTITLE, "Applies to the next recording", 492.0f, 12.5f, c.quiet);
+    label_node(s, &layout, LY_SECTION, "Input source", 200.0f, 13.0f, c.quiet);
+
+    struct control_box trigger = s->controls[DROPDOWN];
     bool trig_hover = s->hover == DROPDOWN && (!s->pressed || s->pressed == DROPDOWN);
     uint32_t trig_fill = s->open ? c.selected : trig_hover ? c.hover : c.button;
     uint32_t trig_border = s->open ? c.tint :
                            s->focus == DROPDOWN ? c.focus :
                            trig_hover ? c.hover_border : c.border;
-    rect(s, UMBER_FILL, trigger.x, trigger.y, trigger.w, trigger.h, 6, trig_fill);
-    outline(s, trigger, 6, trig_border);
+    rect(s, UMBER_FILL, trigger.x, trigger.y, trigger.w, trigger.h, 6.0f, trig_fill);
+    outline(s, trigger, 6.0f, trig_border);
 
-    const char *trigger_text = fit_text(s, graphics, scale, 13.5f, trigger.w - 46, cur->title);
-    label(s, trigger_text, trigger.x + 12, trigger.y + (trigger.h - 13.5f * 1.45f) / 2, trigger.w - 42, 13.5f, c.ink);
-    label(s, s->open ? "^" : "v", trigger.x + trigger.w - 24, trigger.y + (trigger.h - 13.5f * 1.45f) / 2, 18, 13.5f,
-          c.quiet);
-
-    struct control_box card = {24, 158, 492, 60};
-    rect(s, UMBER_FILL, card.x, card.y, card.w, card.h, 6, c.button);
-    outline(s, card, 6, c.border);
-    rect(s, UMBER_FILL, card.x + 14, card.y + 16, 8, 8, 4, cur->available ? c.ok : c.warn);
-
-    char status_buf[MAX_TEXT];
-    if (cur->is_default)
-        snprintf(status_buf, sizeof(status_buf), "%s", cur->subtitle);
-    else if (cur->available)
-        snprintf(status_buf, sizeof(status_buf), "Ready · %s", cur->title);
-    else
-        snprintf(status_buf, sizeof(status_buf), "Unavailable · device not connected");
-    const char *status_line = fit_text(s, graphics, scale, 12.5f, card.w - 44, status_buf);
-    label(s, status_line, card.x + 30, card.y + 10, card.w - 40, 12.5f, c.ink);
-
-    char device_buf[MAX_TEXT];
-    if (cur->is_default)
-        snprintf(device_buf, sizeof(device_buf), "Device: @DEFAULT_SOURCE@");
-    else
-        snprintf(device_buf, sizeof(device_buf), "Device: %s", cur->name);
-    const char *device_line = fit_text(s, graphics, scale, 11.5f, card.w - 28, device_buf);
-    label(s, device_line, card.x + 14, card.y + 34, card.w - 24, 11.5f, c.quiet);
-
-    const char *hint = fit_text(s, graphics, scale, 11.5f, 492, s->config_hint);
-    label(s, hint, 24, 232, 492, 11.5f, c.quiet);
-
-    rect(s, UMBER_FILL, 24, 314, 492, 1, 0, c.border);
-    button(s, graphics, scale, c, USE_DEFAULT, "Use default", (struct control_box){24, 326, 112, 30}, false);
-    button(s, graphics, scale, c, CANCEL, "Cancel", (struct control_box){342, 326, 82, 30}, false);
-    button(s, graphics, scale, c, SAVE, "Save", (struct control_box){434, 326, 82, 30}, true);
-
-    if (s->open) {
-        int visible = s->item_count < MAX_VISIBLE ? s->item_count : MAX_VISIBLE;
-        float row_h = 38.f;
-        float menu_h = visible * row_h + 8.f;
-        struct control_box menu = {24, 150, 492, menu_h};
-        s->menu_box = menu;
-        umber_command *shadow = rect(s, UMBER_SHADOW, menu.x, menu.y + 4, menu.w, menu.h, 7,
-                                     s->light ? 0x26000000 : 0x55000000);
-        shadow->p[0] = 10.f;
-        rect(s, UMBER_FILL, menu.x, menu.y, menu.w, menu.h, 7, c.menu_bg);
-        outline(s, menu, 7, c.hover_border);
-
-        bool scrollable = s->item_count > MAX_VISIBLE;
-        float row_w = menu.w - (scrollable ? 18.f : 8.f);
-        for (int i = 0; i < visible; i++) {
-            int idx = s->scroll + i;
-            const struct item *it = &s->items[idx];
-            enum control cid = ITEM_FIRST + i;
-            struct control_box rb = {menu.x + 4, menu.y + 4 + i * row_h, row_w, row_h};
-            s->controls[cid] = rb;
-            bool is_sel = idx == s->selected;
-            bool is_hov = s->hover == cid;
-            if (is_sel || is_hov)
-                rect(s, UMBER_FILL, rb.x, rb.y, rb.w, rb.h, 5, is_sel ? c.selected : c.hover);
-            if (is_sel)
-                rect(s, UMBER_FILL, rb.x + 4, rb.y + 8, 3, rb.h - 16, 1.5f, c.tint);
-            const char *t1 = fit_text(s, graphics, scale, 12.5f, rb.w - 24, it->title);
-            const char *t2 = fit_text(s, graphics, scale, 10.5f, rb.w - 24, it->subtitle);
-            label(s, t1, rb.x + 14, rb.y + 3, rb.w - 18, 12.5f, c.ink);
-            label(s, t2, rb.x + 14, rb.y + 20, rb.w - 18, 10.5f, it->available ? c.quiet : c.warn);
-        }
-        if (scrollable) {
-            float track_h = menu.h - 12.f;
-            float thumb_h = fmaxf(20.f, track_h * ((float)MAX_VISIBLE / (float)s->item_count));
-            float max_scroll = (float)(s->item_count - MAX_VISIBLE);
-            float thumb_y = menu.y + 6.f + (track_h - thumb_h) * ((float)s->scroll / max_scroll);
-            rect(s, UMBER_FILL, menu.x + menu.w - 9, thumb_y, 4, thumb_h, 2, c.hover_border);
-        }
+    struct control_box tbox = {0};
+    if (find_box(&layout, LY_TRIGGER_TEXT, &tbox)) {
+        const char *trigger_text = fit_text(s, graphics, scale, 13.5f, tbox.w - 4.0f, cur->title);
+        label(s, trigger_text, tbox.x, tbox.y, tbox.w, 13.5f, c.ink);
     }
+    label_node(s, &layout, LY_CHEVRON, s->open ? "^" : "v", 18.0f, 13.5f, c.quiet);
+
+    draw_status_card(s, &layout, graphics, scale, c, cur);
+
+    struct control_box hbox = {0};
+    if (find_box(&layout, LY_HINT, &hbox)) {
+        const char *hint = fit_text(s, graphics, scale, 11.5f, hbox.w, s->config_hint);
+        label(s, hint, hbox.x, hbox.y, hbox.w, 11.5f, c.quiet);
+    }
+
+    struct control_box div = {0};
+    if (find_box(&layout, LY_DIVIDER, &div)) {
+        rect(s, UMBER_FILL, div.x, div.y, div.w, div.h, 0.0f, c.border);
+    }
+    button(s, &layout, c, USE_DEFAULT, "Use default", false);
+    button(s, &layout, c, CANCEL, "Cancel", false);
+    button(s, &layout, c, SAVE, "Save", true);
+    draw_menu_popover(s, &layout, graphics, scale, c);
 
     for (uint32_t i = 0; i < s->count; i++) {
         umber_command *cmd = &s->commands[i];
@@ -467,10 +895,12 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, float 
         cmd->y = cmd->y * scale + oy;
         cmd->w *= scale;
         cmd->h *= scale;
-        for (int corner = 0; corner < 4; corner++)
+        for (int corner = 0; corner < 4; corner++) {
             cmd->radii[corner] *= scale;
-        if (cmd->kind == UMBER_TEXT || cmd->kind == UMBER_SHADOW || cmd->kind == UMBER_BORDER)
+        }
+        if (cmd->kind == UMBER_TEXT || cmd->kind == UMBER_SHADOW || cmd->kind == UMBER_BORDER) {
             cmd->p[0] *= scale;
+        }
     }
     return (umber_frame){.commands = s->commands, .count = s->count, .clear = c.background};
 }
@@ -497,24 +927,27 @@ umber *studio_graphics(umber_backend *backend, char *why, size_t capacity) {
         snprintf(why, capacity, "Cannot find a font for microphone picker");
         return NULL;
     }
-    umber_face face = {.path = path, .index = index, .weight = 400};
+    umber_face face = {.path = path, .index = (int)index, .weight = 400};
     return umber_open(backend, &face, 1, why, capacity);
 }
 
 static bool write_ppm(const char *path, umber_target *target, int width, int height) {
     size_t size = (size_t)width * (size_t)height * 4;
     uint8_t *rgba = malloc(size);
-    if (!rgba)
+    if (!rgba) {
         return false;
+    }
     bool result = false;
     if (umber_target_read(target, rgba, size)) {
         FILE *file = fopen(path, "wb");
         if (file) {
             result = fprintf(file, "P6\n%d %d\n255\n", width, height) > 0;
-            for (size_t i = 0; i < size && result; i += 4)
+            for (size_t i = 0; i < size && result; i += 4) {
                 result = fwrite(rgba + i, 1, 3, file) == 3;
-            if (fclose(file) != 0)
+            }
+            if (fclose(file) != 0) {
                 result = false;
+            }
         }
     }
     free(rgba);
@@ -529,7 +962,7 @@ static int offscreen(struct studio *s, const char *path, int width, int height, 
     umber *graphics = backend ? studio_graphics(backend, why, sizeof(why)) : NULL;
     umber_target *target = graphics ? umber_offscreen_target(backend, width, height, why, sizeof(why)) : NULL;
     if (target) {
-        umber_frame frame = studio_frame(s, graphics, width, height, display_scale, 0);
+        umber_frame frame = studio_frame(s, graphics, width, height, display_scale, 0.0);
         umber_record record;
         umber_target_capture(target);
         bool drawn = umber_draw(graphics, target, &frame, &record) && umber_finish(graphics, &record);
@@ -538,9 +971,10 @@ static int offscreen(struct studio *s, const char *path, int width, int height, 
         target = NULL;
         uint32_t errors = 0, warnings = 0;
         umber_vulkan_validation(backend, &errors, &warnings);
-        if (drawn)
+        if (drawn) {
             fprintf(stderr, "Vulkan errors=%u warnings=%u texts_past_box=%u\n",
                     errors, warnings, record.texts_past_box);
+        }
         result = !written || errors || (drawn && record.texts_past_box);
     } else {
         fprintf(stderr, "Microphone picker: %s\n", why);
@@ -553,8 +987,9 @@ static int offscreen(struct studio *s, const char *path, int width, int height, 
 
 static struct json_object *member(struct json_object *object, const char *name) {
     struct json_object *value = NULL;
-    if (object)
+    if (object) {
         json_object_object_get_ex(object, name, &value);
+    }
     return value;
 }
 
@@ -567,10 +1002,11 @@ static void populate(struct studio *s, struct json_object *options) {
     const char *configured = jstr(options, "configured", NULL);
     const char *def_name = jstr(options, "default_source", NULL);
     const char *config_path = jstr(options, "config_path", NULL);
-    if (config_path && *config_path)
+    if (config_path && *config_path) {
         snprintf(s->config_hint, sizeof(s->config_hint), "Config: %s", config_path);
-    else
+    } else {
         snprintf(s->config_hint, sizeof(s->config_hint), "Saves to config.toml");
+    }
 
     const char *def_desc = NULL;
     struct json_object *sources = member(options, "sources");
@@ -590,10 +1026,11 @@ static void populate(struct studio *s, struct json_object *options) {
     first->is_default = true;
     first->available = true;
     snprintf(first->title, sizeof(first->title), "System default");
-    if (def_desc && *def_desc)
+    if (def_desc && *def_desc) {
         snprintf(first->subtitle, sizeof(first->subtitle), "Follows system default · %s", def_desc);
-    else
+    } else {
         snprintf(first->subtitle, sizeof(first->subtitle), "Follows the current system default input");
+    }
 
     bool found_configured = configured == NULL;
     if (json_object_is_type(sources, json_type_array)) {
@@ -601,8 +1038,9 @@ static void populate(struct studio *s, struct json_object *options) {
         for (size_t i = 0; i < n && s->item_count < MAX_ITEMS - 1; i++) {
             struct json_object *entry = json_object_array_get_idx(sources, i);
             const char *name = jstr(entry, "name", NULL);
-            if (!name || !*name)
+            if (!name || !*name) {
                 continue;
+            }
             const char *desc = jstr(entry, "description", name);
             bool is_def = json_object_get_boolean(member(entry, "is_default"));
             struct item *it = &s->items[s->item_count];
@@ -610,10 +1048,11 @@ static void populate(struct studio *s, struct json_object *options) {
             it->available = true;
             snprintf(it->name, sizeof(it->name), "%s", name);
             snprintf(it->title, sizeof(it->title), "%s", desc);
-            if (is_def)
+            if (is_def) {
                 snprintf(it->subtitle, sizeof(it->subtitle), "%s · system default", name);
-            else
+            } else {
                 snprintf(it->subtitle, sizeof(it->subtitle), "%s", name);
+            }
             if (configured && strcmp(name, configured) == 0) {
                 s->selected = s->item_count;
                 found_configured = true;
@@ -640,35 +1079,40 @@ int main(int argc, char **argv) {
     struct json_object *options = NULL;
     const char *output = NULL, *scheme = NULL;
     int width = PICKER_WIDTH, height = PICKER_HEIGHT;
-    float display_scale = 1.f;
+    float display_scale = 1.0f;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--open") == 0) {
             s.open = true;
             continue;
         }
-        if (i + 1 == argc)
+        if (i + 1 == argc) {
             goto usage;
-        if (strcmp(argv[i], "--offscreen-ppm") == 0)
+        }
+        if (strcmp(argv[i], "--offscreen-ppm") == 0) {
             output = argv[++i];
-        else if (strcmp(argv[i], "--scheme") == 0) {
+        } else if (strcmp(argv[i], "--scheme") == 0) {
             scheme = argv[++i];
-            if (strcmp(scheme, "dark") != 0 && strcmp(scheme, "light") != 0)
+            if (strcmp(scheme, "dark") != 0 && strcmp(scheme, "light") != 0) {
                 goto usage;
+            }
         } else if (strcmp(argv[i], "--size") == 0) {
             char extra = 0;
             if (sscanf(argv[++i], "%dx%d%c", &width, &height, &extra) != 2 ||
-                width < 1 || width > 8192 || height < 1 || height > 8192)
+                width < 1 || width > 8192 || height < 1 || height > 8192) {
                 goto usage;
+            }
         } else if (strcmp(argv[i], "--scale") == 0) {
             char *end = NULL;
             display_scale = strtof(argv[++i], &end);
-            if (!end || *end != '\0' || !isfinite(display_scale) || display_scale < .25f || display_scale > 8.f)
+            if (!end || *end != '\0' || !isfinite(display_scale) || display_scale < 0.25f || display_scale > 8.0f) {
                 goto usage;
+            }
         } else if (!options && strcmp(argv[i], "--options") == 0) {
             options = json_tokener_parse(argv[++i]);
-            if (!json_object_is_type(options, json_type_object))
+            if (!json_object_is_type(options, json_type_object)) {
                 goto usage;
+            }
         } else {
             goto usage;
         }

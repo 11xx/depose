@@ -38,9 +38,23 @@ def compile_c(output, *inputs, flags=()):
 def toolchain():
     if not all(shutil.which(tool) for tool in ("cc", "pkg-config", "wayland-scanner")):
         pytest.skip("native indicator compiler and protocol scanner required")
-    packages = ("wayland-client", "wayland-cursor", "wayland-server", "wayland-protocols", "json-c", "umber")
-    if subprocess.run(["pkg-config", "--exists", *packages]).returncode:
+    packages = (
+        "wayland-client",
+        "wayland-cursor",
+        "wayland-server",
+        "wayland-protocols",
+        "json-c",
+        "umber",
+        "gishur",
+    )
+    try:
+        intake_pill.pkg_config("--exists", *packages)
+    except subprocess.CalledProcessError:
         pytest.skip("native indicator development libraries required")
+    return os.pathsep.join(filter(None, (
+        os.environ.get("PKG_CONFIG_PATH"),
+        str(Path.home() / ".local/lib/pkgconfig"),
+    )))
 
 
 def protocol_sources(work, side):
@@ -104,6 +118,165 @@ def customizer(tmp_path_factory, toolchain):
     binary = tmp_path_factory.mktemp("customizer") / "customizer"
     intake_pill.build_customizer(binary)
     return binary
+
+
+@pytest.fixture(scope="module")
+def mic_picker(tmp_path_factory, toolchain):
+    binary = tmp_path_factory.mktemp("mic-picker") / "mic-picker"
+    intake_pill.build_mic_picker(binary)
+    return binary
+
+
+def test_gishur_layout_box_parity(tmp_path, toolchain, vulkan, monkeypatch):
+    monkeypatch.setenv("PKG_CONFIG_PATH", toolchain)
+    font, env = vulkan
+    pairs = intake_pill._customizer_presets()
+    literals = ",\n".join(
+        "    {" + ", ".join(json.dumps(json.dumps(theme)) for theme in pair) + "}"
+        for pair in pairs
+    )
+    (tmp_path / "studio_presets.h").write_text(
+        "static const char *const studio_presets[][2] = {\n" + literals + "\n};\n",
+        encoding="ascii",
+    )
+    flags = [
+        "-ffp-contract=off",
+        *shlex.split(intake_pill.pkg_config("--static", "--cflags", "--libs", "umber", "gishur", "json-c")),
+    ]
+    cust_bin = tmp_path / "customize-parity"
+    compile_c(
+        cust_bin, "-I", tmp_path, "-I", SOURCE,
+        HERE / "indicator_customize_parity.c", SOURCE / "draw.c", SOURCE / "theme.c", SOURCE / "picker.c",
+        flags=flags,
+    )
+    cust_run = subprocess.run([cust_bin, font], env=env, capture_output=True, text=True, check=True, timeout=20)
+    assert "customize_parity ok max_delta=0.0000" in cust_run.stdout
+
+    mic_bin = tmp_path / "mic-picker-parity"
+    compile_c(mic_bin, "-I", SOURCE, HERE / "indicator_mic_picker_parity.c", flags=flags)
+    mic_run = subprocess.run([mic_bin, font], env=env, capture_output=True, text=True, check=True, timeout=20)
+    assert "mic_picker_parity ok max_delta=0.0000" in mic_run.stdout
+
+
+@pytest.mark.parametrize("scheme", ["dark", "light"])
+@pytest.mark.parametrize("opened", [False, True], ids=["closed", "open"])
+@pytest.mark.parametrize(("width", "height", "scale"), [(540, 374, 1.0), (1080, 748, 2.0)])
+def test_mic_picker_offscreen_with_sync_validation(
+    mic_picker, vulkan, tmp_path, scheme, opened, width, height, scale,
+):
+    font, env = vulkan
+    output = tmp_path / f"mic-picker-{scheme}-{opened}-{width}x{height}.ppm"
+    options = json.dumps({
+        "configured": "alsa_input.usb-unicode-mic-1",
+        "default_source": "alsa_input.pci-0000_00_1f.3.analog-stereo",
+        "config_path": "/home/user/.config/depose/café-日本語-über-long-settings-directory/config.toml",
+        "sources": [
+            {
+                "name": "alsa_input.usb-unicode-mic-1",
+                "description": "Shure MV7+ Microphone — Café Ω 日本語 Résumé Über-Long-Device-Name-0123456789",
+                "is_default": False,
+            },
+            {
+                "name": "alsa_input.pci-0000_00_1f.3.analog-stereo",
+                "description": "Built-in Audio Analog Stereo (Internal Array)",
+                "is_default": True,
+            },
+            {"name": "alsa_input.usb-2", "description": "Focusrite Scarlett 2i2 — Condenser", "is_default": False},
+            {"name": "alsa_input.usb-3", "description": "Røde NT-USB Mini — Desk Boom Arm", "is_default": False},
+            {"name": "alsa_input.usb-4", "description": "Blue Yeti X Professional USB Microphone", "is_default": False},
+            {"name": "alsa_input.usb-5", "description": "Sennheiser Profile USB Microphone", "is_default": False},
+        ],
+    })
+    cmd = [
+        mic_picker, "--offscreen-ppm", output, "--scheme", scheme,
+        "--size", f"{width}x{height}", "--scale", str(scale), "--options", options,
+    ]
+    if opened:
+        cmd.append("--open")
+    result = subprocess.run(
+        cmd, env=dict(env, DEPOSE_INDICATOR_FONT=font), capture_output=True, text=True, check=True, timeout=20,
+    )
+    assert "Vulkan errors=0 warnings=0 texts_past_box=0" in result.stderr
+    assert "Validation Error" not in result.stderr and "Sanitizer" not in result.stderr
+    header = f"P6\n{width} {height}\n255\n".encode()
+    contents = output.read_bytes()
+    assert contents.startswith(header)
+    pixels = contents[len(header):]
+    assert len(pixels) == width * height * 3
+    assert len(set(pixels)) > 60
+
+
+def test_user_build_omits_werror_and_pill_omits_gishur(tmp_path, toolchain, monkeypatch):
+    monkeypatch.setenv("PKG_CONFIG_PATH", toolchain)
+    # Inject -Wpedantic (which triggers warnings on dlsym casts) without -Werror aborting user builds.
+    monkeypatch.setenv("CC", "cc -Wpedantic")
+    monkeypatch.delenv("DEPOSE_STRICT_C", raising=False)
+    pill = tmp_path / "depose-intake-pill"
+    cust = tmp_path / "depose-indicator-customize"
+    picker = tmp_path / "depose-mic-picker"
+    intake_pill.build(pill)
+    intake_pill.build_customizer(cust)
+    intake_pill.build_mic_picker(picker)
+
+    pill_syms = subprocess.check_output(["nm", pill], text=True)
+    cust_syms = subprocess.check_output(["nm", cust], text=True)
+    picker_syms = subprocess.check_output(["nm", picker], text=True)
+    assert "gishur_" not in pill_syms
+    assert "gishur_" in cust_syms and "umber_" in cust_syms
+    assert "gishur_" in picker_syms and "umber_" in picker_syms
+
+    # Strict CI mode compiles generated protocol files without -Werror and owned files with strict -Werror.
+    monkeypatch.setenv("CC", "cc")
+    intake_pill.build(tmp_path / "depose-intake-pill-strict", strict=True)
+    intake_pill.build_customizer(tmp_path / "depose-indicator-customize-strict", strict=True)
+    intake_pill.build_mic_picker(tmp_path / "depose-mic-picker-strict", strict=True)
+
+
+def test_ensure_helper_cache_digest_tracks_explicit_files_and_static_libs(tmp_path, toolchain, monkeypatch):
+    assert "customize.c" not in intake_pill._MIC_PICKER_FILES
+    assert "customize.h" in intake_pill._MIC_PICKER_FILES
+
+    # Stage a fake local pkgconfig directory overriding gishur and umber archives/headers.
+    pc_dir = tmp_path / "pkgconfig"
+    lib_dir = tmp_path / "lib"
+    inc_dir = tmp_path / "include"
+    pc_dir.mkdir()
+    lib_dir.mkdir()
+    inc_dir.mkdir()
+    (lib_dir / "libumber.a").write_bytes(b"umber-archive-v1")
+    (inc_dir / "umber.h").write_text("/* umber v1 */\n")
+    (lib_dir / "libgishur.a").write_bytes(b"gishur-archive-v1")
+    (inc_dir / "gishur.h").write_text("/* gishur v1 */\n")
+    (pc_dir / "umber.pc").write_text(
+        f"libdir={lib_dir}\nincludedir={inc_dir}\nName: umber\nDescription: mock\n"
+        "Version: 0.1.0\nLibs: -L${libdir} -lumber\nCflags: -I${includedir}\n",
+    )
+    (pc_dir / "gishur.pc").write_text(
+        f"libdir={lib_dir}\nincludedir={inc_dir}\nName: gishur\nDescription: mock\n"
+        "Version: 0.1.0\nLibs: -L${libdir} -lgishur\nCflags: -I${includedir}\n",
+    )
+    monkeypatch.setenv("PKG_CONFIG_PATH", str(pc_dir))
+
+    base_cust = intake_pill._helper_digest(intake_pill._CUSTOMIZER_FILES, use_gishur=True)
+    base_picker = intake_pill._helper_digest(intake_pill._MIC_PICKER_FILES, use_gishur=True)
+    base_no_gishur = intake_pill._helper_digest(intake_pill._MIC_PICKER_FILES, use_gishur=False)
+
+    (lib_dir / "libgishur.a").write_bytes(b"gishur-archive-v2")
+    assert intake_pill._helper_digest(intake_pill._CUSTOMIZER_FILES, use_gishur=True) != base_cust
+    after_gishur_lib = intake_pill._helper_digest(intake_pill._MIC_PICKER_FILES, use_gishur=True)
+    assert after_gishur_lib != base_picker
+    assert intake_pill._helper_digest(intake_pill._MIC_PICKER_FILES, use_gishur=False) == base_no_gishur
+
+    (inc_dir / "gishur.h").write_text("/* gishur v2 */\n")
+    after_gishur_hdr = intake_pill._helper_digest(intake_pill._MIC_PICKER_FILES, use_gishur=True)
+    assert after_gishur_hdr != after_gishur_lib
+
+    (lib_dir / "libumber.a").write_bytes(b"umber-archive-v2")
+    after_umber_lib = intake_pill._helper_digest(intake_pill._MIC_PICKER_FILES, use_gishur=True)
+    assert after_umber_lib != after_gishur_hdr
+
+    (inc_dir / "umber.h").write_text("/* umber v2 */\n")
+    assert intake_pill._helper_digest(intake_pill._MIC_PICKER_FILES, use_gishur=True) != after_umber_lib
 
 
 @pytest.mark.parametrize(("scheme", "phase"), [("dark", "recording"), ("light", "delivered")])

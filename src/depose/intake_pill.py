@@ -34,21 +34,56 @@ def protocol_bindings(source):
 _SOURCE = Path(__file__).with_name("indicator")
 _CUSTOMIZER = ("customize", "customize_wayland", "picker")
 _MIC_PICKER = ("mic_picker", "customize_wayland")
+_CUSTOMIZER_FILES = (
+    "customize.c",
+    "customize.h",
+    "customize_wayland.c",
+    "picker.c",
+    "picker.h",
+    "draw.c",
+    "draw.h",
+    "theme.c",
+    "theme.h",
+)
+_MIC_PICKER_FILES = (
+    "mic_picker.c",
+    "customize_wayland.c",
+    "customize.h",
+)
+_BASE_C_FLAGS = ("-std=c11", "-O2", "-Wall", "-Wextra")
+_STRICT_C_FLAGS = (
+    "-Wshadow",
+    "-Wstrict-prototypes",
+    "-Wmissing-prototypes",
+    "-Wvla",
+    "-Wundef",
+    "-Wformat=2",
+    "-Wimplicit-fallthrough",
+    "-Werror",
+)
 
 
-def build(output):
-    _build(output, ("main", "client", "draw", "theme"), layer_shell=True, presets=False)
+def _strict_enabled(strict):
+    if strict is None:
+        return os.environ.get("DEPOSE_STRICT_C") == "1"
+    return bool(strict)
 
 
-def build_customizer(output):
-    _build(output, (*_CUSTOMIZER, "draw", "theme"), layer_shell=False, presets=True)
+def build(output, strict=None):
+    _build(output, ("main", "client", "draw", "theme"), layer_shell=True, presets=False,
+           use_gishur=False, strict=strict)
 
 
-def build_mic_picker(output):
-    _build(output, _MIC_PICKER, layer_shell=False, presets=False)
+def build_customizer(output, strict=None):
+    _build(output, (*_CUSTOMIZER, "draw", "theme"), layer_shell=False, presets=True,
+           use_gishur=True, strict=strict)
 
 
-def _build(output, sources, *, layer_shell, presets):
+def build_mic_picker(output, strict=None):
+    _build(output, _MIC_PICKER, layer_shell=False, presets=False, use_gishur=True, strict=strict)
+
+
+def _build(output, sources, *, layer_shell, presets, use_gishur=False, strict=None):
     bindings = protocol_bindings(_SOURCE)
     if layer_shell:
         del bindings["cursor-shape"]
@@ -57,8 +92,18 @@ def _build(output, sources, *, layer_shell, presets):
     else:
         del bindings["layer-shell"]
         packages = ("wayland-client", "wayland-cursor", "json-c")
-    flags = shlex.split(pkg_config("--cflags", "--libs", *packages))
-    flags.extend(shlex.split(pkg_config("--static", "--cflags", "--libs", "umber")))
+    static_packages = ("umber", "gishur") if use_gishur else ("umber",)
+    cflags = [
+        *shlex.split(pkg_config("--cflags", *packages)),
+        *shlex.split(pkg_config("--static", "--cflags", *static_packages)),
+    ]
+    libs = [
+        *shlex.split(pkg_config("--libs", *packages)),
+        *shlex.split(pkg_config("--static", "--libs", *static_packages)),
+    ]
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    fp_flags = ("-ffp-contract=off",) if use_gishur else ()
+    strict_mode = _strict_enabled(strict)
     output = Path(output).absolute()
     files = [_SOURCE / f"{name}.c" for name in sources]
     with TemporaryDirectory(prefix=".depose-indicator-", dir=output.parent) as temporary:
@@ -77,11 +122,26 @@ def _build(output, sources, *, layer_shell, presets):
             subprocess.run(["wayland-scanner", "private-code", protocol, code], check=True)
             generated.append(code)
         binary = work / output.name
-        subprocess.run([
-            *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-            "-I", work, *files, *generated,
-            "-o", binary, *flags,
-        ], check=True)
+        if strict_mode:
+            objects = []
+            for code in generated:
+                obj = work / f"gen-{code.stem}.o"
+                subprocess.run([*cc, *_BASE_C_FLAGS, "-I", work, *cflags, "-c", code, "-o", obj], check=True)
+                objects.append(obj)
+            for source_file in files:
+                obj = work / f"src-{source_file.stem}.o"
+                subprocess.run([
+                    *cc, *_BASE_C_FLAGS, *fp_flags, *_STRICT_C_FLAGS,
+                    "-I", work, *cflags, "-c", source_file, "-o", obj,
+                ], check=True)
+                objects.append(obj)
+            subprocess.run([*cc, *objects, "-o", binary, *libs], check=True)
+        else:
+            subprocess.run([
+                *cc, *_BASE_C_FLAGS, *fp_flags,
+                "-I", work, *cflags, *files, *generated,
+                "-o", binary, *libs,
+            ], check=True)
         binary.replace(output)
 
 
@@ -92,21 +152,53 @@ def _customizer_presets():
             for preset in PRESETS]
 
 
-def _ensure_helper(name, stems, builder, *, extra=b""):
-    if binary := shutil.which(Path(sys.argv[0]).absolute().with_name(name)) or shutil.which(name):
-        return Path(binary)
+def _digest_static_package(digest, package):
+    digest.update(b"pkg\0" + package.encode() + b"\0")
+    digest.update(pkg_config("--modversion", package).encode() + b"\0")
+    digest.update(pkg_config("--static", "--cflags", "--libs", package).encode() + b"\0")
+    libdir_value = pkg_config("--variable=libdir", package)
+    if libdir_value:
+        libdir = Path(libdir_value)
+        lib_names = {
+            flag[2:] for flag in shlex.split(pkg_config("--libs-only-l", package))
+            if flag.startswith("-l")
+        }
+        lib_names.add(package)
+        for lib_name in sorted(lib_names):
+            archive = libdir / f"lib{lib_name}.a"
+            if archive.is_file():
+                digest.update(b"lib\0" + archive.name.encode() + b"\0" + archive.read_bytes())
+    includedir_value = pkg_config("--variable=includedir", package)
+    if includedir_value:
+        includedir = Path(includedir_value)
+        if includedir.is_dir():
+            for header in sorted(includedir.glob(f"{package}*.h")):
+                if header.is_file():
+                    digest.update(b"hdr\0" + header.name.encode() + b"\0" + header.read_bytes())
+
+
+def _helper_digest(files, *, extra=b"", use_gishur=False):
     digest = hashlib.sha256(Path(__file__).read_bytes())
     if extra:
         digest.update(extra)
-    for file in sorted(_SOURCE.iterdir()):
-        if file.suffix in (".c", ".h") and file.stem in stems:
-            digest.update(file.name.encode() + b"\0" + file.read_bytes())
+    for filename in sorted(files):
+        path = _SOURCE / filename
+        digest.update(filename.encode() + b"\0" + path.read_bytes())
+    static_packages = ("umber", "gishur") if use_gishur else ("umber",)
+    for package in static_packages:
+        _digest_static_package(digest, package)
+    return digest.hexdigest()
+
+
+def _ensure_helper(name, files, builder, *, extra=b"", use_gishur=False):
+    if binary := shutil.which(Path(sys.argv[0]).absolute().with_name(name)) or shutil.which(name):
+        return Path(binary)
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "depose" / "indicator"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = cache.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise RuntimeError("Indicator helper cache is not private")
-    output = cache / f"{name}-{digest.hexdigest()}"
+    output = cache / f"{name}-{_helper_digest(files, extra=extra, use_gishur=use_gishur)}"
     if not output.is_file():
         builder(output)
     return output
@@ -115,17 +207,19 @@ def _ensure_helper(name, stems, builder, *, extra=b""):
 def ensure_customizer():
     return _ensure_helper(
         "depose-indicator-customize",
-        (*_CUSTOMIZER, "draw", "theme"),
+        _CUSTOMIZER_FILES,
         build_customizer,
         extra=json.dumps(_customizer_presets(), sort_keys=True).encode(),
+        use_gishur=True,
     )
 
 
 def ensure_mic_picker():
     return _ensure_helper(
         "depose-mic-picker",
-        (*_MIC_PICKER, "customize"),
+        _MIC_PICKER_FILES,
         build_mic_picker,
+        use_gishur=True,
     )
 
 
