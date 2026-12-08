@@ -55,11 +55,17 @@ def install(installer):
     ctl = ("systemctl", "--user")
     units = Path(output(launcher, "dictation", "units"))
     sys.path.insert(0, str(units.parent.parent))
-    from depose import xdg
+    from depose import intake_pill, xdg
     from depose.intake_clipboard import _owner_binary
-    from depose.intake_pill import build
 
-    build(launcher.with_name("depose-intake-pill"))
+    intake_pill.build(launcher.with_name("depose-intake-pill"))
+    for attr, helper_name in (
+        ("build_edge", "depose-dictation-edge"),
+        ("build_pdeath_exec", "depose-pdeath-exec"),
+        ("build_audio_helper", "depose-intake-audio"),
+    ):
+        if builder := getattr(intake_pill, attr, None):
+            builder(launcher.with_name(helper_name))
     _owner_binary()
     directory = xdg.base("DATA") / "systemd/user"
     directory.mkdir(parents=True, exist_ok=True)

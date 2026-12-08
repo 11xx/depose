@@ -149,6 +149,14 @@ def serve(listener, controller, shutdown):
                 print(f"Dictation indicator file watch: {exc}", file=sys.stderr, flush=True)
             themes = _ThemeEvents(controller, path, portal)
             indicator.warm()
+        if audio_client := getattr(controller, "audio_client", None):
+            audio_client.warm()
+        if hasattr(controller.engine, "warm") and hasattr(controller.engine, "release"):
+            try:
+                controller.engine.warm()
+                controller.engine.release()
+            except OSError:
+                pass
         while True:
             deadline = indicator.preview_until if themes else None
             timeout = max(0, deadline - time.monotonic()) if deadline is not None else None
@@ -192,8 +200,9 @@ def serve(listener, controller, shutdown):
 
 
 def _run_service():
+    from functools import partial
     from . import settings
-    from .intake_audio import Capture, salvage
+    from .intake_audio import AudioClient, Capture, salvage
     from .intake_desktop import Indicator, focused_target, paste_text
     from .intake_notify import CredentialNotifier
     from . import keys
@@ -219,16 +228,22 @@ def _run_service():
         history = History()
         history.recover()
         indicator = Indicator()
+        audio_client = AudioClient()
         engine = RecordingEngine(keys.dictation_worker_credentials(), config=override)
         notifier = CredentialNotifier()
         def timing(identifier, outcome, milliseconds):
             print(json.dumps({"dictation_take": identifier, "outcome": outcome, **milliseconds}),
                   file=sys.stderr, flush=True)
 
-        controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste, lambda: True,
-                                timing, routes=routes)
+        def check_source(name):
+            result = audio_client.source_available(name)
+            return source_available(name) if result is None else result
+
+        controller = Controller(history, partial(Capture, audio_client=audio_client), salvage, engine, indicator,
+                                focused_target, paste, lambda: True, timing, routes=routes)
+        controller.audio_client = audio_client
         controller.source = lambda: settings.read(override).dictation_source
-        controller.source_available = source_available
+        controller.source_available = check_source
         controller.notifier = notifier
         if hasattr(controller, "retry_after_unlock"):
             notifier.on_unlock_retry = controller.retry_after_unlock
@@ -241,6 +256,7 @@ def _run_service():
                 signal.signal(sig, handler)
             notifier.close()
             controller.close()
+            audio_client.close()
     return 0
 
 

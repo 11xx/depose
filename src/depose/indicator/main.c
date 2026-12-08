@@ -279,6 +279,11 @@ static int wait_renderer(pid_t child, int parent) {
     return waited == child && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
+static bool release_on_hide_enabled(void) {
+    const char *value = getenv("DEPOSE_INDICATOR_RELEASE_ON_HIDE");
+    return value && strcmp(value, "1") == 0;
+}
+
 static void run(int channel, int parent, const umber_face *faces, int face_count) {
     // The supervisor and renderer take turns owning the socket and its theme.
     struct theme *current_theme = mmap(NULL, sizeof(*current_theme), PROT_READ | PROT_WRITE,
@@ -286,8 +291,21 @@ static void run(int channel, int parent, const umber_face *faces, int face_count
     if (current_theme == MAP_FAILED)
         return;
     *current_theme = theme_default_dark();
+    bool release_on_hide = release_on_hide_enabled();
     struct pollfd fds[] = {{.fd = parent, .events = POLLIN}, {.fd = channel, .events = POLLIN}};
     pid_t supervisor = getpid();
+    if (!release_on_hide) {
+        pid_t child = fork();
+        if (child == 0) {
+            if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != supervisor)
+                exit(RENDER_FAILED);
+            exit(render_resident(channel, parent, NULL, current_theme, faces, face_count));
+        }
+        if (child < 0 || wait_renderer(child, parent) != RENDER_WAIT_SHOW) {
+            munmap(current_theme, sizeof(*current_theme));
+            return;
+        }
+    }
     for (;;) {
         if (poll(fds, 2, -1) < 0) {
             if (errno == EINTR)
@@ -308,10 +326,15 @@ static void run(int channel, int parent, const umber_face *faces, int face_count
         pid_t child = fork();
         if (child == 0) {
             if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != supervisor)
-                exit(1);
-            exit(render(channel, parent, update, current_theme, faces, face_count));
+                exit(RENDER_FAILED);
+            if (release_on_hide)
+                exit(render(channel, parent, update, current_theme, faces, face_count));
+            exit(render_resident(channel, parent, &update, current_theme, faces, face_count));
         }
-        if (child < 0 || wait_renderer(child, parent) != 0)
+        if (child < 0)
+            break;
+        int status = wait_renderer(child, parent);
+        if (release_on_hide ? status != RENDER_OK : status != RENDER_WAIT_SHOW)
             break;
     }
     munmap(current_theme, sizeof(*current_theme));

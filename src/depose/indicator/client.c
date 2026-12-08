@@ -285,15 +285,35 @@ static void cancel_frame(struct pill *pill) {
 static void hide(struct pill *pill) {
     cancel_frame(pill);
     umber_target_close(pill->target);
-    if (pill->fractional)
+    pill->target = NULL;
+    if (pill->fractional) {
         wp_fractional_scale_v1_destroy(pill->fractional);
-    if (pill->viewport)
+        pill->fractional = NULL;
+    }
+    if (pill->viewport) {
         wp_viewport_destroy(pill->viewport);
-    if (pill->layer)
+        pill->viewport = NULL;
+    }
+    if (pill->layer) {
         zwlr_layer_surface_v1_destroy(pill->layer);
-    if (pill->surface)
+        pill->layer = NULL;
+    }
+    if (pill->surface) {
         wl_surface_destroy(pill->surface);
-    wl_display_flush(pill->display);
+        pill->surface = NULL;
+    }
+    for (struct output *output = pill->outputs; output; output = output->next)
+        output->entered = false;
+    pill->configured = false;
+    pill->dirty = false;
+    pill->closed = false;
+    pill->retrying_present = false;
+    pill->drawn_scale = 0;
+    pill->fractional_scale = 0;
+    pill->preferred_scale = 0;
+    memset(&pill->drawing, 0, sizeof(pill->drawing));
+    if (pill->display)
+        wl_display_flush(pill->display);
 }
 
 static VkSurfaceKHR make_surface(void *data, VkInstance instance) {
@@ -367,6 +387,8 @@ static bool repaint(struct pill *pill, const struct status *status, double now) 
     uint32_t scale = scale_for(pill);
     if (!pill->drawn_scale) {
         motion_show(&pill->motion, pill->motion.phase, now);
+        if (!pill->theme.reduced_motion)
+            pill->motion.appear_from = .35f;
         if (!resize(pill, scale))
             return false;
         now = seconds();
@@ -459,7 +481,42 @@ static bool open_graphics(struct pill *pill, const umber_face *faces, int face_c
     return pill->graphics != NULL;
 }
 
-enum wake { WAYLAND_ERROR, STOP, AGAIN, STATUS };
+static void warmup_graphics(struct pill *pill) {
+    // Pre-compile graphics pipelines, text shaping, and glyph atlas out of sight
+    // so the first visible dictation frame hits the warm draw path.
+    struct theme theme = theme_default_dark();
+    theme.reduced_motion = true;
+    struct status status = {.phase = STARTING, .caption = "warmup"};
+    struct motion motion = {0};
+    motion_show(&motion, STARTING, 0);
+    motion_step(&motion, &status, 0, &theme);
+    umber_frame starting = draw(&pill->drawing, pill->graphics, &status, &motion, 1.0f, 0, &theme);
+    (void)umber_prepare(pill->graphics, &starting);
+
+    char why[512];
+    umber_target *target = umber_offscreen_target(pill->backend, 16, 16, why, sizeof(why));
+    if (target) {
+        (void)umber_draw(pill->graphics, target, &starting, NULL);
+        status.phase = DELIVERED;
+        motion_show(&motion, DELIVERED, 0);
+        motion_step(&motion, &status, 0, &theme);
+        umber_frame delivered = draw(&pill->drawing, pill->graphics, &status, &motion, 1.0f, 0, &theme);
+        (void)umber_prepare(pill->graphics, &delivered);
+        (void)umber_draw(pill->graphics, target, &delivered, NULL);
+        (void)umber_finish(pill->graphics, NULL);
+        umber_target_close(target);
+    } else {
+        status.phase = DELIVERED;
+        motion_show(&motion, DELIVERED, 0);
+        motion_step(&motion, &status, 0, &theme);
+        umber_frame delivered = draw(&pill->drawing, pill->graphics, &status, &motion, 1.0f, 0, &theme);
+        (void)umber_prepare(pill->graphics, &delivered);
+    }
+    memset(&pill->drawing, 0, sizeof(pill->drawing));
+}
+
+enum wake { WAYLAND_ERROR, STOP, CLOSED, AGAIN, STATUS };
+enum session_exit { SESSION_HIDE, SESSION_STOP, SESSION_SURFACE_LOST, SESSION_FAILED };
 enum { DISPLAY, CHANNEL, OWNER, WATCH_COUNT };
 
 static int dispatch_pending(struct pill *pill) {
@@ -492,8 +549,10 @@ static enum wake wait_for_events(struct pill *pill, struct pollfd *fds, int time
     } else {
         wl_display_cancel_read(pill->display);
     }
-    if (pill->closed || fds[OWNER].revents || fds[CHANNEL].revents & (POLLERR | POLLHUP | POLLNVAL))
+    if (fds[OWNER].revents || fds[CHANNEL].revents & (POLLERR | POLLHUP | POLLNVAL))
         return STOP;
+    if (pill->closed)
+        return CLOSED;
     if (fds[DISPLAY].revents & (POLLERR | POLLHUP | POLLNVAL))
         return WAYLAND_ERROR;
     return fds[CHANNEL].revents & POLLIN ? STATUS : AGAIN;
@@ -511,16 +570,18 @@ static void sync_done(void *data, struct wl_callback *callback, uint32_t timesta
 
 static const struct wl_callback_listener sync_events = {sync_done};
 
-static int sync_registry(struct pill *pill, struct pollfd *fds, struct update *update, struct theme *theme) {
+static int sync_registry(struct pill *pill, struct pollfd *fds, struct update *update, struct theme *theme,
+                         bool wait_while_idle) {
     struct wl_callback *sync = wl_display_sync(pill->display);
     if (!sync)
         return -1;
     bool synced = false;
+    bool saw_show = update->status.phase != IDLE;
     int result = -1;
     if (wl_callback_add_listener(sync, &sync_events, &synced) == 0) {
         for (;;) {
             int timeout = deadline_timeout(update->hide_at);
-            if (update->status.phase == IDLE || timeout == 0) {
+            if ((!wait_while_idle || saw_show) && (update->status.phase == IDLE || timeout == 0)) {
                 result = 0;
                 break;
             }
@@ -530,45 +591,58 @@ static int sync_registry(struct pill *pill, struct pollfd *fds, struct update *u
             }
             enum wake wake = wait_for_events(pill, fds, timeout);
             if (wake == STOP) {
-                result = 0;
+                result = 2;
                 break;
             }
-            if (wake == WAYLAND_ERROR || (wake == STATUS && receive(fds[CHANNEL].fd, update, theme, 1) < 0))
+            if (wake == WAYLAND_ERROR)
                 break;
+            if (wake == STATUS) {
+                int changed = receive(fds[CHANNEL].fd, update, theme, 1);
+                if (changed < 0)
+                    break;
+                if ((changed & STATUS_CHANGED) && update->status.phase != IDLE)
+                    saw_show = true;
+            }
         }
     }
     wl_callback_destroy(sync);
     return result;
 }
 
-static int run(struct pill *pill, struct pollfd *fds, struct update *update, struct theme *theme) {
+static enum session_exit run(struct pill *pill, struct pollfd *fds, struct update *update, struct theme *theme) {
     for (;;) {
-        if (dispatch_pending(pill) < 0 || pill->closed)
-            break;
+        if (dispatch_pending(pill) < 0)
+            return SESSION_FAILED;
+        if (pill->closed)
+            return SESSION_HIDE;
         double now = seconds();
         if (update->hide_at && now >= update->hide_at) {
             update->hide_at = 0;
             motion_visible(&pill->motion, false, now);
             pill->dirty = true;
         }
-        double hide = motion_hide_deadline(&pill->motion);
-        if (hide && (pill->theme.reduced_motion || now >= hide || !pill->target))
-            break;
+        double hide_deadline = motion_hide_deadline(&pill->motion);
+        if (hide_deadline && (pill->theme.reduced_motion || now >= hide_deadline || !pill->target))
+            return SESSION_HIDE;
         if (!repaint(pill, &update->status, now))
-            return pill->target && umber_vulkan_surface_lost(pill->target) ? 0 : 1;
+            return pill->target && umber_vulkan_surface_lost(pill->target) ? SESSION_SURFACE_LOST : SESSION_FAILED;
 
-        int timeout = deadline_timeout(hide ? hide : update->hide_at);
+        int timeout = deadline_timeout(hide_deadline ? hide_deadline : update->hide_at);
         // A skipped present cannot deliver a frame callback. Retry at a bounded rate.
         if (pill->configured && pill->dirty && !pill->frame &&
             (timeout < 0 || timeout > PRESENT_RETRY_MS))
             timeout = PRESENT_RETRY_MS;
         enum wake wake = wait_for_events(pill, fds, timeout);
-        if (wake == STOP || wake == WAYLAND_ERROR)
-            break;
+        if (wake == STOP)
+            return SESSION_STOP;
+        if (wake == CLOSED)
+            return SESSION_HIDE;
+        if (wake == WAYLAND_ERROR)
+            return SESSION_FAILED;
         if (wake == STATUS) {
             int changed = receive(fds[CHANNEL].fd, update, theme, 64);
             if (changed < 0)
-                break;
+                return SESSION_STOP;
             if (changed & THEME_CHANGED) {
                 if (pill->theme.bottom_margin != theme->bottom_margin)
                     zwlr_layer_surface_v1_set_margin(pill->layer, 0, 0, theme->bottom_margin, 0);
@@ -586,46 +660,141 @@ static int run(struct pill *pill, struct pollfd *fds, struct update *update, str
             }
         }
     }
-    return 0;
+}
+
+static void cleanup_pill(struct pill *pill, struct wl_registry *registry) {
+    hide(pill);
+    umber_close(pill->graphics);
+    umber_backend_close(pill->backend);
+    free_outputs(&pill->outputs);
+    free_outputs(&pill->removed_outputs);
+    if (pill->scales)
+        wp_fractional_scale_manager_v1_destroy(pill->scales);
+    if (pill->viewporter)
+        wp_viewporter_destroy(pill->viewporter);
+    if (pill->shell)
+        wl_proxy_destroy((struct wl_proxy *)pill->shell);
+    if (pill->compositor)
+        wl_compositor_destroy(pill->compositor);
+    if (registry)
+        wl_registry_destroy(registry);
+    wl_display_flush(pill->display);
+    wl_display_disconnect(pill->display);
 }
 
 int render(int channel, int parent, struct update update, struct theme *theme, const umber_face *faces, int face_count) {
     struct pill pill = {.display = wl_display_connect(NULL)};
     if (!pill.display)
-        return 1;
+        return RENDER_FAILED;
     struct wl_registry *registry = wl_display_get_registry(pill.display);
     struct pollfd fds[WATCH_COUNT] = {
         [DISPLAY] = {.fd = wl_display_get_fd(pill.display), .events = POLLIN},
         [CHANNEL] = {.fd = channel, .events = POLLIN},
         [OWNER] = {.fd = parent, .events = POLLIN},
     };
-    int result = 1;
+    int result = RENDER_FAILED;
     if (registry && wl_registry_add_listener(registry, &registry_events, &pill) == 0) {
-        int synced = sync_registry(&pill, fds, &update, theme);
+        int synced = sync_registry(&pill, fds, &update, theme, false);
         pill.theme = *theme;
-        if (synced == 0)
-            result = 0;
+        if (synced == 0 || synced == 2)
+            result = RENDER_OK;
         else if (synced > 0 && pill.compositor && pill.shell && show(&pill) &&
                  open_graphics(&pill, faces, face_count)) {
             motion_show(&pill.motion, update.status.phase, seconds());
-            result = run(&pill, fds, &update, theme);
+            enum session_exit exit = run(&pill, fds, &update, theme);
+            result = exit == SESSION_FAILED ? RENDER_FAILED : RENDER_OK;
         }
     }
-    hide(&pill);
-    umber_close(pill.graphics);
-    umber_backend_close(pill.backend);
-    free_outputs(&pill.outputs);
-    if (pill.scales)
-        wp_fractional_scale_manager_v1_destroy(pill.scales);
-    if (pill.viewporter)
-        wp_viewporter_destroy(pill.viewporter);
-    if (pill.shell)
-        wl_proxy_destroy((struct wl_proxy *)pill.shell);
-    if (pill.compositor)
-        wl_compositor_destroy(pill.compositor);
-    if (registry)
-        wl_registry_destroy(registry);
-    wl_display_flush(pill.display);
-    wl_display_disconnect(pill.display);
+    cleanup_pill(&pill, registry);
+    return result;
+}
+
+int render_resident(int channel, int parent, const struct update *initial, struct theme *theme,
+                    const umber_face *faces, int face_count) {
+    struct pill pill = {.display = wl_display_connect(NULL)};
+    if (!pill.display)
+        return RENDER_FAILED;
+    struct wl_registry *registry = wl_display_get_registry(pill.display);
+    struct pollfd fds[WATCH_COUNT] = {
+        [DISPLAY] = {.fd = wl_display_get_fd(pill.display), .events = POLLIN},
+        [CHANNEL] = {.fd = channel, .events = POLLIN},
+        [OWNER] = {.fd = parent, .events = POLLIN},
+    };
+    struct update update = initial ? *initial : (struct update){0};
+    int result = RENDER_FAILED;
+    if (!registry || wl_registry_add_listener(registry, &registry_events, &pill) != 0) {
+        cleanup_pill(&pill, registry);
+        return RENDER_FAILED;
+    }
+    int synced = sync_registry(&pill, fds, &update, theme, true);
+    if (synced == 2) {
+        cleanup_pill(&pill, registry);
+        return RENDER_OK;
+    }
+    if (synced == 0) {
+        cleanup_pill(&pill, registry);
+        return RENDER_WAIT_SHOW;
+    }
+    if (synced < 0 || !pill.compositor || !pill.shell || !open_graphics(&pill, faces, face_count)) {
+        cleanup_pill(&pill, registry);
+        return RENDER_FAILED;
+    }
+    warmup_graphics(&pill);
+    pill.theme = *theme;
+    for (;;) {
+        bool running = true;
+        while (update.status.phase == IDLE) {
+            if (dispatch_pending(&pill) < 0) {
+                result = RENDER_FAILED;
+                running = false;
+                break;
+            }
+            enum wake wake = wait_for_events(&pill, fds, -1);
+            if (wake == STOP) {
+                result = RENDER_OK;
+                running = false;
+                break;
+            }
+            if (wake == WAYLAND_ERROR) {
+                result = RENDER_FAILED;
+                running = false;
+                break;
+            }
+            if (wake == STATUS) {
+                int changed = receive(fds[CHANNEL].fd, &update, theme, 64);
+                if (changed < 0) {
+                    result = RENDER_OK;
+                    running = false;
+                    break;
+                }
+                if (changed & THEME_CHANGED)
+                    pill.theme = *theme;
+            }
+        }
+        if (!running)
+            break;
+        pill.theme = *theme;
+        if (!show(&pill)) {
+            result = RENDER_FAILED;
+            break;
+        }
+        motion_show(&pill.motion, update.status.phase, seconds());
+        enum session_exit exit = run(&pill, fds, &update, theme);
+        hide(&pill);
+        if (exit == SESSION_STOP) {
+            result = RENDER_OK;
+            break;
+        }
+        if (exit == SESSION_FAILED) {
+            result = RENDER_FAILED;
+            break;
+        }
+        if (exit == SESSION_SURFACE_LOST && umber_backend_lost(pill.backend)) {
+            result = RENDER_FAILED;
+            break;
+        }
+        update = (struct update){0};
+    }
+    cleanup_pill(&pill, registry);
     return result;
 }

@@ -18,7 +18,12 @@ def test_make_installs_desktop_only_on_request(tmp_path):
     (package / "__init__.py").touch()
     shutil.copyfile(root / "src/depose/xdg.py", package / "xdg.py")
     shutil.copytree(root / "src/depose/systemd", package / "systemd")
-    (package / "intake_pill.py").write_text("def build(dest): dest.write_text('pill')\n")
+    (package / "intake_pill.py").write_text(
+        "def build(dest): dest.write_text('pill')\n"
+        "def build_edge(dest): dest.write_text('edge')\n"
+        "def build_pdeath_exec(dest): dest.write_text('pdeath')\n"
+        "def build_audio_helper(dest): dest.write_text('audio')\n"
+    )
     (package / "intake_clipboard.py").write_text("def _owner_binary(): pass\n")
     env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
            "XDG_DATA_HOME": str(data), "BIN": str(bin_dir), "UNITS": str(package / "systemd"), "LOG": str(log)}
@@ -44,7 +49,8 @@ def test_make_installs_desktop_only_on_request(tmp_path):
     assert log.read_text().splitlines() == ["tool install -e ."]
     assert not (data / "systemd").exists()
     make("install-dictation")
-    assert (bin_dir / "depose-intake-pill").is_file()
+    for name in ("depose-intake-pill", "depose-dictation-edge", "depose-pdeath-exec", "depose-intake-audio"):
+        assert (bin_dir / name).is_file()
     units = data / "systemd/user"
     assert (units / "depose-intake.socket").is_file()
     expected_launcher = str(bin_dir / "depose").replace("%", "%%")

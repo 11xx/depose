@@ -54,6 +54,10 @@ class _Worker:
 
 
 class RecordingEngine:
+    # Keep the stateless relay worker (and its HTTP/2 connection pool) warm between
+    # cloud takes without caching credentials or keeping local ASR models alive.
+    RELAY_IDLE_SECONDS = 300.0
+
     def __init__(self, credentials, *, spawn=_Worker, config=None):
         self.credentials = credentials
         self.spawn = spawn if config is None else partial(spawn, config=config)
@@ -63,6 +67,7 @@ class RecordingEngine:
         self.lock = threading.Lock()
         self.closed = False
         self.warm_until = 0
+        self.relay_until = 0.0
         self.timing = {}
         self.model = {"state": "unloaded"}
         self.idle = True
@@ -164,12 +169,21 @@ class RecordingEngine:
     def release(self):
         with self.lock:
             self.idle = True
+            self.relay_until = time.monotonic() + self.RELAY_IDLE_SECONDS if self.warm_until == 0 else 0.0
             self._schedule_retirement()
 
+    def _retirement_deadline(self):
+        if self.warm_until is None:
+            return None
+        if self.warm_until == 0 and self.relay_until > 0:
+            return self.relay_until
+        return self.warm_until
+
     def _schedule_retirement(self):
-        if (self.warm_until is not None and self.idle and self.worker is not None
+        deadline = self._retirement_deadline()
+        if (deadline is not None and self.idle and self.worker is not None
                 and self.timer is None and not self.closed):
-            grace = max(2, self.warm_until - time.monotonic())
+            grace = max(2, deadline - time.monotonic())
             self.timer = threading.Timer(grace, self._retire)
             self.timer.daemon = True
             self.timer.start()
@@ -177,10 +191,11 @@ class RecordingEngine:
     def _retire(self):
         with self.lock:
             self.timer = None
-            if (self.warm_until is None or not self.idle or self.closed
+            deadline = self._retirement_deadline()
+            if (deadline is None or not self.idle or self.closed
                     or self.worker is None or self.draining is not None):
                 return
-            if self.warm_until > time.monotonic():
+            if deadline > time.monotonic():
                 self._schedule_retirement()
                 return
             worker, self.worker = self.worker, None

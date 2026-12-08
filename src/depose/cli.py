@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import os
 import sys
-from contextlib import nullcontext
-from pathlib import Path
 
 
 COMMANDS = ("run", "plan", "evidence", "model", "setup", "key", "dictionary", "usage", "doctor", "dictation", "serve", "replay", "local")
@@ -18,7 +16,7 @@ def options(argv):
     return argv[:argv.index("--")] if "--" in argv else argv
 
 
-def _same_config_path(first: Path, second: Path) -> bool:
+def _same_config_path(first, second) -> bool:
     from .settings import normalize_path, resolve_strict
 
     try:
@@ -36,6 +34,7 @@ def _same_config_path(first: Path, second: Path) -> bool:
 
 def _config_args(argv):
     """Extract the shared option without consuming arguments after '--'."""
+    from pathlib import Path
     path = None
     remaining = []
     problem = None
@@ -103,9 +102,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(argv) -> int:
-    if len(argv) == 2 and argv[0] == "dictation" and argv[1] in ("start", "stop", "status"):
+    if len(argv) == 2 and argv[0] == "dictation" and argv[1] in ("start", "stop", "status", "paste"):
         from .intake_client import edge
         return edge(argv[1])
+    from contextlib import nullcontext
     from . import keys
     keys.adopt_environment()
     from . import settings

@@ -13,6 +13,7 @@ import os
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -81,7 +82,7 @@ def _source_command(device: str | None = None) -> list[str]:
     target = "@DEFAULT_SOURCE@" if device is None else device
     return [
         "parec", "--raw", f"--device={target}", "--format=s16le",
-        f"--rate={_RATE}", "--channels=1", "--latency-msec=40",
+        f"--rate={_RATE}", "--channels=1", "--latency-msec=10", "--process-time-msec=5",
     ]
 
 
@@ -96,18 +97,227 @@ def _encoder_command() -> list[str]:
     ]
 
 
+_PDEATH_HELPER: Path | None = None
+_PDEATH_CHECKED = False
+
+
+def _pdeath_exec_binary() -> Path | None:
+    global _PDEATH_HELPER, _PDEATH_CHECKED
+    if _PDEATH_CHECKED and (_PDEATH_HELPER is None or _PDEATH_HELPER.is_file()):
+        return _PDEATH_HELPER
+    from .intake_pill import ensure_pdeath_exec
+
+    _PDEATH_HELPER = ensure_pdeath_exec()
+    _PDEATH_CHECKED = True
+    return _PDEATH_HELPER
+
+
 def _spawn(command: list[str], *, stdin, stdout) -> subprocess.Popen:
     executable = shutil.which(command[0])
     if executable is None:
         raise CaptureError(f"Capture requires {command[0]}", code="capture-worker-unavailable")
+    helper = _pdeath_exec_binary()
+    argv = (
+        [str(helper), str(os.getpid()), executable, *command[1:]]
+        if helper is not None
+        else [sys.executable, "-I", "-S", "-c", _EXEC_WITH_PARENT, str(os.getpid()),
+              executable, *command[1:]]
+    )
     try:
-        return subprocess.Popen(
-            [sys.executable, "-I", "-S", "-c", _EXEC_WITH_PARENT, str(os.getpid()),
-             executable, *command[1:]],
-            stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
-        )
+        return subprocess.Popen(argv, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL)
     except OSError as exc:
         raise CaptureError(f"Cannot launch {command[0]}", code="capture-worker-unavailable") from exc
+
+
+_DEFAULT_SOURCE_COMMAND = _source_command
+_DEFAULT_SPAWN = _spawn
+
+
+class _PulseStream:
+    """Process-like handle over a single stream from the warm libpulse helper."""
+
+    def __init__(self, client: AudioClient, read_fd: int):
+        self._client = client
+        self.stdout = os.fdopen(read_fd, "rb", buffering=0)
+        self._stop_sent = False
+        self._returncode: int | None = None
+
+    def poll(self) -> int | None:
+        return self._returncode
+
+    def terminate(self) -> None:
+        if self._returncode is not None or self._stop_sent:
+            return
+        self._stop_sent = True
+        if not self._client._send_command(b"stop"):
+            self._returncode = 1
+
+    def kill(self) -> None:
+        if self._returncode is not None:
+            return
+        if not self._stop_sent:
+            self._stop_sent = True
+            if not self._client._send_command(b"abort"):
+                self._returncode = 1
+        else:
+            # A stop command is already in flight; drain or reset in wait().
+            self._client._reset_on_abort()
+            self._returncode = -signal.SIGKILL
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._returncode is not None:
+            return self._returncode
+        if not self._stop_sent:
+            self._stop_sent = True
+            if not self._client._send_command(b"stop"):
+                self._returncode = 1
+                return 1
+        reply = self._client._recv_reply(timeout=_TERMINATE_SECONDS if timeout is None else timeout)
+        if reply is None:
+            self._client.close()
+            raise subprocess.TimeoutExpired("depose-intake-audio", timeout or _TERMINATE_SECONDS)
+        self._returncode = 0 if reply == b"0" else 1
+        return self._returncode
+
+
+class AudioClient:
+    """Warm idle PipeWire/PulseAudio helper with zero open streams between takes."""
+
+    def __init__(self):
+        self._process: subprocess.Popen | None = None
+        self._channel: socket.socket | None = None
+        self._restart_after = 0.0
+        self._lock = threading.Lock()
+
+    def _ensure_unlocked(self) -> bool:
+        if self._process is not None and self._process.poll() is None and self._channel is not None:
+            return True
+        self._close_unlocked()
+        now = time.monotonic()
+        if now < self._restart_after:
+            return False
+        self._restart_after = now + 2.0
+        from .intake_pill import ensure_audio_helper
+
+        helper = ensure_audio_helper()
+        if helper is None:
+            return False
+        sender, reader = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with reader:
+            try:
+                self._process = subprocess.Popen(
+                    [str(helper), str(reader.fileno()), str(os.getpid())],
+                    pass_fds=(reader.fileno(),),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                sender.close()
+                return False
+        self._channel = sender
+        return True
+
+    def warm(self) -> bool:
+        with self._lock:
+            return self._ensure_unlocked()
+
+    def source_available(self, name: str) -> bool | None:
+        with self._lock:
+            if not self._ensure_unlocked() or self._channel is None:
+                return None
+            try:
+                self._channel.settimeout(2.0)
+                self._channel.sendall(f"check\n{name}".encode("utf-8"))
+                reply = self._channel.recv(64)
+            except OSError:
+                self._close_unlocked()
+                return None
+            if reply == b"1":
+                return True
+            if reply == b"0":
+                return False
+            return None
+
+    def open_stream(self, device: str | None) -> _PulseStream | None:
+        with self._lock:
+            if not self._ensure_unlocked() or self._channel is None:
+                return None
+            read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+            try:
+                payload = f"start\n{device or ''}".encode("utf-8")
+                self._channel.settimeout(2.5)
+                self._channel.sendmsg(
+                    [payload],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [write_fd]))],
+                )
+            except OSError:
+                os.close(write_fd)
+                os.close(read_fd)
+                self._close_unlocked()
+                return None
+            os.close(write_fd)
+            try:
+                reply = self._channel.recv(64)
+            except OSError:
+                os.close(read_fd)
+                self._close_unlocked()
+                return None
+            if reply != b"OK":
+                os.close(read_fd)
+                return None
+            return _PulseStream(self, read_fd)
+
+    def _send_command(self, payload: bytes) -> bool:
+        with self._lock:
+            if self._channel is None:
+                return False
+            try:
+                self._channel.settimeout(1.0)
+                self._channel.sendall(payload)
+                return True
+            except OSError:
+                self._close_unlocked()
+                return False
+
+    def _recv_reply(self, *, timeout: float) -> bytes | None:
+        with self._lock:
+            if self._channel is None:
+                return None
+            try:
+                self._channel.settimeout(timeout)
+                reply = self._channel.recv(64)
+                return reply if reply else None
+            except TimeoutError:
+                return None
+            except OSError:
+                self._close_unlocked()
+                return None
+
+    def _reset_on_abort(self) -> None:
+        with self._lock:
+            self._close_unlocked()
+
+    def _close_unlocked(self) -> None:
+        if self._channel is not None:
+            try:
+                self._channel.close()
+            except OSError:
+                pass
+            self._channel = None
+        if self._process is not None:
+            if self._process.poll() is None:
+                self._process.terminate()
+                try:
+                    self._process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self._process.kill()
+                    self._process.wait()
+            self._process = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()
 
 
 def _kill_and_reap(process: subprocess.Popen) -> None:
@@ -131,9 +341,11 @@ class Capture:
     """
 
     def __init__(self, path: Path, on_level: Callable[[float], None] | None = None,
-                 on_error: Callable[[], None] | None = None, *, device: str | None = None):
+                 on_error: Callable[[], None] | None = None, *, device: str | None = None,
+                 audio_client: AudioClient | None = None):
         self.path = path
         self._device = device
+        self._audio_client = audio_client
         self._on_level = on_level
         self._on_error = on_error
         self._stop = threading.Event()
@@ -237,10 +449,23 @@ class Capture:
             os.close(fd)
 
     def _run_workers(self, fd: int) -> None:
-        encoder = _spawn(_encoder_command(), stdin=subprocess.PIPE, stdout=fd)
+        source = None
+        if (self._audio_client is not None
+                and _source_command is _DEFAULT_SOURCE_COMMAND
+                and _spawn is _DEFAULT_SPAWN):
+            # Start PipeWire capture first so stream open overlaps FFmpeg startup.
+            source = self._audio_client.open_stream(self._device)
         try:
-            command = _source_command() if self._device is None else _source_command(self._device)
-            source = _spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            encoder = _spawn(_encoder_command(), stdin=subprocess.PIPE, stdout=fd)
+        except BaseException:
+            if source is not None:
+                source.stdout.close()
+                _kill_and_reap(source)
+            raise
+        try:
+            if source is None:
+                command = _source_command() if self._device is None else _source_command(self._device)
+                source = _spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
             try:
                 if self._on_level is not None:
                     threading.Thread(target=self._deliver_levels, name="depose-capture-level",

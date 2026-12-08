@@ -32,10 +32,37 @@ class Target:
     xwayland: bool | None = None
 
 
+_SUBPROCESS_RUN = subprocess.run
+
+
+def _hyprland_ipc(command: bytes, *, timeout: float = 2.0) -> bytes | None:
+    if subprocess.run is not _SUBPROCESS_RUN:
+        return None
+    signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not signature:
+        return None
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    sock_path = os.path.join(runtime, "hypr", signature, ".socket.sock")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+            channel.settimeout(timeout)
+            channel.connect(sock_path)
+            channel.sendall(command)
+            chunks = []
+            while block := channel.recv(65536):
+                chunks.append(block)
+            return b"".join(chunks)
+    except OSError:
+        return None
+
+
 def focused_target():
     try:
-        query = subprocess.run(["hyprctl", "-j", "activewindow"], capture_output=True, check=True, timeout=2)
-        data = json.loads(query.stdout)
+        raw = _hyprland_ipc(b"j/activewindow")
+        if raw is None:
+            query = subprocess.run(["hyprctl", "-j", "activewindow"], capture_output=True, check=True, timeout=2)
+            raw = query.stdout
+        data = json.loads(raw)
         address, pid = data["address"], data["pid"]
         if re.fullmatch(r"0x[0-9a-fA-F]+", address) and type(pid) is int and pid > 0:
             app = str(data.get("class") or "")
@@ -122,6 +149,11 @@ def _dispatch(target, chord):
         raise PasteError("paste-focus-changed", "Destination changed")
     shortcut = (f'hl.dsp.send_shortcut({{mods="{chord.mods}",key="{chord.key}",'
                 f'window="address:{target.address}"}})')
+    raw = _hyprland_ipc(f"/dispatch {shortcut}".encode("utf-8"))
+    if raw is not None:
+        if raw.strip().lower() != b"ok":
+            raise PasteError("paste-dispatch-refused", "Compositor did not accept paste")
+        return
     try:
         result = subprocess.run(["hyprctl", "dispatch", shortcut], capture_output=True, timeout=2)
     except (OSError, subprocess.SubprocessError) as exc:

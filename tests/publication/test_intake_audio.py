@@ -483,3 +483,69 @@ for offset in range(0, len(data), 64):
     capture.start()
     assert capture.finish() == path
     assert len(_decode(path)) == 9600
+
+
+def test_native_edge_pdeath_and_audio_helpers_build_strict_and_round_trip(tmp_path):
+    import socket as sock_mod
+    from depose import intake_pill
+
+    edge = tmp_path / "depose-dictation-edge"
+    pdeath = tmp_path / "depose-pdeath-exec"
+    audio_helper = tmp_path / "depose-intake-audio"
+    intake_pill.build_edge(edge, strict=True)
+    intake_pill.build_pdeath_exec(pdeath, strict=True)
+    intake_pill.build_audio_helper(audio_helper, strict=True)
+
+    # Verify depose-pdeath-exec execs cleanly when parent PID matches and refuses mismatch.
+    ran = subprocess.run([pdeath, str(os.getpid()), sys.executable, "-c", "print('ok')"],
+                         capture_output=True, text=True, check=True)
+    assert ran.stdout.strip() == "ok"
+    mismatch = subprocess.run([pdeath, "1", sys.executable, "-c", "print('bad')"], capture_output=True)
+    assert mismatch.returncode == 127
+
+    # Verify depose-dictation-edge SEQPACKET protocol parity for start, stop, status, paste, and error.
+    sock_path = tmp_path / "depose-intake.sock"
+    received = []
+    replies = [
+        {"id": "take-1", "state": "recording"},
+        {"id": "take-1", "state": "finishing"},
+        {"state": "idle", "recording": None, "pending": []},
+        {"id": "take-1", "state": "queued"},
+        {"error": "No transcript available to reinsert"},
+    ]
+
+    def serve(listener):
+        with listener:
+            for reply in replies:
+                conn, _ = listener.accept()
+                with conn:
+                    received.append(json.loads(conn.recv(4096)))
+                    conn.sendall(json.dumps(reply).encode())
+
+    listener = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_SEQPACKET)
+    listener.bind(str(sock_path))
+    listener.listen(8)
+    thread = threading.Thread(target=serve, args=(listener,), daemon=True)
+    thread.start()
+    env = {**os.environ, "XDG_RUNTIME_DIR": str(tmp_path)}
+    try:
+        for action, expected in (
+            ("start", replies[0]),
+            ("stop", replies[1]),
+            ("status", replies[2]),
+            ("paste", replies[3]),
+        ):
+            res = subprocess.run([edge, action], env=env, capture_output=True, text=True, check=True)
+            assert json.loads(res.stdout) == expected
+        err = subprocess.run([edge, "paste"], env=env, capture_output=True, text=True)
+        assert err.returncode == 1
+        assert "No transcript available to reinsert" in err.stderr
+    finally:
+        thread.join(timeout=5)
+
+    assert received[0]["action"] == "start" and type(received[0]["edge_tick"]) is int and received[0]["edge_tick"] >= 0
+    assert received[1]["action"] == "stop" and type(received[1]["edge_tick"]) is int and received[1]["edge_tick"] >= 0
+    assert received[2] == {"action": "status"}
+    assert received[3] == {"action": "paste"}
+    assert received[4] == {"action": "paste"}
+

@@ -1,5 +1,6 @@
 """Build the optional native desktop indicator from its packaged sources."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -81,6 +82,34 @@ def build_customizer(output, strict=None):
 
 def build_mic_picker(output, strict=None):
     _build(output, _MIC_PICKER, layer_shell=False, presets=False, use_gishur=True, strict=strict)
+
+
+def build_edge(output, strict=None):
+    _build_simple(output, "edge.c", strict=strict)
+
+
+def build_pdeath_exec(output, strict=None):
+    _build_simple(output, "pdeath_exec.c", strict=strict)
+
+
+def build_audio_helper(output, strict=None):
+    _build_simple(output, "audio.c", packages=("libpulse",), strict=strict)
+
+
+def _build_simple(output, filename, *, packages=(), strict=None):
+    cflags = shlex.split(pkg_config("--cflags", *packages)) if packages else []
+    libs = shlex.split(pkg_config("--libs", *packages)) if packages else []
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    strict_flags = _STRICT_C_FLAGS if _strict_enabled(strict) else ()
+    output = Path(output).absolute()
+    source = _SOURCE / filename
+    with TemporaryDirectory(prefix=".depose-helper-", dir=output.parent) as temporary:
+        binary = Path(temporary) / output.name
+        subprocess.run([
+            *cc, *_BASE_C_FLAGS, *strict_flags, *cflags,
+            str(source), "-o", str(binary), *libs,
+        ], check=True)
+        binary.replace(output)
 
 
 def _build(output, sources, *, layer_shell, presets, use_gishur=False, strict=None):
@@ -212,6 +241,40 @@ def ensure_customizer():
         extra=json.dumps(_customizer_presets(), sort_keys=True).encode(),
         use_gishur=True,
     )
+
+
+def _ensure_simple_helper(name, filename, builder, *, packages=()):
+    if binary := shutil.which(Path(sys.argv[0]).absolute().with_name(name)) or shutil.which(name):
+        return Path(binary)
+    try:
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "depose" / "indicator"
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = cache.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        digest = hashlib.sha256(Path(__file__).read_bytes())
+        source = _SOURCE / filename
+        digest.update(filename.encode() + b"\0" + source.read_bytes())
+        for package in packages:
+            digest.update(pkg_config("--modversion", package).encode() + b"\0")
+        output = cache / f"{name}-{digest.hexdigest()}"
+        if output.is_file():
+            return output
+        with (cache / f".{name}.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not output.is_file():
+                builder(output)
+        return output
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def ensure_pdeath_exec():
+    return _ensure_simple_helper("depose-pdeath-exec", "pdeath_exec.c", build_pdeath_exec)
+
+
+def ensure_audio_helper():
+    return _ensure_simple_helper("depose-intake-audio", "audio.c", build_audio_helper, packages=("libpulse",))
 
 
 def ensure_mic_picker():

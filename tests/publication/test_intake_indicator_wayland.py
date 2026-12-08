@@ -719,7 +719,7 @@ def test_customizer_cursor_shapes_scroll_and_fallback(customizer, binaries, vulk
                 assert server.wait(timeout=5) == 0
 
 
-def test_wayland_pacing_resize_auto_hide_and_idle_rss(binaries, vulkan, tmp_path):
+def test_wayland_pacing_resize_auto_hide_and_warm_reuse(binaries, vulkan, tmp_path):
     with compositor_session(binaries, vulkan, tmp_path, "fractional") as client:
         client.socket.send(b"unparseable")
         client.send("unknown")
@@ -729,6 +729,8 @@ def test_wayland_pacing_resize_auto_hide_and_idle_rss(binaries, vulkan, tmp_path
         assert client.event() == "show"
         frame = client.present()
         assert frame[:4] == (456, 140, 1, 1)
+        renderer = client.children()
+        assert len(renderer) == 1
         client.quiet()
 
         client.send("recording", .8)
@@ -754,9 +756,30 @@ def test_wayland_pacing_resize_auto_hide_and_idle_rss(binaries, vulkan, tmp_path
         assert first_hide_frame[:4] == (684, 210, 1, 1)
         assert time.monotonic() - delivered_at >= 3.45
         assert client.event() == "hide"
+        # Default warm mode keeps the same renderer resident for instant re-show.
+        assert client.children() == renderer
+        started = time.monotonic()
+        client.send("starting")
+        assert client.event() == "show"
+        assert client.present()[:4] == (456, 140, 1, 1)
+        warm_ms = (time.monotonic() - started) * 1000
+        print(f"warm re-show time to first present: {warm_ms:.1f} ms")
+        assert client.children() == renderer
+        client.send("idle")
+        assert client.event() == "hide"
+
+
+def test_wayland_release_on_hide_reclaims_idle_rss(binaries, vulkan, tmp_path):
+    env = {"DEPOSE_INDICATOR_RELEASE_ON_HIDE": "1"}
+    with compositor_session(binaries, vulkan, tmp_path, "fractional", env) as client:
+        client.send("starting")
+        assert client.event() == "show"
+        assert client.present()[:4] == (456, 140, 1, 1)
+        client.send("idle")
+        assert client.event() == "hide"
         client.renderer_gone()
         rss = client.rss()
-        print(f"post-hide resident VmRSS {rss} KiB")
+        print(f"release-on-hide idle VmRSS {rss} KiB")
         assert rss > 0
         # Instrumentation adds its runtime's memory to the resident process.
         if not any(flag.startswith("-fsanitize=") for flag in shlex.split(os.environ.get("CC", ""))):
@@ -773,30 +796,53 @@ def test_wayland_theme_while_idle_visible_and_after_renderer_exit(binaries, vulk
     with compositor_session(binaries, vulkan, tmp_path, "theme") as client:
         theme(client, "dark", 44)
         client.quiet(.15)
+        client.send("recording")
+        assert client.event() == "show"
+        dark = client.present()
+        assert dark[3] == 0 and dark[-2] == 44 and dark[-1] < 65
+        renderer = client.children()
+        assert len(renderer) == 1
+
+        theme(client, "light", 196)
+        light = client.present()
+        assert light[3] == 0 and light[-2] == 196 and light[-1] > 190
+        assert client.children() == renderer
+        client.send("idle")
+        assert client.event() == "hide"
+        assert client.children() == renderer
+
+        client.send("recording")
+        assert client.event() == "show"
+        assert client.present()[-2:] == light[-2:]
+        assert client.children() == renderer
+        client.send("idle")
+        assert client.event() == "hide"
+
+    with compositor_session(binaries, vulkan, tmp_path, "theme",
+                            {"DEPOSE_INDICATOR_RELEASE_ON_HIDE": "1"}) as client:
+        theme(client, "dark", 44)
+        client.quiet(.15)
         assert client.children() == []
         rss = client.rss()
-        print(f"theme-only idle VmRSS {rss} KiB")
+        print(f"theme-only release-on-hide idle VmRSS {rss} KiB")
         if not any(flag.startswith("-fsanitize=") for flag in shlex.split(os.environ.get("CC", ""))):
             assert 0 < rss <= 5120
         client.send("recording")
         assert client.event() == "show"
         dark = client.present()
         assert dark[3] == 0 and dark[-2] == 44 and dark[-1] < 65
-        renderer = client.children()
-
         theme(client, "light", 196)
         light = client.present()
         assert light[3] == 0 and light[-2] == 196 and light[-1] > 190
-        assert client.children() == renderer and len(renderer) == 1
         client.send("idle")
         assert client.event() == "hide"
         client.renderer_gone()
-
         client.send("recording")
         assert client.event() == "show"
         assert client.present()[-2:] == light[-2:]
         client.send("idle")
         assert client.event() == "hide"
+        client.renderer_gone()
 
 
 def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):
@@ -804,6 +850,8 @@ def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):
         client.send("failed", text="Microphone unavailable")
         assert client.event() == "show"
         assert client.present()[:4] == (912, 280, 2, 1)
+        renderer = client.children()
+        assert len(renderer) == 1
         client.control("i")
         client.control("f")
         assert client.settle(client.present())[:4] == (456, 140, 1, 0)
@@ -819,9 +867,10 @@ def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):
         client.send("starting")
         assert client.event() == "show"
         assert client.present()[:4] == (912, 280, 2, 1)
+        assert client.children() == renderer
         client.send("idle")
         assert client.event() == "hide"
-        client.renderer_gone()
+        assert client.children() == renderer
 
 
 def test_wayland_output_enter_leave_and_hot_unplug_on_v4(binaries, vulkan, tmp_path):
@@ -829,13 +878,14 @@ def test_wayland_output_enter_leave_and_hot_unplug_on_v4(binaries, vulkan, tmp_p
         client.send("starting")
         assert client.event() == "show"
         assert client.present()[:4] == (912, 280, 2, 1)
+        renderer = client.children()
         for command, scale in (("e", 3), ("l", 2), ("e", 3), ("u", 2), ("o", 1)):
             client.control(command)
             client.control("f")
             assert client.present()[:4] == (456 * scale, 140 * scale, scale, 1)
         client.send("idle")
         assert client.event() == "hide"
-        client.renderer_gone()
+        assert client.children() == renderer
 
 
 def test_wayland_closed_leaves_simultaneous_delivery_for_next_renderer(binaries, vulkan, tmp_path):
@@ -881,11 +931,13 @@ def test_wayland_skipped_present_retries_without_callback(binaries, skipping_hel
         assert client.event(timeout=2) == "retried"
         assert client.present()[:4] == (456, 140, 1, 0)
         assert client.present()[:4] == (456, 140, 1, 1)
+        renderer = client.children()
+        assert len(renderer) == 1
         client.control("f")
         assert client.present()[:4] == (456, 140, 1, 1)
         client.send("idle")
         assert client.event() == "hide"
-        client.renderer_gone()
+        assert client.children() == renderer
 
 
 def fake_fontconfig(tmp_path, rows):
@@ -1027,15 +1079,24 @@ def test_wayland_churn(binaries, vulkan, tmp_path):
     with compositor_session(binaries, vulkan, tmp_path, "fractional") as client:
         descriptor_dir = Path(f"/proc/{client.helper.pid}/fd")
         runs = 100
-        for _ in range(runs):
+        renderer = None
+        baseline_renderer_fds = None
+        for i in range(runs):
             client.send("starting")
             assert client.event() == "show"
             assert client.present()[:4] == (456, 140, 1, 1)
+            if renderer is None:
+                renderer = client.children()
+                assert len(renderer) == 1
             client.send("idle")
             assert client.event() == "hide"
-        client.renderer_gone()
-        assert len(list(descriptor_dir.iterdir())) == 5
-        print(f"{runs} Wayland show/present/hide cycles")
+            if i == 5:
+                baseline_renderer_fds = len(list(Path(f"/proc/{renderer[0]}/fd").iterdir()))
+        assert client.children() == renderer
+        assert len(list(descriptor_dir.iterdir())) == 6
+        final_renderer_fds = len(list(Path(f"/proc/{renderer[0]}/fd").iterdir()))
+        assert final_renderer_fds <= baseline_renderer_fds + 1
+        print(f"{runs} warm Wayland show/present/hide cycles (renderer fds: {baseline_renderer_fds} -> {final_renderer_fds})")
 
 
 def test_headless_renderer_exits_cleanly(binaries, vulkan, tmp_path):

@@ -163,6 +163,7 @@ class Controller:
                 self._show("failed", text=_CAPTURE_FAILURES.get(issue, "Microphone unavailable"))
                 raise IntakeError("Microphone unavailable; inspect the saved take") from exc
             self.clocks[take.id] = {"start": received, "audio": time.monotonic_ns()}
+            self._show("recording")
             if self.routes:
                 try:
                     route, keep = self.routes.current()
@@ -176,7 +177,6 @@ class Controller:
             stopped = threading.Event()
             checkpoint = self.checkpoints.submit(self.history.checkpoint, take, stopped)
             self.active = (take, capture, target, stopped, checkpoint)
-            self._show("recording")
             if warm := getattr(self.engine, "warm", None):
                 try:
                     warm()
