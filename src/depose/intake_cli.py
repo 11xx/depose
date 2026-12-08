@@ -489,8 +489,15 @@ def main(argv):
     from .cli import CONFIG_HELP
 
     keys.adopt_environment()
-    parser = argparse.ArgumentParser(prog="depose dictation", description="Capture, transcribe and recover desktop dictation",
-                                     epilog=CONFIG_HELP)
+    parser = argparse.ArgumentParser(
+        prog="depose dictation",
+        description="Capture, transcribe and recover desktop dictation",
+        epilog=(
+            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|stop|paste` "
+            "(installed beside `depose` by `make install-dictation`). "
+            + CONFIG_HELP
+        ),
+    )
     subs = parser.add_subparsers(dest="action", required=True)
     for name, help_text in (("start", "Begin a microphone take"), ("stop", "Seal and transcribe the current take"),
                             ("status", "Show recorder and queue state"), ("list", "List private takes and their paths"),

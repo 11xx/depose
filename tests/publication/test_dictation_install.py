@@ -48,9 +48,10 @@ def test_make_installs_desktop_only_on_request(tmp_path):
     make("install")
     assert log.read_text().splitlines() == ["tool install -e ."]
     assert not (data / "systemd").exists()
-    make("install-dictation")
+    installed = make("install-dictation")
     for name in ("depose-intake-pill", "depose-dictation-edge", "depose-pdeath-exec", "depose-intake-audio"):
         assert (bin_dir / name).is_file()
+    assert f"{bin_dir / 'depose-dictation-edge'} start | stop | paste" in installed.stdout
     units = data / "systemd/user"
     assert (units / "depose-intake.socket").is_file()
     expected_launcher = str(bin_dir / "depose").replace("%", "%%")

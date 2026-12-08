@@ -258,6 +258,13 @@ def test_cli_dictation_paste_uses_fast_edge(monkeypatch):
     assert seen == ["paste"]
 
 
+def test_dictation_help_advertises_native_edge_helper(capsys):
+    assert cli.main(["dictation", "--help"]) == 0
+    out = capsys.readouterr().out
+    assert "depose-dictation-edge" in out
+    assert "--config PATH" in out
+
+
 def test_capture_meter_coalesces_10ms_fragments_into_40ms_windows(tmp_path):
     emitted: list[float] = []
     capture = intake_audio.Capture(tmp_path / "take.opus", on_level=emitted.append)

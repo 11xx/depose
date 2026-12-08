@@ -102,7 +102,7 @@ for a call that leaves no persistent files, or `--retention evidence` to
 keep a job and bundle. Use `plan` with the same arguments to inspect the
 route and quote before dispatch. [Request and setup reference](docs/request.md#retention)
 
-For desktop push-to-talk on Hyprland, run `make install-dictation` in the graphical session. It installs the same CLI, builds the desktop helpers and enables the recorder for this user. See [Depose Dictation](docs/desktop-dictation.md) for key bindings and login setup. For hyprwhspr, see the [socket-activated dictation service](docs/dictation-service.md)
+For desktop push-to-talk on Hyprland, run `make install-dictation` in the graphical session. It installs the same CLI, builds the native desktop helpers (including `depose-dictation-edge` for low-latency `start`/`stop`/`paste` key bindings) and enables the recorder for this user. See [Depose Dictation](docs/desktop-dictation.md) for key bindings and login setup. For hyprwhspr, see the [socket-activated dictation service](docs/dictation-service.md)
 for user units, recovery and spending limits.
 
 `make install` uses uv, pipx or pip; `INSTALLER=uv|pipx|pip` selects one explicitly.

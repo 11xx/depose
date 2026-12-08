@@ -50,7 +50,15 @@ The compositor session must export `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGN
 
 The packaged units are listed by `depose dictation units`. The installer writes its copies under the XDG data directory. User units and drop-ins in the XDG configuration directory take precedence.
 
-Bind a separate shortcut to `depose dictation paste` (or `depose-dictation-edge paste`) to reinsert the latest available words in the focused field. Bind the recording key's press to `depose dictation start` and release to `depose dictation stop`, or invoke `depose-dictation-edge start` and `depose-dictation-edge stop` directly to bypass Python startup latency on key edges. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
+Bind push-to-talk keys to the native `depose-dictation-edge` helper installed beside `depose` (typically `~/.local/bin/depose-dictation-edge`) to avoid Python startup latency on every press and release:
+
+```sh
+depose-dictation-edge start   # key press
+depose-dictation-edge stop    # key release
+depose-dictation-edge paste   # reinsert the latest transcript in the focused field
+```
+
+`depose dictation start`, `depose dictation stop`, and `depose dictation paste` speak the same socket protocol as portable CLI fallbacks when native helpers are not installed. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
 
 ## Select the microphone
 
