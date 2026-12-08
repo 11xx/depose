@@ -98,7 +98,7 @@ static void verify_run(struct studio *s, umber *graphics, float *max_delta) {
     for (int idx = 0; idx < 4; idx++) {
         s->slot = slots[idx];
         refresh_theme(s);
-        (void)studio_frame(s, graphics, STUDIO_WIDTH, STUDIO_HEIGHT, 1.0f, 0.45);
+        (void)studio_frame(s, graphics, STUDIO_WIDTH, STUDIO_HEIGHT, 1.0f, 1.0f, 0.45);
         struct control_box want[CONTROL_COUNT];
         expected_controls(s->slot, want);
         for (enum control id = SYSTEM; id < CONTROL_COUNT; id++) {
@@ -135,7 +135,7 @@ static void verify_run(struct studio *s, umber *graphics, float *max_delta) {
     gishur_solve_config dummy = {.viewport_width = 760.0f, .viewport_height = 600.0f, .mode_flags = GISHUR_MODE_CORE};
     assert(gishur_frame_begin(s->layout, &dummy) == GISHUR_OK);
     s->slot = 0;
-    (void)studio_frame(s, graphics, STUDIO_WIDTH, STUDIO_HEIGHT, 1.0f, 0.45);
+    (void)studio_frame(s, graphics, STUDIO_WIDTH, STUDIO_HEIGHT, 1.0f, 1.0f, 0.45);
     assert(memcmp(saved, s->controls, sizeof(saved)) == 0);
     gishur_frame_abort(s->layout);
 }

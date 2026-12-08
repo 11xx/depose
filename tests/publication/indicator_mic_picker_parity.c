@@ -47,7 +47,7 @@ static void verify_state(struct studio *s, umber *graphics, bool open, int count
     fill_items(s, count);
     s->open = open;
     s->scroll = scroll;
-    (void)studio_frame(s, graphics, PICKER_WIDTH, PICKER_HEIGHT, 1.0f, 0.0);
+    (void)studio_frame(s, graphics, PICKER_WIDTH, PICKER_HEIGHT, 1.0f, 1.0f, 0.0);
 
     check_box("DROPDOWN", s->controls[DROPDOWN], (struct control_box){24.0f, 108.0f, 492.0f, 38.0f}, max_delta);
     check_box("USE_DEFAULT", s->controls[USE_DEFAULT], (struct control_box){24.0f, 326.0f, 112.0f, 30.0f}, max_delta);
@@ -104,7 +104,7 @@ static void verify_run(struct studio *s, umber *graphics, float *max_delta) {
     gishur_solve_config dummy = {.viewport_width = 540.0f, .viewport_height = 374.0f, .mode_flags = GISHUR_MODE_CORE};
     assert(gishur_frame_begin(s->layout, &dummy) == GISHUR_OK);
     s->open = false;
-    (void)studio_frame(s, graphics, PICKER_WIDTH, PICKER_HEIGHT, 1.0f, 0.0);
+    (void)studio_frame(s, graphics, PICKER_WIDTH, PICKER_HEIGHT, 1.0f, 1.0f, 0.0);
     assert(memcmp(saved_controls, s->controls, sizeof(saved_controls)) == 0);
     assert(max_box_delta(saved_menu, s->menu_box) == 0.0f);
     gishur_frame_abort(s->layout);

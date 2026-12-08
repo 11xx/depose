@@ -158,6 +158,36 @@ def test_gishur_layout_box_parity(tmp_path, toolchain, vulkan, monkeypatch):
     assert "mic_picker_parity ok max_delta=0.0000" in mic_run.stdout
 
 
+def test_pointer_precision_conformance(tmp_path, toolchain, monkeypatch):
+    monkeypatch.setenv("PKG_CONFIG_PATH", toolchain)
+    pairs = intake_pill._customizer_presets()
+    literals = ",\n".join(
+        "    {" + ", ".join(json.dumps(json.dumps(theme)) for theme in pair) + "}"
+        for pair in pairs
+    )
+    (tmp_path / "studio_presets.h").write_text(
+        "static const char *const studio_presets[][2] = {\n" + literals + "\n};\n",
+        encoding="ascii",
+    )
+    flags = [
+        "-ffp-contract=off",
+        *shlex.split(intake_pill.pkg_config("--static", "--cflags", "--libs", "umber", "gishur", "json-c")),
+    ]
+    cust_bin = tmp_path / "customize-pointer-precision"
+    compile_c(
+        cust_bin, "-I", tmp_path, "-I", SOURCE,
+        HERE / "indicator_customize_pointer_precision.c", SOURCE / "draw.c", SOURCE / "theme.c", SOURCE / "picker.c",
+        flags=flags,
+    )
+    cust_run = subprocess.run([cust_bin], capture_output=True, text=True, check=True, timeout=20)
+    assert "customize_pointer_precision ok" in cust_run.stdout
+
+    mic_bin = tmp_path / "mic-picker-pointer-precision"
+    compile_c(mic_bin, "-I", SOURCE, HERE / "indicator_mic_picker_pointer_precision.c", flags=flags)
+    mic_run = subprocess.run([mic_bin], capture_output=True, text=True, check=True, timeout=20)
+    assert "mic_picker_pointer_precision ok" in mic_run.stdout
+
+
 @pytest.mark.parametrize("scheme", ["dark", "light"])
 @pytest.mark.parametrize("opened", [False, True], ids=["closed", "open"])
 @pytest.mark.parametrize(("width", "height", "scale"), [(540, 374, 1.0), (1080, 748, 2.0)])

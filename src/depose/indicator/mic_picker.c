@@ -26,13 +26,13 @@ enum {
     MAX_VISIBLE = 4,
     MAX_TEXT = 256,
     DRAW_TEXT_CAP = MAX_TEXT + 8,
-    LAYOUT_MAX_NODES = 64,
+    LAYOUT_MAX_NODES = 256,
     LAYOUT_MAX_ATTACH = 8,
     LAYOUT_MAX_DEPTH = 16,
     LAYOUT_MAX_EVALS = 2048,
     LAYOUT_MAX_TEXT_CALLS = 128,
     LAYOUT_MAX_CACHE = 64,
-    LAYOUT_MEM_BYTES = 57344,
+    LAYOUT_MEM_BYTES = 196608,
 };
 
 enum control {
@@ -60,9 +60,11 @@ enum layout_id {
     LY_HINT,
     LY_DIVIDER,
     LY_MENU_BOX,
+    LY_MENU_VIEWPORT,
     LY_SCROLL_TRACK,
-    LY_ITEM_TITLE_BASE = 96,
-    LY_ITEM_SUB_BASE = 112,
+    LY_MENU_ROW_BASE = 256,
+    LY_MENU_TITLE_BASE = 384,
+    LY_MENU_SUB_BASE = 512,
     LY_ANON_BASE = 1000,
 };
 
@@ -95,6 +97,11 @@ struct layout_builder {
     gishur_status status;
 };
 
+struct depose_snap_ctx {
+    float origin_x;
+    float origin_y;
+};
+
 struct item {
     bool is_default;
     bool available;
@@ -115,9 +122,12 @@ struct studio {
     enum control focus;
     enum control hover;
     enum control pressed;
+    float scale_x, scale_y, origin_x, origin_y;
     struct control_box controls[CONTROL_COUNT];
     struct control_box menu_box;
     umber_command commands[192];
+    int32_t clips[4];
+    uint32_t clip_count;
     uint32_t count;
     char draw_text[24][DRAW_TEXT_CAP];
     int text_used;
@@ -235,38 +245,127 @@ static void activate(struct studio *s, enum control id) {
     }
 }
 
-static bool contains(struct control_box b, float x, float y) {
-    return b.w > 0.0f && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+static float positive_scale(float value) {
+    return isfinite(value) && value > 0.0f ? value : 1.0f;
 }
 
-static enum control hit(const struct studio *s, float x, float y) {
+static umber_rect snap_ui_rect(const struct studio *s, float x, float y, float w, float h) {
+    float sx = positive_scale(s->scale_x);
+    float sy = positive_scale(s->scale_y);
+    umber_rect r = umber_snap_rect(x, y, w, h, sx, sy);
+    if (r.w > 0.0f && r.h > 0.0f) {
+        r.x += s->origin_x;
+        r.y += s->origin_y;
+    }
+    return r;
+}
+
+static gishur_rect depose_snap_gishur_rect(void *user_data, gishur_rect logical_rect,
+                                           float scale_x, float scale_y) {
+    const struct depose_snap_ctx *ctx = user_data;
+    umber_rect snapped = umber_snap_rect(logical_rect.x, logical_rect.y,
+                                         logical_rect.width, logical_rect.height,
+                                         scale_x, scale_y);
+    if (snapped.w <= 0.0f || snapped.h <= 0.0f) {
+        return (gishur_rect){0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    float ox = ctx ? ctx->origin_x : 0.0f;
+    float oy = ctx ? ctx->origin_y : 0.0f;
+    return (gishur_rect){snapped.x + ox, snapped.y + oy, snapped.w, snapped.h};
+}
+
+static gishur_hit_config make_hit_config(const struct studio *s, struct depose_snap_ctx *snap_ctx) {
+    snap_ctx->origin_x = s->origin_x;
+    snap_ctx->origin_y = s->origin_y;
+    gishur_hit_config cfg = gishur_hit_config_default();
+    cfg.scale_x = positive_scale(s->scale_x);
+    cfg.scale_y = positive_scale(s->scale_y);
+    cfg.snap = depose_snap_gishur_rect;
+    cfg.snap_user_data = snap_ctx;
+    return cfg;
+}
+
+static void publish_controls(struct studio *s, const gishur_frame *layout);
+
+static void sync_menu_scroll(struct studio *s) {
+    if (!s->open || !s->layout) {
+        return;
+    }
+    gishur_scroll_update upd = {
+        .id = gishur_id_make(LY_MENU_VIEWPORT),
+        .offset_x = 0.0f,
+        .offset_y = (float)s->scroll * 38.0f,
+    };
+    gishur_frame updated = {0};
+    if (gishur_reposition_scrolls(s->layout, &upd, 1U, &updated) == GISHUR_OK) {
+        publish_controls(s, &updated);
+    }
+}
+
+static bool hit_query(const struct studio *s, float px, float py,
+                      enum control *out_control, bool *out_in_menu) {
+    *out_control = NO_CONTROL;
+    *out_in_menu = false;
+    if (!s->layout) {
+        return false;
+    }
+    struct depose_snap_ctx snap_ctx = {0};
+    gishur_hit_config cfg = make_hit_config(s, &snap_ctx);
+    gishur_hit_result hits[32];
+    uint32_t total = gishur_ctx_hit_test_all(s->layout, px, py, &cfg, hits,
+                                             (uint32_t)(sizeof(hits) / sizeof(hits[0])));
+    uint32_t count = total < (uint32_t)(sizeof(hits) / sizeof(hits[0]))
+                         ? total
+                         : (uint32_t)(sizeof(hits) / sizeof(hits[0]));
     if (s->open) {
-        for (enum control id = ITEM_FIRST; id <= ITEM_LAST; id++) {
-            if (contains(s->controls[id], x, y)) {
-                return id;
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t val = hits[i].id.value;
+            if (val >= (uint64_t)LY_MENU_ROW_BASE &&
+                val < (uint64_t)(LY_MENU_ROW_BASE + s->item_count)) {
+                int idx = (int)(val - (uint64_t)LY_MENU_ROW_BASE);
+                int slot = idx - s->scroll;
+                *out_in_menu = true;
+                if (slot >= 0 && slot < MAX_VISIBLE) {
+                    *out_control = (enum control)(ITEM_FIRST + slot);
+                }
+                return true;
+            }
+            if (val == LY_MENU_BOX || val == LY_MENU_VIEWPORT || val == LY_SCROLL_TRACK) {
+                *out_in_menu = true;
+                return true;
+            }
+            if (val == (uint64_t)DROPDOWN) {
+                *out_control = DROPDOWN;
+                return true;
             }
         }
-        if (contains(s->controls[DROPDOWN], x, y)) {
-            return DROPDOWN;
-        }
-        return NO_CONTROL;
+        return false;
     }
-    for (enum control id = DROPDOWN; id <= SAVE; id++) {
-        if (contains(s->controls[id], x, y)) {
-            return id;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t val = hits[i].id.value;
+        if (val >= (uint64_t)DROPDOWN && val <= (uint64_t)SAVE) {
+            *out_control = (enum control)val;
+            return true;
         }
     }
-    return NO_CONTROL;
+    return false;
 }
 
-bool studio_pointer(struct studio *s, float x, float y, int button) {
+static enum control hit(const struct studio *s, float px, float py) {
+    enum control id = NO_CONTROL;
+    bool in_menu = false;
+    (void)hit_query(s, px, py, &id, &in_menu);
+    return id;
+}
+
+bool studio_pointer(struct studio *s, float px, float py, int button) {
     if (button < 0) {
         enum control prev = s->hover;
-        s->hover = hit(s, x, y);
+        s->hover = hit(s, px, py);
         return s->hover != prev;
     }
     if (button == 0) {
-        enum control id = hit(s, x, y);
+        enum control id = hit(s, px, py);
         s->hover = id;
         if (s->pressed && s->pressed == id) {
             activate(s, id);
@@ -274,9 +373,11 @@ bool studio_pointer(struct studio *s, float x, float y, int button) {
         s->pressed = NO_CONTROL;
         return true;
     }
-    enum control id = hit(s, x, y);
+    enum control id = NO_CONTROL;
+    bool in_menu = false;
+    (void)hit_query(s, px, py, &id, &in_menu);
     s->hover = id;
-    if (s->open && id == NO_CONTROL && !contains(s->menu_box, x, y)) {
+    if (s->open && id == NO_CONTROL && !in_menu) {
         s->open = false;
         s->pressed = NO_CONTROL;
         s->focus = DROPDOWN;
@@ -303,7 +404,11 @@ bool studio_scroll(struct studio *s, float delta) {
     int prev = s->scroll;
     s->scroll += delta > 0.0f ? 1 : -1;
     clamp_scroll(s);
-    return s->scroll != prev;
+    if (s->scroll != prev) {
+        sync_menu_scroll(s);
+        return true;
+    }
+    return false;
 }
 
 enum studio_cursor studio_cursor(const struct studio *s) {
@@ -496,6 +601,7 @@ static void build_popover_layout(struct layout_builder *b, gishur_node_idx root,
                                  const struct studio *s) {
     int visible = s->item_count < MAX_VISIBLE ? s->item_count : MAX_VISIBLE;
     bool scrollable = s->item_count > MAX_VISIBLE;
+    float viewport_h = (float)visible * 38.0f;
 
     gishur_attach pop = {
         .kind = GISHUR_ATTACH_POPOVER,
@@ -518,21 +624,43 @@ static void build_popover_layout(struct layout_builder *b, gishur_node_idx root,
     menu.algo = GISHUR_ALGO_POPOVER;
     menu.axis = GISHUR_AXIS_HORIZONTAL;
     menu.width = gishur_size_fixed(492.0f);
-    menu.height = gishur_size_fit(0.0f, 0.0f);
+    menu.height = gishur_size_fixed(viewport_h + 8.0f);
     menu.padding = gishur_edges_all(4.0f);
     menu.attach = ai;
     gishur_node_idx mi = push_node(b, &menu);
 
-    gishur_node_idx col = push_box(b, next_anon_id(b), mi, GISHUR_AXIS_VERTICAL,
-                                   gishur_size_grow(0.0f, 0.0f), gishur_size_fit(0.0f, 0.0f),
-                                   gishur_edges_all(0.0f), 0.0f);
-    for (int i = 0; i < visible; i++) {
-        gishur_node_idx row = push_box(b, gishur_id_make((uint64_t)(ITEM_FIRST + i)), col, GISHUR_AXIS_VERTICAL,
-                                       gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(38.0f),
+    gishur_attach sc = {
+        .kind = GISHUR_ATTACH_CLIP_SCROLL,
+        .flags = GISHUR_SCROLL_CLIP_X | GISHUR_SCROLL_CLIP_Y,
+        .topology = gishur_topology_empty(),
+        .data.scroll = {
+            .scroll_x = 0.0f,
+            .scroll_y = (float)s->scroll * 38.0f,
+            .content_width = 0.0f,
+            .content_height = (float)s->item_count * 38.0f,
+        },
+    };
+    gishur_attach_idx sai = gishur_attach_idx_invalid();
+    if (b->status == GISHUR_OK) {
+        b->status = gishur_attach_push(b->ctx, &sc, &sai);
+    }
+
+    gishur_decl col = gishur_decl_default(gishur_id_make(LY_MENU_VIEWPORT), mi);
+    col.axis = GISHUR_AXIS_VERTICAL;
+    col.width = gishur_size_grow(0.0f, 0.0f);
+    col.height = gishur_size_fixed(viewport_h);
+    col.flags = GISHUR_DECL_CLIP;
+    col.attach = sai;
+    gishur_node_idx ci = push_node(b, &col);
+
+    for (int idx = 0; idx < s->item_count; idx++) {
+        gishur_node_idx row = push_box(b, gishur_id_make((uint64_t)(LY_MENU_ROW_BASE + idx)), ci,
+                                       GISHUR_AXIS_VERTICAL, gishur_size_grow(0.0f, 0.0f),
+                                       gishur_size_fixed(38.0f),
                                        gishur_edges_make(14.0f, 4.0f, 3.0f, 0.0f), 0.0f);
-        (void)push_box(b, gishur_id_make((uint64_t)(LY_ITEM_TITLE_BASE + i)), row, GISHUR_AXIS_HORIZONTAL,
+        (void)push_box(b, gishur_id_make((uint64_t)(LY_MENU_TITLE_BASE + idx)), row, GISHUR_AXIS_HORIZONTAL,
                        gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(17.0f), gishur_edges_all(0.0f), 0.0f);
-        (void)push_box(b, gishur_id_make((uint64_t)(LY_ITEM_SUB_BASE + i)), row, GISHUR_AXIS_HORIZONTAL,
+        (void)push_box(b, gishur_id_make((uint64_t)(LY_MENU_SUB_BASE + idx)), row, GISHUR_AXIS_HORIZONTAL,
                        gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(10.5f * 1.45f), gishur_edges_all(0.0f), 0.0f);
     }
 
@@ -646,8 +774,17 @@ static bool find_box(const gishur_frame *layout, uint64_t id, struct control_box
 
 static void publish_controls(struct studio *s, const gishur_frame *layout) {
     struct control_box next[CONTROL_COUNT] = {0};
-    for (enum control id = DROPDOWN; id < CONTROL_COUNT; id++) {
+    for (enum control id = DROPDOWN; id <= SAVE; id++) {
         (void)find_box(layout, (uint64_t)id, &next[id]);
+    }
+    if (s->open) {
+        int visible = s->item_count < MAX_VISIBLE ? s->item_count : MAX_VISIBLE;
+        for (int i = 0; i < visible; i++) {
+            int idx = s->scroll + i;
+            if (idx >= 0 && idx < s->item_count) {
+                (void)find_box(layout, (uint64_t)(LY_MENU_ROW_BASE + idx), &next[ITEM_FIRST + i]);
+            }
+        }
     }
     struct control_box menu = {0};
     (void)find_box(layout, LY_MENU_BOX, &menu);
@@ -753,32 +890,60 @@ static void draw_menu_popover(struct studio *s, const gishur_frame *layout, umbe
     rect(s, UMBER_FILL, menu.x, menu.y, menu.w, menu.h, 7.0f, c.menu_bg);
     outline(s, menu, 7.0f, c.hover_border);
 
-    int visible = s->item_count < MAX_VISIBLE ? s->item_count : MAX_VISIBLE;
-    for (int i = 0; i < visible; i++) {
-        int idx = s->scroll + i;
-        const struct item *it = &s->items[idx];
-        enum control cid = (enum control)(ITEM_FIRST + i);
-        struct control_box rb = s->controls[cid];
-        if (rb.w <= 0.0f) {
+    uint16_t row_clip = 0U;
+    struct control_box vp = {0};
+    if (find_box(layout, LY_MENU_VIEWPORT, &vp)) {
+        int32_t vp_clip[4] = {0};
+        umber_snap_clip(vp.x, vp.y, vp.w, vp.h, s->scale_x, s->scale_y, vp_clip);
+        if (vp_clip[2] > 0 && vp_clip[3] > 0) {
+            vp_clip[0] += (int32_t)lroundf(s->origin_x);
+            vp_clip[1] += (int32_t)lroundf(s->origin_y);
+            memcpy(s->clips, vp_clip, sizeof(vp_clip));
+            s->clip_count = 1U;
+            row_clip = 1U;
+        }
+    }
+
+    struct depose_snap_ctx snap_ctx = {0};
+    gishur_hit_config hcfg = make_hit_config(s, &snap_ctx);
+    for (int idx = 0; idx < s->item_count; idx++) {
+        gishur_node_idx row_node = gishur_node_idx_invalid();
+        gishur_box rbox;
+        if (!gishur_frame_find_box(layout, gishur_id_make((uint64_t)(LY_MENU_ROW_BASE + idx)),
+                                   &row_node, &rbox)) {
             continue;
         }
+        if (s->layout && !gishur_ctx_node_visible_rect(s->layout, row_node, &hcfg, NULL)) {
+            continue;
+        }
+        if (rbox.width <= 0.0f || s->count + 5U >= (uint32_t)(sizeof(s->commands) / sizeof(s->commands[0]))) {
+            continue;
+        }
+        const struct item *it = &s->items[idx];
+        int slot = idx - s->scroll;
         bool is_sel = idx == s->selected;
-        bool is_hov = s->hover == cid;
+        bool is_hov = (slot >= 0 && slot < MAX_VISIBLE) && s->hover == (enum control)(ITEM_FIRST + slot);
         if (is_sel || is_hov) {
-            rect(s, UMBER_FILL, rb.x, rb.y, rb.w, rb.h, 5.0f, is_sel ? c.selected : c.hover);
+            umber_command *bg = rect(s, UMBER_FILL, rbox.x, rbox.y, rbox.width, rbox.height, 5.0f,
+                                     is_sel ? c.selected : c.hover);
+            bg->clip = row_clip;
         }
         if (is_sel) {
-            rect(s, UMBER_FILL, rb.x + 4.0f, rb.y + 8.0f, 3.0f, rb.h - 16.0f, 1.5f, c.tint);
+            umber_command *bar = rect(s, UMBER_FILL, rbox.x + 4.0f, rbox.y + 8.0f, 3.0f, rbox.height - 16.0f,
+                                      1.5f, c.tint);
+            bar->clip = row_clip;
         }
         struct control_box t1b = {0};
         struct control_box t2b = {0};
-        if (find_box(layout, (uint64_t)(LY_ITEM_TITLE_BASE + i), &t1b)) {
+        if (find_box(layout, (uint64_t)(LY_MENU_TITLE_BASE + idx), &t1b)) {
             const char *t1 = fit_text(s, graphics, scale, 12.5f, t1b.w - 6.0f, it->title);
             label(s, t1, t1b.x, t1b.y, t1b.w, 12.5f, c.ink);
+            s->commands[s->count - 1U].clip = row_clip;
         }
-        if (find_box(layout, (uint64_t)(LY_ITEM_SUB_BASE + i), &t2b)) {
+        if (find_box(layout, (uint64_t)(LY_MENU_SUB_BASE + idx), &t2b)) {
             const char *t2 = fit_text(s, graphics, scale, 10.5f, t2b.w - 6.0f, it->subtitle);
             label(s, t2, t2b.x, t2b.y, t2b.w, 10.5f, it->available ? c.quiet : c.warn);
+            s->commands[s->count - 1U].clip = row_clip;
         }
     }
 
@@ -830,20 +995,53 @@ static void draw_status_card(struct studio *s, const gishur_frame *layout, umber
     }
 }
 
-umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, float display_scale, double now) {
-    (void)display_scale;
+static void compute_viewport_transform(int pixel_w, int pixel_h, float surface_sx, float surface_sy,
+                                       float *ui_sx, float *ui_sy, float *origin_x, float *origin_y) {
+    float sx = positive_scale(surface_sx);
+    float sy = positive_scale(surface_sy);
+    int pw = pixel_w > 0 ? pixel_w : PICKER_WIDTH;
+    int ph = pixel_h > 0 ? pixel_h : PICKER_HEIGHT;
+    double logical_w = (double)pw / (double)sx;
+    double logical_h = (double)ph / (double)sy;
+    double fit_x = logical_w / (double)PICKER_WIDTH;
+    double fit_y = logical_h / (double)PICKER_HEIGHT;
+    if (fabs(fit_x - 1.0) < 1e-4 && fabs(fit_y - 1.0) < 1e-4) {
+        *ui_sx = sx;
+        *ui_sy = sy;
+        *origin_x = 0.0f;
+        *origin_y = 0.0f;
+        return;
+    }
+    double fit = fit_x < fit_y ? fit_x : fit_y;
+    *ui_sx = (float)(fit * (double)sx);
+    *ui_sy = (float)(fit * (double)sy);
+    if (fabs(fit_x - fit_y) <= 1e-4 * fmax(fit_x, fit_y)) {
+        *origin_x = 0.0f;
+        *origin_y = 0.0f;
+        return;
+    }
+    float logical_ox = (float)((logical_w - (double)PICKER_WIDTH * fit) * 0.5);
+    float logical_oy = (float)((logical_h - (double)PICKER_HEIGHT * fit) * 0.5);
+    *origin_x = umber_snap_edge(logical_ox, sx);
+    *origin_y = umber_snap_edge(logical_oy, sy);
+}
+
+umber_frame studio_frame(struct studio *s, umber *graphics, int pixel_w, int pixel_h,
+                         float scale_x, float scale_y, double now) {
     (void)now;
     s->count = 0;
+    s->clip_count = 0;
+    memset(s->clips, 0, sizeof(s->clips));
     s->text_used = 0;
 
-    float scale = fminf((float)w / (float)PICKER_WIDTH, (float)h / (float)PICKER_HEIGHT);
-    float ox = ((float)w - (float)PICKER_WIDTH * scale) * 0.5f;
-    float oy = ((float)h - (float)PICKER_HEIGHT * scale) * 0.5f;
+    compute_viewport_transform(pixel_w, pixel_h, scale_x, scale_y,
+                               &s->scale_x, &s->scale_y, &s->origin_x, &s->origin_y);
+    float scalar_scale = fminf(s->scale_x, s->scale_y);
     struct chrome c = chrome(s->light);
     const struct item *cur = &s->items[s->selected];
 
     gishur_frame layout = {0};
-    if (solve_picker_layout(s, graphics, scale, &layout) == GISHUR_OK) {
+    if (solve_picker_layout(s, graphics, scalar_scale, &layout) == GISHUR_OK) {
         publish_controls(s, &layout);
     } else if (s->layout) {
         layout = gishur_committed_frame(s->layout);
@@ -867,16 +1065,16 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, float 
 
     struct control_box tbox = {0};
     if (find_box(&layout, LY_TRIGGER_TEXT, &tbox)) {
-        const char *trigger_text = fit_text(s, graphics, scale, 13.5f, tbox.w - 4.0f, cur->title);
+        const char *trigger_text = fit_text(s, graphics, scalar_scale, 13.5f, tbox.w - 4.0f, cur->title);
         label(s, trigger_text, tbox.x, tbox.y, tbox.w, 13.5f, c.ink);
     }
     label_node(s, &layout, LY_CHEVRON, s->open ? "^" : "v", 18.0f, 13.5f, c.quiet);
 
-    draw_status_card(s, &layout, graphics, scale, c, cur);
+    draw_status_card(s, &layout, graphics, scalar_scale, c, cur);
 
     struct control_box hbox = {0};
     if (find_box(&layout, LY_HINT, &hbox)) {
-        const char *hint = fit_text(s, graphics, scale, 11.5f, hbox.w, s->config_hint);
+        const char *hint = fit_text(s, graphics, scalar_scale, 11.5f, hbox.w, s->config_hint);
         label(s, hint, hbox.x, hbox.y, hbox.w, 11.5f, c.quiet);
     }
 
@@ -887,22 +1085,32 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, float 
     button(s, &layout, c, USE_DEFAULT, "Use default", false);
     button(s, &layout, c, CANCEL, "Cancel", false);
     button(s, &layout, c, SAVE, "Save", true);
-    draw_menu_popover(s, &layout, graphics, scale, c);
+    draw_menu_popover(s, &layout, graphics, scalar_scale, c);
 
     for (uint32_t i = 0; i < s->count; i++) {
         umber_command *cmd = &s->commands[i];
-        cmd->x = cmd->x * scale + ox;
-        cmd->y = cmd->y * scale + oy;
-        cmd->w *= scale;
-        cmd->h *= scale;
+        if (cmd->kind == UMBER_FILL || cmd->kind == UMBER_BORDER ||
+            cmd->kind == UMBER_GRADIENT || cmd->kind == UMBER_SHADOW) {
+            umber_rect r = snap_ui_rect(s, cmd->x, cmd->y, cmd->w, cmd->h);
+            cmd->x = r.x;
+            cmd->y = r.y;
+            cmd->w = r.w;
+            cmd->h = r.h;
+        } else {
+            cmd->x = umber_snap_edge(cmd->x, s->scale_x) + s->origin_x;
+            cmd->y = umber_snap_edge(cmd->y, s->scale_y) + s->origin_y;
+            cmd->w *= s->scale_x;
+            cmd->h *= s->scale_y;
+        }
         for (int corner = 0; corner < 4; corner++) {
-            cmd->radii[corner] *= scale;
+            cmd->radii[corner] *= scalar_scale;
         }
         if (cmd->kind == UMBER_TEXT || cmd->kind == UMBER_SHADOW || cmd->kind == UMBER_BORDER) {
-            cmd->p[0] *= scale;
+            cmd->p[0] *= scalar_scale;
         }
     }
-    return (umber_frame){.commands = s->commands, .count = s->count, .clear = c.background};
+    return (umber_frame){.commands = s->commands, .count = s->count, .clear = c.background,
+                         .clips = s->clip_count ? s->clips : NULL, .clip_count = s->clip_count};
 }
 
 umber *studio_graphics(umber_backend *backend, char *why, size_t capacity) {
@@ -962,7 +1170,7 @@ static int offscreen(struct studio *s, const char *path, int width, int height, 
     umber *graphics = backend ? studio_graphics(backend, why, sizeof(why)) : NULL;
     umber_target *target = graphics ? umber_offscreen_target(backend, width, height, why, sizeof(why)) : NULL;
     if (target) {
-        umber_frame frame = studio_frame(s, graphics, width, height, display_scale, 0.0);
+        umber_frame frame = studio_frame(s, graphics, width, height, display_scale, display_scale, 0.0);
         umber_record record;
         umber_target_capture(target);
         bool drawn = umber_draw(graphics, target, &frame, &record) && umber_finish(graphics, &record);

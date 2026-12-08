@@ -283,25 +283,20 @@ static void pointer_at(struct window *w, wl_fixed_t x, wl_fixed_t y) {
     w->pointer_y = (float)wl_fixed_to_double(y);
 }
 
-static void logical_pointer(const struct window *w, float *lx, float *ly) {
-    struct studio_window_spec spec = studio_spec(w->studio);
-    float pw = w->pixel_width > 0 ? (float)w->pixel_width : (float)w->width;
-    float ph = w->pixel_height > 0 ? (float)w->pixel_height : (float)w->height;
-    float bx = w->width > 0 ? w->pointer_x * (pw / (float)w->width) : w->pointer_x;
-    float by = w->height > 0 ? w->pointer_y * (ph / (float)w->height) : w->pointer_y;
-    float scale = fminf(pw / (float)spec.width, ph / (float)spec.height);
-    float ox = (pw - spec.width * scale) / 2.f;
-    float oy = (ph - spec.height * scale) / 2.f;
-    *lx = (bx - ox) / scale;
-    *ly = (by - oy) / scale;
+static void surface_scale(const struct window *w, float *sx, float *sy) {
+    int pw = w->pixel_width > 0 ? w->pixel_width : w->width;
+    int ph = w->pixel_height > 0 ? w->pixel_height : w->height;
+    *sx = (w->width > 0 && pw > 0) ? (float)pw / (float)w->width : 1.0f;
+    *sy = (w->height > 0 && ph > 0) ? (float)ph / (float)w->height : 1.0f;
 }
 
 static void pointer_input(struct window *w, int button) {
     if (!w->configured)
         return;
-    float lx, ly;
-    logical_pointer(w, &lx, &ly);
-    w->dirty |= studio_pointer(w->studio, lx, ly, button);
+    float sx, sy, px, py;
+    surface_scale(w, &sx, &sy);
+    umber_logical_to_pixel(w->pointer_x, w->pointer_y, sx, sy, &px, &py);
+    w->dirty |= studio_pointer(w->studio, px, py, button);
 }
 
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
@@ -580,13 +575,15 @@ static bool repaint(struct window *w, char *why, size_t size) {
     if (!resize(w, why, size))
         return false;
     double now = studio_now();
+    float sx, sy;
+    surface_scale(w, &sx, &sy);
     umber_frame frame = studio_frame(w->studio, w->graphics, w->pixel_width, w->pixel_height,
-                                     w->applied_scale / (float)SCALE_UNIT, now);
+                                     sx, sy, now);
     bool hover_changed = false;
     if (w->pointer_inside) {
-        float lx, ly;
-        logical_pointer(w, &lx, &ly);
-        hover_changed = studio_pointer(w->studio, lx, ly, -1);
+        float px, py;
+        umber_logical_to_pixel(w->pointer_x, w->pointer_y, sx, sy, &px, &py);
+        hover_changed = studio_pointer(w->studio, px, py, -1);
         apply_cursor(w);
     }
     bool animated = studio_animate(w->studio, now);
