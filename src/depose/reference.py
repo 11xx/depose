@@ -47,6 +47,11 @@ A layer that sets a common `regions` field replaces what an earlier layer set fo
 engine under `regions.ENGINE`.
 The [local dictation service](dictation-service.md) reads its spending limits from
 `[service]` in settings and its optional worker expiry from `[setups.NAME.service]`.
+URL acquisition diagnostics and optional self-updates read `[yt_dlp]` in settings
+(`update = "prompt" | "auto" | "never"`, `prompt_timeout_seconds`, and `stale_after_days`,
+defaulting to `"prompt"`, `15`, and `30`; `DEPOSE_YT_DLP_UPDATE` overrides `update` and
+`DEPOSE_NONINTERACTIVE=1` disables interactive prompts). `[yt_dlp]` is machine-local and
+does not affect `request_sha256` or `policy_sha256`.
 
 A bundle keeps the resolved fields as its `request` record, and a job runs the request it was
 submitted with. Stored requests may omit the default `output.retention = evidence`, an

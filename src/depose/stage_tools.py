@@ -32,16 +32,25 @@ def invalid(field: str, message: str) -> ProviderFailure:
                                        arguments={"field": field, "operation": "submit"}))
 
 
+def execute_tool(runner: Runner, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+    result = runner(argv)
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, argv, stderr=result.stderr)
+    if not isinstance(result.stdout, bytes) or not isinstance(result.stderr, bytes):
+        raise ValueError("runner must capture bytes")
+    return result
+
+
 def run(runner: Runner, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
     try:
-        result = runner(argv)
-        if result.returncode:
-            raise subprocess.CalledProcessError(result.returncode, argv, stderr=result.stderr)
-        if not isinstance(result.stdout, bytes) or not isinstance(result.stderr, bytes):
-            raise ValueError("runner must capture bytes")
-        return result
+        return execute_tool(runner, argv)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        raise invalid("tools", f"{argv[0]} could not complete the media operation{_reason(exc)}") from exc
+        if argv and argv[0] == "yt-dlp" and argv[1:] != ["--version"]:
+            from .yt_dlp import format_tool_failure
+            detail = format_tool_failure(runner, exc)
+        else:
+            detail = _reason(exc)
+        raise invalid("tools", f"{argv[0]} could not complete the media operation{detail}") from exc
 
 
 def _reason(exc: Exception) -> str:

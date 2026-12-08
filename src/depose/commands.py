@@ -224,6 +224,18 @@ def parse_run_request(argv, *, prog="depose run", stdin=None):
     return call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
 
 
+def _stdin_consumed(argv, request, *, stdin=None, audio=None) -> bool:
+    if stdin is not None or audio is not None or request["source.location"] == "-":
+        return True
+    flags = options(argv)
+    for index, token in enumerate(flags):
+        if token == "--request=-":
+            return True
+        if token == "--request" and index + 1 < len(flags) and flags[index + 1] == "-":
+            return True
+    return False
+
+
 def run_command(argv, *, stdin=None, audio=None, prog="depose run", **seams) -> int:
     """Read a request, execute it, and render its result."""
     from .progress import Progress
@@ -232,11 +244,22 @@ def run_command(argv, *, stdin=None, audio=None, prog="depose run", **seams) -> 
     progress = None if as_json else Progress(sys.stderr)
 
     def action():
-        from . import engine
+        from . import engine, settings, yt_dlp
         request = parse_run_request(argv, prog=prog, stdin=stdin)
+        policy = yt_dlp.effective_policy(settings.read().yt_dlp)
         if not as_json:
             warn_explicit_language_hints(request)
-        return engine.result("run", engine.execute(request, audio=audio, progress=progress, **seams))
+        allow_prompt = not as_json and not request["routing.offline"] and not _stdin_consumed(
+            argv, request, stdin=stdin, audio=audio
+        )
+        with yt_dlp.command_scope(
+            policy=policy,
+            allow_prompt=allow_prompt,
+            emit_stderr=not as_json,
+            offline=request["routing.offline"],
+            progress=progress,
+        ):
+            return engine.result("run", engine.execute(request, audio=audio, progress=progress, **seams))
 
     try:
         result = respond("run", action)
@@ -459,12 +482,26 @@ def plan_command(argv, *, stdin=None, audio=None, **seams) -> int:
                     raise exc from None
                 return replace(call_failure("plan", exc), policy_sha256=setups.policy_digest(policy_request))
             raise
-        from . import engine
+        from . import engine, settings, yt_dlp
         request, policy_request, failure = _resolve_plan_call(arguments, default_setup=setups.DEFAULT, stdin=stdin)
         if failure is not None:
             return replace(call_failure("plan", failure), policy_sha256=setups.policy_digest(policy_request))
+        as_json = "--json" in options(argv)
+        policy = yt_dlp.effective_policy(settings.read().yt_dlp)
+        allow_prompt = not as_json and not request["routing.offline"] and not _stdin_consumed(
+            argv, request, stdin=stdin, audio=audio
+        )
         try:
-            with scoped(request), spooled_source(request, audio) as source:
+            with (
+                scoped(request),
+                spooled_source(request, audio) as source,
+                yt_dlp.command_scope(
+                    policy=policy,
+                    allow_prompt=allow_prompt,
+                    emit_stderr=not as_json,
+                    offline=request["routing.offline"],
+                ),
+            ):
                 result = engine.plan(source, **seams)
         except (ProviderFailure, ValueError, TypeError, OSError) as exc:
             return replace(call_failure("plan", exc), policy_sha256=setups.policy_digest(request))

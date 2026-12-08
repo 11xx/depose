@@ -461,14 +461,25 @@ retained source location. Completed checkpoint
 jobs can be reused when the recorded options and source match and the bundle
 verifies. An unrecognized checkpoint for the same apparent inputs returns
 `job-outdated` so the caller can inspect it before using `--force`.
-Failed or indeterminate jobs are observed without dispatch. `--force` submits
-a separate job.
+Failed or indeterminate jobs are observed without dispatch, and replaying a
+non-succeeded job prints a diagnostic noting that `--force` submits a separate job.
 If the output directory names a job absent from the store, the request submits
 a separate job regardless of whether its options match the recorded request.
 Changing request options also creates a separate job. Prior bundles and exports
 are retained, and the primary run keeps `transcript.md` unless `--primary` is given.
 `evidence export` on a directory re-renders every run named in `exports.json`. Concurrent identical commands serialize at the output directory.
-URL identity lookup can contact yt-dlp even when a job is reused.
+URL identity lookup can contact yt-dlp even when a job is reused; on a fresh URL run,
+acquisition reuses the metadata fetched during identity lookup rather than querying
+yt-dlp a second time.
+
+When yt-dlp fails on extractor, challenge, or format errors (or when the installed
+build is older than `[yt_dlp].stale_after_days`, default 30 days), failures include
+relevant yt-dlp warnings and update guidance. In an interactive terminal, the default
+`[yt_dlp] update = "prompt"` offers a timed `yt-dlp -U` update and single retry
+(defaulting to No on timeout so unattended or agent-driven terminals do not hang);
+set `[yt_dlp] update = "auto"` (or `DEPOSE_YT_DLP_UPDATE=auto`) to auto-update once
+without prompting, or `"never"` to report diagnostics only. `depose doctor` checks
+yt-dlp availability and release age read-only without network access.
 
 `evidence export` selects no route, resolves no credential and contacts no provider.
 It accepts the original URL, local media or info JSON, as well as a per-video

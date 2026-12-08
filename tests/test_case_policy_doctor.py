@@ -398,7 +398,8 @@ def test_policy_sha256_sensitivity_and_dictionary_non_leakage(tmp_path, policy, 
     assert resolved_disabled.dictionary_rules is None
 
 
-def test_doctor_reports_unmigrated_legacy_cache_and_exports_read_only(isolated_process, capsys):
+def test_doctor_reports_unmigrated_legacy_cache_and_exports_read_only(isolated_process, monkeypatch, capsys):
+    monkeypatch.setattr(doctor, "_probe_yt_dlp", lambda: "custom-fresh-build")
     root = isolated_process.root
     cache_home = root / "cache"
     data_home = root / "data"
@@ -470,7 +471,8 @@ def test_doctor_reports_unmigrated_legacy_cache_and_exports_read_only(isolated_p
     assert legacy_local_export.read_text("utf-8") == "legacy local transcript\n"
 
 
-def test_doctor_stays_silent_for_empty_legacy_cache_and_reports_xdg_conflict(isolated_process, capsys):
+def test_doctor_stays_silent_for_empty_legacy_cache_and_reports_xdg_conflict(isolated_process, monkeypatch, capsys):
+    monkeypatch.setattr(doctor, "_probe_yt_dlp", lambda: "custom-fresh-build")
     cache_home = isolated_process.root / "cache"
     config_home = isolated_process.root / "config"
     data_home = isolated_process.root / "data"

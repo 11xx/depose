@@ -28,10 +28,18 @@ from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Prob
                      ProviderEnvelope, ProviderFailure, Recovery, SchemaError, Sha256, json_bytes)
 from .pipeline import usage
 from .request import REGION_ENGINES, RETENTION, Request
-from .result import Cost, Result
+from .result import Cost, Result, status_word
 from .engines import reporting
 from .evidence import _artifact_path, _verify
-from .inputs import _safe_name, inspect_source, offline_source_id, output_directory
+from .inputs import (
+    _safe_name,
+    inspect_source as _inspect_source,
+    inspect_source_with_metadata,
+    offline_source_id,
+    output_directory,
+)
+
+inspect_source = _inspect_source
 from .jobs import JobStore, default_job_directory
 from .local.launch import launch_worker
 from .provider import ProviderPolicy, job_result, run as run_job
@@ -61,6 +69,7 @@ class Outcome:
     call_cost: Cost | None = None
     call_duration: float | None = None
     provider_inference_seconds: float | None = None
+    reused_prior_status: str | None = None
 
 
 def _signature_fields(request):
@@ -769,6 +778,7 @@ def _transcribe(request, call, store, policy, runner, worker, http_transport, *,
         from .custody import keeping_client
         keeping_client(False, True, request.custody(), invoke=custodian_runner)
     resolved_hold = None
+    prefetched_metadata = None
     if request["source.hold"] is not None:
         from .mediahold import resolve_hold_subject
         hold_root, hold_subject, hold_archive_id = request["source.hold"]
@@ -785,14 +795,23 @@ def _transcribe(request, call, store, policy, runner, worker, http_transport, *,
         if resolved_hold.supplier_info_bytes is not None:
             hashes["info_sha256"] = str(Sha256.of(resolved_hold.supplier_info_bytes))
     else:
-        source, info, metadata = inspect_source(request["source.location"], request["source.info_json"], runner,
-                                              cookies_from_browser=request["source.cookies_from_browser"])
+        if inspect_source is _inspect_source:
+            source, info, metadata, prefetched_metadata = inspect_source_with_metadata(
+                request["source.location"], request["source.info_json"], runner,
+                cookies_from_browser=request["source.cookies_from_browser"],
+            )
+        else:
+            source, info, metadata = inspect_source(
+                request["source.location"], request["source.info_json"], runner,
+                cookies_from_browser=request["source.cookies_from_browser"],
+            )
         directory = output_directory(Path(request["output.dir"] or transcripts_directory()), metadata).absolute()
         request = request.with_values({"source.location": source, "source.info_json": info})
         hashes = _source_hashes(request)
     def transcribe_in(store):
         outcome = _run(request, hashes, directory, store, policy, runner, worker, http_transport, call,
-                       custodian_runner=custodian_runner, resolved_hold=resolved_hold)
+                       custodian_runner=custodian_runner, resolved_hold=resolved_hold,
+                       prefetched_metadata=prefetched_metadata)
         if not request.dictionary_rules or outcome.bundle is None:
             return outcome
         from .correct import dictionary_contribution
@@ -806,9 +825,10 @@ def _transcribe(request, call, store, policy, runner, worker, http_transport, *,
 
 
 def _run(request, hashes, directory, store, policy, runner, worker, http_transport, call, *,
-         custodian_runner=None, resolved_hold=None):
+         custodian_runner=None, resolved_hold=None, prefetched_metadata=None):
     progress = reporting(call.timer)
     notes = []
+    reused_prior_status = None
     hold_pin = resolved_hold.pin() if resolved_hold is not None else None
     signature = _signature(request, hashes)
     with _lock(directory):
@@ -827,6 +847,8 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
                 raise invalid(CURRENT, "Job and bundle handles disagree")
             if result.problems and any(p.code is ErrorCode.BUNDLE_INVALID for p in result.problems):
                 raise ProviderFailure(next(p for p in result.problems if p.code is ErrorCode.BUNDLE_INVALID))
+            if result.status.processing is not Processing.NOT_RUN:
+                reused_prior_status = status_word(result.status, result.problems)
             if hold_pin is not None and result.status.processing is not Processing.NOT_RUN:
                 verified_reuse = _result_records(bundle, result)
                 if verified_reuse is not None:
@@ -858,6 +880,7 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
         if not reused or result.status.processing is Processing.NOT_RUN:
             reused = False
             call.reused = False
+            reused_prior_status = None
             if policy is None:
                 backends = set()
                 if not request["routing.offline"]:
@@ -871,6 +894,7 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
                              worker=worker, http_transport=http_transport,
                              **({"custodian_runner": custodian_runner} if custodian_runner is not None else {}),
                              **({"hold_pin": hold_pin} if hold_pin is not None else {}),
+                             **({"prefetched_metadata": prefetched_metadata} if prefetched_metadata is not None else {}),
                              _usage=call)
         transcript, evidence = None, ()
         verified = _result_records(bundle, result)
@@ -889,4 +913,5 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
             notes.extend(f"Custody warning: {warning['message']} ({warning['bundle_dir']})" for warning in warnings)
             evidence.extend(e for _, _, e in attachments)
         return Outcome(result, request, bundle if verified is not None else None, transcript, call.reused,
-                       notes=tuple(notes), records=tuple(evidence), verified=verified)
+                       notes=tuple(notes), records=tuple(evidence), verified=verified,
+                       reused_prior_status=reused_prior_status)

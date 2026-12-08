@@ -341,13 +341,13 @@ def job_result(job_id, *, store: JobStore | None = None, setup: str | None = Non
 def run(job_id, *, store: JobStore | None = None, setup: str | None = None, jobs_dir: Path | str | None = None,
         authority=None, policy: ProviderPolicy | None = None,
         runner=subprocess_runner, worker=launch_worker, http_transport=None, region_adapter=None, custodian_runner=None,
-        hold_pin=None, progress=None, _usage=None):
+        hold_pin=None, prefetched_metadata=None, progress=None, _usage=None):
     keys.adopt_environment()
     if store is None:
         with JobStore(default_job_directory(setup=setup, jobs_dir=jobs_dir), create=False) as owned:
             return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker,
                        http_transport=http_transport, region_adapter=region_adapter, custodian_runner=custodian_runner,
-                       hold_pin=hold_pin, progress=progress, _usage=_usage)
+                       hold_pin=hold_pin, prefetched_metadata=prefetched_metadata, progress=progress, _usage=_usage)
     identifier = _identifier(job_id)
     snapshot = store.job_status(identifier)
     entry = snapshot.submission.request
@@ -365,7 +365,8 @@ def run(job_id, *, store: JobStore | None = None, setup: str | None = None, jobs
         from .correct import run_correction
         return run_correction(identifier, snapshot, store=store, authority=authority)
     request = job_request(entry)
-    options = (authority, policy, runner, worker, http_transport, region_adapter, custodian_runner, hold_pin)
+    options = (authority, policy, runner, worker, http_transport, region_adapter, custodian_runner, hold_pin,
+               prefetched_metadata)
     if _usage is not None:
         return _run_transcription(request, snapshot, store, _usage, *options)
     with usage.account(request, "job run", progress, store.usage_setup(identifier)) as call:
@@ -374,7 +375,7 @@ def run(job_id, *, store: JobStore | None = None, setup: str | None = None, jobs
 
 
 def _run_transcription(request, snapshot, store, call, authority, policy, runner, worker,
-                       http_transport, region_adapter, custodian_runner, hold_pin=None):
+                       http_transport, region_adapter, custodian_runner, hold_pin=None, prefetched_metadata=None):
     identifier = snapshot.submission.job_id
     bundle_dir = snapshot.submission.request["bundle_dir"]
     if snapshot.attempts:
@@ -387,7 +388,8 @@ def _run_transcription(request, snapshot, store, call, authority, policy, runner
         dispatch_pipeline(store, snapshot.submission, authority,
                           lambda attempt: _execute(request, bundle_dir, policy, store, attempt, runner, worker,
                                                    authority, http_transport, region_adapter, custodian_runner,
-                                                   reporting(call.timer), call, hold_pin=hold_pin))
+                                                   reporting(call.timer), call, hold_pin=hold_pin,
+                                                   prefetched_metadata=prefetched_metadata))
     except ProviderFailure as exc:
         if exc.problem.code not in (ErrorCode.INVALID_REQUEST, ErrorCode.DISPATCH_INDETERMINATE) or not store.job_status(identifier).attempts:
             raise
@@ -545,7 +547,7 @@ def _recovery_directory(bundle_dir, attempt):
 
 
 def _execute(request, bundle_dir, policy, store, attempt, runner, worker, authority, http_transport, region_adapter,
-             custodian_runner, progress, measurement, *, hold_pin=None):
+             custodian_runner, progress, measurement, *, hold_pin=None, prefetched_metadata=None):
     measurement.started = True
     try:
         recovery = _recovery_directory(bundle_dir, attempt)
@@ -553,7 +555,7 @@ def _execute(request, bundle_dir, policy, store, attempt, runner, worker, author
               inference_transport(http_transport, HTTPTransport) as transport):
             outcome = pipeline_runner.run(_pipeline(request, policy, attempt.job_id, recovery, runner, worker,
                 pipeline_runner.observations, work, transport, region_adapter, custodian_runner, progress, measurement,
-                hold_pin=hold_pin, store=store))
+                hold_pin=hold_pin, prefetched_metadata=prefetched_metadata, store=store))
             if outcome.status.processing is Processing.SUCCEEDED:
                 import shutil
                 shutil.rmtree(recovery, ignore_errors=True)
@@ -602,7 +604,7 @@ def execute_private(request, work, *, authority=None, policy=None, runner=subpro
 
 def _pipeline(request, policy, job_id, recovery, runner, worker, observations, work, http_transport,
               region_adapter, custodian_runner, progress, measurement=None, dispatch_guard=None, pcm_facts=None,
-              check_audio=None, keep_ogg_opus=False, hold_pin=None, store=None):
+              check_audio=None, keep_ogg_opus=False, hold_pin=None, prefetched_metadata=None, store=None):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
@@ -654,7 +656,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             download_work.mkdir(parents=True, exist_ok=True)
             acquired = yield from acquire_url_stage(request["source.location"], work_directory=download_work, runner=runner,
                                    cookies_from_browser=request["source.cookies_from_browser"], retain_source=retain_local,
-                                   preserve_on_failure=preserve_download)
+                                   preserve_on_failure=preserve_download, prefetched_metadata=prefetched_metadata)
         else:
             provenance = None
             if request["source.info_json"]:

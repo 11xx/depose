@@ -333,7 +333,7 @@ Use `depose --help` to discover the command tree.
 | `model list/show/compare/refresh` | Inspect route eligibility, capabilities and prices |
 | `setup list/show/policy`, `key list/set/use`, `dictionary list/add/remove/check` | Inspect and manage request defaults, policies and local inputs |
 | `usage` | Report usage by route, model, setup or caller |
-| `doctor` | Report unmigrated legacy directories and pre-transcripts exports read-only |
+| `doctor` | Report unmigrated legacy directories, pre-transcripts exports, and yt-dlp health read-only |
 | `local runtime`, `local model` | Manage runtime and model manifests |
 | `serve`, `replay` | Serve dictation and recover undelivered dictation |
 

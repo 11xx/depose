@@ -146,9 +146,18 @@ def result(operation: str, outcome: Outcome) -> Result:
     if outcome.reading is not None:
         return replace(outcome.reading, operation=operation)
     envelope = outcome.envelope
+    notes = list(outcome.notes)
+    if (outcome.reused and outcome.request["output.bundle_dir"] is None
+            and outcome.reused_prior_status is not None and outcome.reused_prior_status != "succeeded"):
+        job_ref = f" {envelope.job_id}" if envelope.job_id else ""
+        notes.append(
+            f"Reused prior {outcome.reused_prior_status} job{job_ref} without running a new attempt; "
+            "pass --force to submit a new job"
+        )
+    diagnostics = tuple(notes) or None
     common = {"problems": envelope.problems, "timings": outcome.timings, "request_sha256": outcome.request.digest(),
               "requested_route": outcome.request["routing.model"], "reused": outcome.reused,
-              "provider_inference_seconds": outcome.provider_inference_seconds}
+              "provider_inference_seconds": outcome.provider_inference_seconds, "diagnostics": diagnostics}
     status = status_word(envelope.status, envelope.problems)
     if outcome.bundle is None:
         return Result(operation, status, duration_seconds=outcome.call_duration, cost=outcome.call_cost or Cost(), **common)
@@ -187,7 +196,7 @@ def result(operation: str, outcome: Outcome) -> Result:
         plan.update(fallback=outcome.request["routing.fallback"], max_cost_usd=outcome.request["cloud.max_cost_usd"])
     export_path = str(outcome.transcript) if outcome.transcript and (text or status == "succeeded") else None
     return Result(operation, status, text=text, route=route, reported_model=reported,
-                  export_path=export_path, execution=report, diagnostics=outcome.notes or None, coverage=coverage,
+                  export_path=export_path, execution=report, coverage=coverage,
                   segments=intervals, language=language, duration_seconds=duration,
                   partial=_partial(envelope.status, text),
                   layers=tuple(name for name, layer in layers.items() if layer.get("state") == "available"),

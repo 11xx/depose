@@ -1,12 +1,14 @@
-"""Read-only diagnostics for unmigrated legacy directories and pre-transcripts exports."""
+"""Read-only diagnostics for unmigrated legacy directories, exports, and external tool health."""
 from __future__ import annotations
 
 import json
 import os
 import stat
+from datetime import date
 from pathlib import Path
 
-from . import xdg
+from . import xdg, yt_dlp
+from .domain import ProviderFailure
 
 SCHEMA = "depose-doctor/1"
 _KNOWN_DATA_ENTRIES = frozenset({"transcripts", "keys", "keys.toml", "dictation-token", "local"})
@@ -108,13 +110,60 @@ def _xdg_conflict_findings() -> list[dict]:
     return findings
 
 
-def diagnose() -> dict:
-    """Inspect XDG directories read-only and return structured migration findings."""
+def _probe_yt_dlp() -> str | None:
+    return yt_dlp.probe_version()
+
+
+def _configured_stale_days() -> int:
+    from . import settings
+
+    try:
+        configured = settings.read().yt_dlp
+    except (ProviderFailure, OSError):
+        return yt_dlp.DEFAULT_STALE_AFTER_DAYS
+    return configured.stale_after_days if configured is not None else yt_dlp.DEFAULT_STALE_AFTER_DAYS
+
+
+def _yt_dlp_finding(*, today: date | None = None, stale_after_days: int | None = None) -> dict | None:
+    version = _probe_yt_dlp()
+    if version is None:
+        return {
+            "code": "yt-dlp-missing",
+            "severity": "warning",
+            "tool": "yt-dlp",
+            "message": (
+                "yt-dlp was not found or did not report its version on PATH; "
+                "URL acquisition requires an installed yt-dlp binary."
+            ),
+        }
+    threshold = _configured_stale_days() if stale_after_days is None else stale_after_days
+    age = yt_dlp.version_age_days(version, today=today)
+    if age is not None and age >= threshold:
+        return {
+            "code": "yt-dlp-stale",
+            "severity": "warning",
+            "tool": "yt-dlp",
+            "version": version,
+            "age_days": age,
+            "stale_after_days": threshold,
+            "message": (
+                f"yt-dlp {version} is {age} days old (threshold: {threshold} days); "
+                "YouTube and site extractors break frequently on older builds. "
+                "Update with 'yt-dlp -U' (or your package manager), or set [yt_dlp] update = \"auto\" in config.toml."
+            ),
+        }
+    return None
+
+
+def diagnose(*, today: date | None = None) -> dict:
+    """Inspect XDG directories and yt-dlp health read-only and return structured findings."""
     findings = []
     if cache := _legacy_cache_finding():
         findings.append(cache)
     findings.extend(_legacy_data_export_findings())
     findings.extend(_xdg_conflict_findings())
+    if downloader := _yt_dlp_finding(today=today):
+        findings.append(downloader)
     return {
         "schema": SCHEMA,
         "status": "warnings" if findings else "ok",
@@ -141,7 +190,7 @@ def main(argv: list[str]) -> int:
     keys.adopt_environment()
     parser = Parser(
         prog="depose doctor",
-        description="Report unmigrated legacy directories and pre-transcripts exports without modifying files.",
+        description="Report unmigrated legacy directories, pre-transcripts exports, and yt-dlp health without modifying files.",
     )
     parser.add_argument("--json", action="store_true", help="Print the depose-doctor/1 diagnostic report")
     as_json = "--json" in argv

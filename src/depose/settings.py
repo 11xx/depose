@@ -173,6 +173,7 @@ class Settings:
     keep_dictation_history: bool = False
     dictation_paste: dict = field(default_factory=dict)
     dictation_source: str | None = None
+    yt_dlp: object = None
 
 
 def read(path: Path | None = None) -> Settings:
@@ -196,7 +197,8 @@ def read(path: Path | None = None) -> Settings:
     except FileNotFoundError:
         if is_explicit:
             raise refusal("config", f"{path}: config file not found") from None
-        return Settings({}, {})
+        from . import yt_dlp
+        return Settings({}, {}, yt_dlp=yt_dlp.Policy())
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise refusal("settings", f"{path}: settings: the file does not parse as TOML{parse_position(exc)}") from None
     except (OSError, ValueError) as exc:
@@ -229,6 +231,8 @@ def read(path: Path | None = None) -> Settings:
     if not isinstance(limits, dict) or limits.keys() - {"request_usd", "daily_usd"} or any(
             type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in limits.values()):
         raise refusal("service", "Service limits accept nonnegative request_usd and daily_usd")
+    from . import yt_dlp
+    yt_dlp_policy = yt_dlp.parse_config(document.pop("yt_dlp", {}))
     named = document.pop("setups", {})
     if not isinstance(named, dict):
         raise refusal("setups", f"{path}: setups: expected a table of named setups")
@@ -269,4 +273,4 @@ def read(path: Path | None = None) -> Settings:
                     dictionary_recipients=allowed, warm_seconds=warm_seconds, preload_on_start=preload_on_start,
                     service_limits=limits,
                     keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste,
-                    dictation_source=dictation_source)
+                    dictation_source=dictation_source, yt_dlp=yt_dlp_policy)

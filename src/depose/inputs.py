@@ -3,28 +3,41 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .xdg import migration_path
-from .stage_tools import invalid, json_object, run
+from .stage_tools import invalid, json_object
+from .yt_dlp import run_with_update
 
 MEDIA_EXTENSIONS = {".aac", ".aiff", ".alac", ".flac", ".m4a", ".mkv", ".mov", ".mp3",
                     ".mp4", ".mpeg", ".mpga", ".ogg", ".opus", ".wav", ".webm"}
 
 
-def inspect_source(source, info_json, runner, *, cookies_from_browser=None):
+@dataclass(frozen=True)
+class PrefetchedMetadata:
+    """Raw yt-dlp metadata JSON captured during URL inspection for reuse in acquisition."""
+    url: str
+    cookies_from_browser: str | None
+    argv: tuple[str, ...]
+    raw: bytes
+
+
+def inspect_source_with_metadata(source, info_json, runner, *, cookies_from_browser=None):
+    """Inspect a source and also return raw yt-dlp metadata bytes for URL sources."""
     parsed = urlparse(source)
     if parsed.scheme in ("http", "https"):
         if info_json:
             raise invalid("--info-json", "Supplier info JSON requires local media")
         cookies = ["--cookies-from-browser", cookies_from_browser] if cookies_from_browser else []
-        metadata = json_object(run(runner, ["yt-dlp", "--ignore-config", "--no-playlist",
-            "--dump-single-json", *cookies, "--", source]).stdout, "metadata")
+        argv = ["yt-dlp", "--ignore-config", "--no-playlist", "--dump-single-json", *cookies, "--", source]
+        raw = run_with_update(runner, argv).stdout
+        metadata = json_object(raw, "metadata")
         metadata.setdefault("webpage_url", source)
-        return source, None, metadata
+        return source, None, metadata, PrefetchedMetadata(source, cookies_from_browser, tuple(argv), raw)
     path = Path(unquote(parsed.path) if parsed.scheme == "file" else source).expanduser().absolute()
     if not path.is_file():
         raise invalid("source", "Local media or info JSON must be a regular file")
@@ -49,7 +62,14 @@ def inspect_source(source, info_json, runner, *, cookies_from_browser=None):
     metadata.setdefault("extractor", "local")
     metadata.setdefault("local_media_path", str(path))
     metadata.setdefault("timestamp", path.stat().st_mtime)
-    return str(path), str(info) if info else None, metadata
+    return str(path), str(info) if info else None, metadata, None
+
+
+def inspect_source(source, info_json, runner, *, cookies_from_browser=None):
+    resolved, info, metadata, _ = inspect_source_with_metadata(
+        source, info_json, runner, cookies_from_browser=cookies_from_browser
+    )
+    return resolved, info, metadata
 
 
 
