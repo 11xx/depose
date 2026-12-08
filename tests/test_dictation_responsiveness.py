@@ -256,3 +256,29 @@ def test_cli_dictation_paste_uses_fast_edge(monkeypatch):
     monkeypatch.setattr(intake_client, "edge", lambda action: (seen.append(action), 0)[1])
     assert cli.main(["dictation", "paste"]) == 0
     assert seen == ["paste"]
+
+
+def test_capture_meter_coalesces_10ms_fragments_into_40ms_windows(tmp_path):
+    emitted: list[float] = []
+    capture = intake_audio.Capture(tmp_path / "take.opus", on_level=emitted.append)
+
+    def chunk(amplitude: int, samples: int = 480) -> bytes:
+        return (amplitude.to_bytes(2, "little", signed=True)) * samples
+
+    # First fragment emits immediately so recording bars respond without waiting 40 ms.
+    capture._measure_level(chunk(8192))
+    assert capture._level_changed.is_set()
+    assert capture._level == pytest.approx(8192 / 32768)
+    capture._level_changed.clear()
+
+    # Next three 10 ms chunks accumulate peaks without shifting the 5-bar history yet.
+    for amp in (4096, 24576, 1024):
+        capture._measure_level(chunk(amp))
+        assert not capture._level_changed.is_set()
+
+    # Fourth 10 ms chunk completes the 40 ms (1920-sample) window with the window max peak.
+    capture._measure_level(chunk(2048))
+    assert capture._level_changed.is_set()
+    assert capture._level == pytest.approx(24576 / 32768)
+    assert capture._peak == 24576
+

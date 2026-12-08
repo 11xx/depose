@@ -34,6 +34,7 @@ _TERMINATE_SECONDS = 0.25
 _POLL_SECONDS = 0.01
 _BLOCK = 4096
 _RATE = 48000
+_LEVEL_WINDOW_SAMPLES = _RATE // 25  # 40 ms meter window independent of capture fragment size
 _BITRATE = 24000
 
 # Linux ties the death signal to the launching thread. The capture thread owns
@@ -355,6 +356,9 @@ class Capture:
         self._thread: threading.Thread | None = None
         self._level_changed = threading.Event()
         self._level = 0.0
+        self._level_emitted = False
+        self._window_samples = 0
+        self._window_peak = 0
         self._peak = 0
         self._sealed_peak: SealedPeak | None = None
 
@@ -590,8 +594,21 @@ class Capture:
             samples.byteswap()
         peak = max(max(samples), -min(samples))
         self._peak = max(self._peak, peak)
-        if self._on_level is not None:
+        if self._on_level is None:
+            return
+        if not self._level_emitted:
             self._level = peak / 32768
+            self._level_emitted = True
+            self._window_peak = 0
+            self._window_samples = 0
+            self._level_changed.set()
+            return
+        self._window_peak = max(self._window_peak, peak)
+        self._window_samples += len(samples)
+        if self._window_samples >= _LEVEL_WINDOW_SAMPLES:
+            self._level = self._window_peak / 32768
+            self._window_peak = 0
+            self._window_samples = 0
             self._level_changed.set()
 
 
