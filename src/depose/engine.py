@@ -27,13 +27,14 @@ from .surface import admit, execute_private, pass_selections, plan_digest, provi
 
 
 def execute(request: Request, *, store: JobStore | None = None, progress=None, setup=None, audio=None,
-            surface="run", background=None, require_text=False, **seams) -> Outcome:
+            surface="run", background=None, require_text=False, _native_edits=None, **seams) -> Outcome:
     """Transcribe one request, optionally retaining evidence and rendering exports."""
     seams = {name: value for name, value in seams.items() if value is not None}
     with usage.account(request, surface, progress, setup) as call:
         call.background = background
         if request[RETENTION] != "evidence":
-            outcome = _private(request, call, audio, seams)
+            outcome = _private(request, call, audio, seams,
+                               native_edits=_native_edits if surface == usage.NATIVE_DICTATION else None)
         else:
             outcome = _retained(request, call, store, audio, seams)
     timings = call.timer.timings()
@@ -68,20 +69,51 @@ def _retained(request, call, store, audio, seams):
         return Outcome(ProviderEnvelope("run", status=status, problems=reading.problems), request, reading=reading)
 
 
-def _simple_utterances(request, projection, languages, digest):
+def _simple_utterances(request, projection, languages, digest, edits_by_row=None):
     if not request.dictionary_rules or digest is None:
         return projection.utterances
-    from .corrections import correct_text
+    from .corrections import LITERAL_TOKENIZER, correct_text
     rows = []
     for row in projection.utterances:
         identifier = str(row.id)
         reading = correct_text(row.text, request.dictionary_rules, projection_sha256=str(digest),
                                utterance_id=identifier, language=(languages or {}).get(identifier))
+        if (edits_by_row is not None and request.dictionary_rules.tokenizer == LITERAL_TOKENIZER
+                and reading.get("edits")):
+            edits_by_row[len(rows)] = reading["edits"]
         rows.append(replace(row, text=reading["text"]))
     return tuple(rows)
 
 
-def _private(request, call, audio, seams):
+def _joined_edits(original, corrected, text, edits_by_row):
+    """Translate local code-point spans through the exact whitespace of the rendered projection."""
+    edits = []
+    cursor = growth = 0
+    for index, (source, row) in enumerate(zip(original, corrected, strict=True)):
+        # Literal replacements preserve edge whitespace. Walk every row in order,
+        # including repeated text and verbatim fragments with no separator.
+        piece = row.text.strip()
+        if not piece:
+            continue
+        start = text.find(piece, cursor)
+        if start < 0 or text[cursor:start].strip():
+            return []
+        cursor = start + len(piece)
+        offset = start - (len(row.text) - len(row.text.lstrip()))
+        for edit in edits_by_row.get(index, ()):
+            a, b = edit["span"]
+            x, y = edit["output_span"]
+            before, after = edit["before"], edit["after"]
+            if (edit["action"] != "apply" or not 0 <= a < b <= len(source.text)
+                    or not 0 <= x < y <= len(row.text) or source.text[a:b] != before or row.text[x:y] != after):
+                return []
+            edits.append({"before": before, "after": after, "span": [a + offset - growth, b + offset - growth],
+                          "output_span": [x + offset, y + offset]})
+        growth += len(row.text) - len(source.text)
+    return edits
+
+
+def _private(request, call, audio, seams, *, native_edits=None):
     try:
         with scoped(request) as work, spooled_source(request, audio) as spooled:
             source = admit(spooled)
@@ -92,7 +124,7 @@ def _private(request, call, audio, seams):
             values = execute_private(source, work, measurement=call, progress=call.timer, **seams)
             status, problems = values.attempt.status, values.attempt.problems
             reading = _private_result(request if request["source.location"] == "-" else source, values, call.cost,
-                                      text_only=call.background is not None)
+                                      text_only=call.background is not None, native_edits=native_edits)
     except ProviderFailure as exc:
         status, problems = None, (exc.problem,)
         reading = replace(refused("run", *problems), cost=call.cost, duration_seconds=call.duration)
@@ -105,7 +137,7 @@ def _private(request, call, audio, seams):
     return Outcome(ProviderEnvelope("run", status=status, problems=problems), request, reading=reading)
 
 
-def _private_result(request, values, cost, *, text_only=False):
+def _private_result(request, values, cost, *, text_only=False, native_edits=None):
     status, problems = values.attempt.status, values.attempt.problems
     projection, inference = values.projection, values.inference
     plan = (_plan_document(values.plans, str(plan_digest(values.plans, values.layer_plan)))
@@ -121,9 +153,17 @@ def _private_result(request, values, cost, *, text_only=False):
     if route is None and data.get("backend") and data.get("model"):
         route = f"{data['backend']}:{data['model']}"
     reported = reported_model(data, route)
-    utterances = (_simple_utterances(request, projection, values.correction_languages, values.projection_sha256)
+    edits_by_row = {} if native_edits is not None else None
+    utterances = (_simple_utterances(request, projection, values.correction_languages, values.projection_sha256,
+                                     edits_by_row)
                   if projection else ())
     text = projection_text(projection.header, utterances) if projection else None
+    if edits_by_row and text:
+        try:
+            native_edits.extend(_joined_edits(projection.utterances, utterances, text, edits_by_row))
+        except (KeyError, TypeError, ValueError):
+            # Optional teaching context must never prevent delivery of a usable transcript.
+            pass
     if not text and status.processing is Processing.FAILED:
         status = replace(status, result_kind=ResultKind.NONE)
     return Result("run", status_word(status, problems), problems=problems,

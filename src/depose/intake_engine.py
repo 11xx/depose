@@ -177,8 +177,10 @@ class NativeEngine:
         except (OSError, ValueError, TypeError, ProviderFailure):
             raise NativeTranscriptionError("settings") from None
         self._closed = False
+        self.last_edits = []
 
     def transcribe(self, path: Path, mark_exposed: Callable[[], None], *, routing=None, sealed_peak=None) -> str:
+        self.last_edits = []
         if self._closed:
             raise NativeTranscriptionError("closed")
         if not callable(mark_exposed):
@@ -193,9 +195,10 @@ class NativeEngine:
         try:
             worker = (None if routing is not None and routing.network_eligible
                       else self._engine.warm_worker(request, seconds))
+            edits = []
             result = self._engine.run(request, policy, surface=NATIVE_DICTATION, mark_exposed=mark_exposed,
                                       worker=worker, check_audio=partial(_check_audio, sealed_peak=sealed_peak),
-                                      keep_ogg_opus=True, require_text=True)
+                                      keep_ogg_opus=True, require_text=True, _native_edits=edits)
         except Exception:
             raise NativeTranscriptionError("failed") from None
         if (prepare := result.timings.get("prepare")) is not None:
@@ -203,6 +206,7 @@ class NativeEngine:
         if result.status != "succeeded" or result.partial or not (result.text or "").strip():
             code, detail = _failure_info(result)
             raise NativeTranscriptionError(code, detail=detail)
+        self.last_edits = edits
         return result.text
 
     @property
@@ -262,5 +266,6 @@ class NativeEngine:
 
     def close(self) -> None:
         if not self._closed:
+            self.last_edits = []
             self._closed = True
             self._engine.close()

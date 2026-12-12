@@ -33,6 +33,29 @@ def _receive(stream):
     return json.loads(line)
 
 
+def _checked_edits(edits, text):
+    """Only exact, ordered substitutions may accompany the private worker reply."""
+    if not isinstance(edits, list):
+        return []
+    previous = growth = 0
+    for edit in edits:
+        if not isinstance(edit, dict) or edit.keys() != {"before", "after", "span", "output_span"}:
+            return []
+        before, after = edit["before"], edit["after"]
+        if not all(isinstance(s, str) and s and s.isprintable() for s in (before, after)):
+            return []
+        for span in (edit["span"], edit["output_span"]):
+            if not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span):
+                return []
+        a, b = edit["span"]
+        x, y = edit["output_span"]
+        if (a < previous or b - a != len(before) or x != a + growth or y - x != len(after)
+                or text[x:y] != after or before == after):
+            return []
+        previous, growth = b, y - b
+    return edits
+
+
 class _Worker:
     def __init__(self, credentials, *, config=None):
         env = None if config is None else {**os.environ, "DEPOSE_CONFIG": str(config)}
@@ -68,6 +91,7 @@ class RecordingEngine:
         self.closed = False
         self.warm_until = 0
         self.relay_until = 0.0
+        self.last_edits = []
         self.timing = {}
         self.model = {"state": "unloaded"}
         self.idle = True
@@ -89,6 +113,7 @@ class RecordingEngine:
             return self.worker
 
     def transcribe(self, path, mark_exposed, *, routing=None, sealed_peak=None):
+        self.last_edits = []
         self.timing = {}
         worker = self.warm()
         try:
@@ -106,6 +131,7 @@ class RecordingEngine:
                 if "error" in reply:
                     raise WorkerError(reply["error"], detail=reply.get("detail"))
                 if "text" in reply:
+                    self.last_edits = _checked_edits(reply.get("edits"), reply["text"])
                     return reply["text"]
                 if reply != {"reserve": True}:
                     raise WorkerError("transcription-failed")
@@ -168,6 +194,7 @@ class RecordingEngine:
 
     def release(self):
         with self.lock:
+            self.last_edits = []
             self.idle = True
             self.relay_until = time.monotonic() + self.RELAY_IDLE_SECONDS if self.warm_until == 0 else 0.0
             self._schedule_retirement()
@@ -208,6 +235,7 @@ class RecordingEngine:
 
     def close(self):
         with self.lock:
+            self.last_edits = []
             self.closed = True
             if self.timer:
                 self.timer.cancel()
@@ -286,6 +314,8 @@ def run(stream):
                             reply["detail"] = exc.detail
                     else:
                         reply = {"text": text}
+                        if edits := _checked_edits(getattr(engine, "last_edits", None), text):
+                            reply["edits"] = edits
                 if timing:
                     reply["timing"] = timing
                 if (deadline := engine.warm_until) != 0:
@@ -293,6 +323,9 @@ def run(stream):
                 if status := getattr(engine, "model_status", None):
                     reply["model"] = status()
                 _send(stream, reply)
+                # The controller owns the trace while the inference process sits idle.
+                if "edits" in reply:
+                    reply["edits"].clear()
         finally:
             if engine:
                 engine.close()
