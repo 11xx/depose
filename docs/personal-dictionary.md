@@ -10,15 +10,18 @@ A missing dictionary is empty.
 depose dictionary
 depose dictionary add Exampleword --setup notes --language en \
   --unambiguous Exampelword --mishearing Examplewords
+depose dictionary amend Exampleword --unambiguous Exampulword
+depose dictionary share Exampleword --setup evidence
 depose dictionary list
 depose dictionary check
 depose dictionary remove Exampleword
 ```
 
 Bare `dictionary` prints help. `list` prints the JSON document, including
-terms. `check` validates the file without printing the terms. `add` and
-`remove` take the exact canonical spelling. Additions and removals are
-serialized and published atomically. The file has mode `0600`. For manual
+terms. `check` validates the file and counts unscoped corrections without
+printing terms. Use the exact canonical spelling. `remove` removes every
+grant for that spelling. Edits are serialized and published atomically.
+The file has mode `0600`. For manual
 edits, preserve the private mode and avoid concurrent command-line edits.
 
 The same entry, with an optional recipient restriction, as a complete file:
@@ -45,6 +48,43 @@ the selected setup. Specify either list with repeatable `--setup` or
 `--recipient` on `dictionary add`. Recipient restrictions govern uploads.
 Local corrections use the setup and language scopes. An omitted language
 includes every language. Use lowercase tags such as `en` or `pt-br`.
+
+## Edit and share
+
+For personal speech, [open the dictation dictionary](desktop-dictation.md#teach-a-spelling)
+or use explicit scopes. For example, to correct a name on a desktop and in
+personal voice notes, then add a second spelling and move the first to review:
+
+```sh
+depose dictionary add Foldmark --local-only --setup dictation --setup notes --unambiguous "fold mark"
+depose dictionary amend Foldmark --unambiguous Foldmarc
+depose dictionary amend Foldmark --drop "fold mark" --mishearing "fold mark"
+depose dictionary share Foldmark --setup evidence
+```
+
+`amend` can set the complete setup list with repeated `--setup` options.
+`--drop` removes a mishearing, ignoring capitalization. When multiple
+grants exist, select one by `--for-setup`, `--for-rule` or `--spelling-only`.
+`share` adds the spelling to a setup with no mishearings. Without an explicit
+`--recipient` this has no effect on transcript text or uploaded vocabulary.
+`--local-only` on add or amend prevents term upload even when a setup
+allows a recipient. Omitting `--setup` on add still applies to all setups.
+
+The desktop helper defaults to `dictation`. To include an additional named
+local dictation setup on new writes, set `voice_setups = ["local_dictation"]`
+under `[dictation]` in the TOML configuration and define that local setup.
+Existing entries retain their explicit scopes. Voice notes are a separate
+choice in the helper.
+
+Version 1 dictionaries remain readable. The first write requiring separate
+permissions publishes `ai-transcribe-dictionary/2`. Each entry grants a
+spelling and its optional rules to the named setups. Multiple entries may
+share a spelling. The boolean `hints` controls eligibility to send that
+spelling and a new document `generation` protects edits against stale saves.
+Previously eligible terms keep that eligibility, subject to their existing
+restrictions. Upgrade every reader before using version 2. Earlier readers
+reject the new format. Retained audio requests and historical correction
+snapshots keep their original settings.
 
 ## Upload recipients
 

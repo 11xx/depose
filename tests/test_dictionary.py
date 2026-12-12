@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from depose import catalog, cli, commands, dictionary, engine
+from depose import catalog, cli, commands, dictionary, engine, voice_dictionary
 from depose.cloud import HTTPResponse
 from depose.evidence import read_bytes
 from depose.setups import resolve
@@ -45,7 +45,7 @@ def dictionary_entry(*options):
 def test_help_list_and_atomic_mutations(capsys, monkeypatch):
     """Bare help discloses no entries; concurrent additions and a refused update preserve the whole file."""
     assert cli.main(["dictionary"]) == 0
-    assert "{list,check,add,remove}" in capsys.readouterr().out
+    assert "{list,check,add,remove,amend,share}" in capsys.readouterr().out
     dictionary_entry("--unambiguous", "Florbium")
     path = dictionary.dictionary_path()
     assert path.stat().st_mode & 0o777 == 0o600
@@ -121,6 +121,8 @@ def test_evidence_readings_correction_and_cache(context, monkeypatch, capsys, tm
     """A second route receives no personal bytes; original and corrected projections verify independently."""
     setup("evidence", DIRECT)
     dictionary_entry("--language", "en", "--unambiguous", "Florbium", "--mishearing", "Flerbium")
+    voice_dictionary.apply(voice_dictionary.snapshot()[0], [
+        dict(term="Privatevoice", a=["Personalphrase"], r=["Privatecandidate"], notes=True)])
     bodies = []
 
     def transport(payload):
@@ -154,6 +156,9 @@ def test_evidence_readings_correction_and_cache(context, monkeypatch, capsys, tm
     assert edited["contribution"]["source"]["manifest_sha256"] == result["bundle"]["manifest_sha256"]
     transformation = edited["contribution"]["correction"]["transformation"]["path"]
     data = json.loads(read_evidence("read", correction["bundle"], transformation))["data"]
+    for private in ("Privatevoice", "Personalphrase", "Privatecandidate"):
+        assert private not in json.dumps(data)
+        assert all(private.encode() not in body for _, body in bodies)
     assert data["projection"]["sha256"] == first["member"]["sha256"]
     assert [edit["after"] for edit in data["edits"]] == [TERM]
     assert [item["before"] for item in data["candidates"]] == ["Flerbium"]
@@ -300,3 +305,27 @@ def test_literal_corrections_use_observed_language_at_cli(context, monkeypatch, 
                          "--retention", "none", "--language", "pt", "--json"]) == 0
         result = json.loads(capsys.readouterr().out)
         assert result["text"] == result["segments"][0]["text"] == expected
+
+
+def test_helper_edits_are_local_even_with_eligible_recipient(context, monkeypatch, capsys):
+    setup("dictation", DIRECT)
+    rows = tuple(replace(row, zdr=True) if row == OPENAI_GPT_TRANSCRIBE else row
+                 for row in catalog.cloud_candidates())
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: rows)
+    dictionary_entry("--setup", "dictation")
+    voice_dictionary.apply(voice_dictionary.snapshot()[0], [
+        dict(term="Privateword", a=["Alwaysphrase"], r=["Reviewphrase"], notes=False),
+        dict(term="Reviewword", a=[], r=["Candidatephrase"], notes=True)])
+    bodies = []
+
+    def transport(payload):
+        bodies.append(payload.body)
+        return HTTPResponse(200, b'{"text":"Alwaysphrase Reviewphrase Candidatephrase"}')
+
+    source = entry_point(monkeypatch, context, transport)
+    assert cli.main(["run", source, "--setup", "dictation", "--model", DIRECT, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["text"] == "Privateword Reviewphrase Candidatephrase"
+    body, = bodies
+    assert TERM.encode() in body
+    assert all(word not in body for word in (
+        b"Privateword", b"Alwaysphrase", b"Reviewphrase", b"Reviewword", b"Candidatephrase"))

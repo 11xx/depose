@@ -174,6 +174,7 @@ class Settings:
     dictation_paste: dict = field(default_factory=dict)
     dictation_source: str | None = None
     yt_dlp: object = None
+    voice_setups: tuple[str, ...] = ()
 
 
 def read(path: Path | None = None) -> Settings:
@@ -209,10 +210,10 @@ def read(path: Path | None = None) -> Settings:
                               "`depose key set BACKEND`, or `depose key use BACKEND STORE` "
                               "for a key a store already holds")
     intake = document.pop("dictation", {})
-    if (not isinstance(intake, dict) or intake.keys() - {"keep_history", "paste", "source"}
+    if (not isinstance(intake, dict) or intake.keys() - {"keep_history", "paste", "source", "voice_setups"}
             or type(intake.get("keep_history", False)) is not bool):
         raise refusal("dictation",
-                      "Native dictation accepts boolean keep_history, string source, and an application paste table")
+                      "Native dictation accepts keep_history, source, voice_setups and an application paste table")
     dictation_source = None
     if "source" in intake:
         from .intake_source import validate_source
@@ -269,8 +270,28 @@ def read(path: Path | None = None) -> Settings:
             if "preload_on_start" in service:
                 preload_on_start[name] = preload
         setups[name] = _resolve_config_paths(flatten(fields, f"{path}: [setups.{name}]"), config_dir)
-    return Settings(_resolve_config_paths(flatten(document, str(path)), config_dir), setups,
+    values = _resolve_config_paths(flatten(document, str(path)), config_dir)
+    voice = intake.get("voice_setups", [])
+    if voice != []:
+        from .setups import BUILT_IN
+        from .surface import route_selector
+        from .adapters.local import LOCAL
+        if (not isinstance(voice, list) or any(not isinstance(name, str) or name in BUILT_IN
+                                               or name not in setups for name in voice)
+                or len(set(voice)) != len(voice)):
+            raise refusal("dictation.voice_setups", "Choose distinct named local setups outside the built-in setups")
+        for name in voice:
+            fields = values | setups[name]
+            backend, model = fields.get("routing.backend", "auto"), fields.get("routing.model")
+            try:
+                local = backend in ("auto", "local") and (
+                    route_selector(model)[0] in LOCAL if model else backend == "local")
+            except (TypeError, AttributeError, ValueError):
+                local = False
+            if not local:
+                raise refusal("dictation.voice_setups", "Voice setups must select a local model or backend")
+    return Settings(values, setups,
                     dictionary_recipients=allowed, warm_seconds=warm_seconds, preload_on_start=preload_on_start,
                     service_limits=limits,
                     keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste,
-                    dictation_source=dictation_source, yt_dlp=yt_dlp_policy)
+                    dictation_source=dictation_source, yt_dlp=yt_dlp_policy, voice_setups=tuple(voice))

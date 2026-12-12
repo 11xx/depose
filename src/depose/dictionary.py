@@ -5,19 +5,21 @@ import fcntl
 import json
 import os
 import re
+import secrets
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import _durability as disk
 from .corrections import LITERAL_TOKENIZER, LITERAL_UNICODE_POLICY, CorrectionRule, CorrectionRules
-from .domain import Sha256, Wire, json_bytes
+from .domain import Sha256, Wire, absent_when_none, json_bytes
 from .keys import looks_like_key
 from .settings import shown_name
 from .stage_tools import invalid
 from .xdg import root as xdg_root
 
 SCHEMA = "ai-transcribe-dictionary/1"
+GRANTS_SCHEMA = "ai-transcribe-dictionary/2"
 FILENAME = "dictionary.json"
 _ROUTE = re.compile(r"[a-z][a-z0-9-]*:[A-Za-z0-9][A-Za-z0-9._/-]*")
 _LANGUAGE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*")
@@ -60,6 +62,7 @@ class Entry(Wire):
     language: str | None = None
     unambiguous: tuple[str, ...] = ()
     mishearings: tuple[str, ...] = ()
+    hints: bool | None = absent_when_none()
 
     def __post_init__(self):
         if not _term(self.term):
@@ -67,18 +70,30 @@ class Entry(Wire):
         if any(shown_name(name) != name for name in self.setups) or len(set(self.setups)) != len(self.setups):
             raise ValueError("expected distinct setup names")
         recipients(self.recipients)
+        if self.hints is False and self.recipients:
+            raise ValueError("a local-only grant cannot have upload recipients")
         if self.language is not None and not _LANGUAGE.fullmatch(self.language):
             raise ValueError("expected a lowercase language tag")
+        seen = {}
         for rule in self.rules():
+            key = rule.key(rule.match)
+            if key in seen:
+                if seen[key] != rule.action:
+                    raise ValueError("conflicting actions for the same mishearing (ignoring case)")
+                raise ValueError("duplicate mishearing (ignoring case)")
+            seen[key] = rule.action
             if rule.key(rule.match) == rule.key(rule.replacement):
                 raise ValueError("a mishearing must differ from the term")
 
     def rules(self):
+        # Upload eligibility is separate from the original correction snapshot identity.
+        document = self.to_dict()
+        document.pop("hints", None)
         for action, words in (("apply", self.unambiguous), ("candidate", self.mishearings)):
             for word in words:
                 if not _term(word):
                     raise ValueError("expected a printable mishearing of up to 256 characters")
-                identity = Sha256.of(json_bytes([self.to_dict(), action, word]))
+                identity = Sha256.of(json_bytes([document, action, word]))
                 yield CorrectionRule(f"dictionary-{identity}", (self.language,) if self.language else (),
                                      word, "unicode-insensitive", self.term, "personal-dictionary", action)
 
@@ -87,12 +102,18 @@ class Entry(Wire):
 class Dictionary(Wire):
     entries: tuple[Entry, ...] = ()
     schema: str = SCHEMA
+    generation: str | None = absent_when_none()
 
     def __post_init__(self):
-        if self.schema != SCHEMA or len({e.term for e in self.entries}) != len(self.entries):
-            raise ValueError("expected the dictionary schema and distinct terms")
+        if self.schema == SCHEMA:
+            if (self.generation is not None or any(e.hints is not None for e in self.entries)
+                    or len({e.term for e in self.entries}) != len(self.entries)):
+                raise ValueError("expected distinct terms in a version 1 dictionary")
+        elif (self.schema != GRANTS_SCHEMA or not re.fullmatch("[0-9a-f]{32}", self.generation or "")
+              or any(type(e.hints) is not bool for e in self.entries) or len(set(self.entries)) != len(self.entries)):
+            raise ValueError("expected distinct grants with explicit hint eligibility and a generation")
         if len(self.entries) > 1000:
-            raise ValueError("the dictionary holds at most 1000 terms")
+            raise ValueError("the dictionary holds at most 1000 entries")
         if sum(len(entry.unambiguous) + len(entry.mishearings) for entry in self.entries) > 1000:
             raise ValueError("the dictionary holds at most 1000 mishearings")
         by_match = {}
@@ -101,14 +122,27 @@ class Dictionary(Wire):
             for rule in entry.rules():
                 match = rule.key(rule.match)
                 prior = by_match.setdefault(match, [])
-                if any(_overlapping_scopes(entry, other) for other in prior):
-                    raise ValueError("a mishearing has overlapping setup and language scopes")
-                prior.append(entry)
+                for other, action in prior:
+                    if _overlapping_scopes(entry, other):
+                        if other.term == entry.term and action != rule.action:
+                            raise ValueError("conflicting actions for the same mishearing (ignoring case)")
+                        raise ValueError("a mishearing already exists (ignoring case) in overlapping setup and language scopes")
+                prior.append((entry, rule.action))
                 if rule.action == "apply":
                     by_replacement.setdefault(rule.key(rule.replacement), []).append(entry)
         for match, targets in by_replacement.items():
-            if any(_overlapping_scopes(source, target) for source in by_match.get(match, ()) for target in targets):
+            if any(_overlapping_scopes(source, target) for source, _ in by_match.get(match, ()) for target in targets):
                 raise ValueError("a replacement also matches a mishearing in an overlapping scope")
+
+    def changed(self, entries):
+        """Validate the complete set of grants before a single publication."""
+        items = tuple(entries)
+        if items == self.entries:
+            return self
+        if self.schema == SCHEMA and all(e.hints is None for e in items):
+            return Dictionary(items)
+        explicit = tuple(replace(e, hints=True) if e.hints is None else e for e in items)
+        return Dictionary(explicit, GRANTS_SCHEMA, secrets.token_hex(16))
 
     def for_setup(self, setup):
         return tuple(entry for entry in self.entries if not entry.setups or setup in entry.setups)
@@ -141,50 +175,79 @@ def _directory(create=False):
         os.close(root)
 
 
-def _read(root):
+def _revision(body, info):
+    stamp = (info.st_dev, info.st_ino, info.st_ctime_ns) if info else ()
+    return str(Sha256.of(json_bytes(list(stamp)) + body))
+
+
+def _read_version(root):
     try:
         if root is None:
-            return Dictionary()
+            return Dictionary(), _revision(b"", None)
         with os.fdopen(disk.open_regular(root, FILENAME), "rb") as stream:
-            if os.fstat(stream.fileno()).st_mode & 0o077:
+            info = os.fstat(stream.fileno())
+            if info.st_mode & 0o077:
                 raise invalid("dictionary", "Dictionary file permissions must be private (0600)")
             body = stream.read(2**20 + 1)
         if len(body) > 2**20:
             raise invalid("dictionary", "Dictionary exceeds 1 MiB")
-        return Dictionary.from_bytes(body)
+        return Dictionary.from_bytes(body), _revision(body, info)
     except FileNotFoundError:
-        return Dictionary()
+        return Dictionary(), _revision(b"", None)
     except (ValueError, TypeError, UnicodeError) as exc:
         raise invalid("dictionary", "Invalid dictionary; check its schema, terms and scopes") from exc
 
 
-def read():
+def _read(root):
+    return _read_version(root)[0]
+
+
+def read_version():
     try:
         with _directory() as root:
-            return _read(root)
+            return _read_version(root)
     except OSError as exc:
         raise invalid("dictionary", "Could not read the private dictionary") from exc
 
 
-def update(term, *, entry=None):
+def read():
+    return read_version()[0]
+
+
+def transact(transform, *, revision=None):
+    """Run a complete dictionary edit under the shared directory lock."""
     try:
         with _directory(create=True) as root:
-            entries = {item.term: item for item in _read(root).entries}
-            if entry is None:
-                if term not in entries:
-                    raise invalid("dictionary", "Term is absent")
-                del entries[term]
-            elif term in entries:
-                raise invalid("dictionary", "Term already exists")
-            else:
-                entries[term] = entry
-            updated = Dictionary(tuple(entries[name] for name in sorted(entries)))
+            current, actual = _read_version(root)
+            if revision is not None and revision != actual:
+                raise ValueError("The dictionary changed. Reopen the saved terms and try again.")
+            updated = transform(current)
+            if updated is current:
+                return actual
             body = updated.to_bytes()
             if len(body) > 2**20:
                 raise invalid("dictionary", "Dictionary exceeds 1 MiB")
             disk.replace_bytes_at(root, FILENAME, body)
+            return _revision(body, os.stat(FILENAME, dir_fd=root, follow_symlinks=False))
     except OSError as exc:
         raise invalid("dictionary", "Could not update the private dictionary") from exc
+
+
+def update(term, *, entry=None):
+    def edit(current):
+        others = [item for item in current.entries if item.term != term]
+        exists = len(others) != len(current.entries)
+        if entry is None:
+            if not exists:
+                raise invalid("dictionary", "Term is absent")
+        elif exists:
+            raise invalid("dictionary", "Term already exists. Use dictionary amend to edit it.")
+        else:
+            if entry.term != term:
+                raise ValueError("expected the exact canonical term")
+            others.append(entry)
+        return current.changed(sorted(others, key=lambda item: item.term))
+    transact(edit)
 
 
 def control(candidate):
@@ -242,7 +305,8 @@ def _resolved_terms(request, entries, allowed, *, view=None, ignore_source_obser
             candidate = view.candidate(*route.split(":", 1))
             if not control(candidate) or request["routing.zdr"] and candidate.zdr is not True:
                 continue
-            eligible = [entry.term for entry in entries if (not entry.recipients or route in entry.recipients)
+            eligible = [entry.term for entry in entries if entry.hints is not False
+                        and (not entry.recipients or route in entry.recipients)
                         and (entry.language is None or languages == (entry.language,))]
             if eligible:
                 explicit = request["hints.keywords"]
