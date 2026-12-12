@@ -84,6 +84,22 @@ def build_mic_picker(output, strict=None):
     _build(output, _MIC_PICKER, layer_shell=False, presets=False, use_gishur=True, strict=strict)
 
 
+def build_dictionary_helper(output, strict=None):
+    """Prepare the editor at installation so opening it never starts a build."""
+    packages = ("umber-shell-host", "gishur", "umber", "json-c", "sdl3", "fontconfig", "wayland-client")
+    flags = shlex.split(pkg_config("--static", "--cflags", *packages))
+    libs = shlex.split(pkg_config("--static", "--libs", *packages))
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    strict_flags = _STRICT_C_FLAGS if _strict_enabled(strict) else ()
+    output = Path(output).absolute()
+    with TemporaryDirectory(prefix=".depose-dictionary-", dir=output.parent) as temporary:
+        binary = Path(temporary) / output.name
+        subprocess.run([*cc, *_BASE_C_FLAGS, "-ffp-contract=off", *strict_flags, *flags,
+                        _SOURCE / "teach.c", _SOURCE / "teach_host.c", _SOURCE / "teach_edit.c",
+                        "-o", binary, *libs, "-lm"], check=True)
+        binary.replace(output)
+
+
 def build_edge(output, strict=None):
     _build_simple(output, "edge.c", strict=strict)
 

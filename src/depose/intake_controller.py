@@ -97,11 +97,40 @@ class Controller:
         self.failed_targets = {}
         self.retired_transcript = None
         self.last_paste = None
+        self.sources = self.helper = None
         self.lock = threading.RLock()
         self.last_key = (-1, "")
         self.processing = ThreadPoolExecutor(1, thread_name_prefix="dictation-delivery")
         self.finalizing = ThreadPoolExecutor(1, thread_name_prefix="dictation-seal")
         self.checkpoints = ThreadPoolExecutor(1, thread_name_prefix="dictation-checkpoint")
+
+    def enable_teaching(self):
+        try:
+            from .intake_teaching import Sources
+
+            self.sources = Sources(self)
+            self.sources.warm()
+            from .teaching import Helper
+            self.helper = Helper(self.sources)
+            self.helper.warm()
+        except Exception:
+            # A missing helper must leave dictation and reinsertion usable.
+            pass
+
+    def teach(self, action):
+        if action == "collect" and self.sources:
+            self.sources.collect()
+            return {"state": "queued"}
+        if action == "dictionary" and self.helper:
+            try:
+                self.helper.open()
+                return {"state": "queued"}
+            except Exception:
+                pass
+        with self.lock:
+            if not self.active and not self.jobs:
+                self._show("failed", text="Dictionary unavailable")
+        raise IntakeError("Dictation dictionary unavailable")
 
     def _show(self, state, **kwargs):
         try:
@@ -286,6 +315,9 @@ class Controller:
                 self._record_delivery(take, text)
             issue = "paste-dispatched"
             self._show_delivered(identifier, text)
+            if self.sources:
+                self.sources.delivered(identifier, target, text, clock["paste"],
+                                       retained=retired is None and take.keep)
         except (OSError, ValueError, KeyError, TypeError):
             pass
         finally:
@@ -362,6 +394,7 @@ class Controller:
     def _work(self, take, target, sealing, checkpoint=None, from_unlock=False, *, routing=None):
         issue = "recording-incomplete"
         detail = None
+        edits = None
         clock = self.clocks[take.id]
         try:
             audio, peak = sealing.result() if sealing is not None else (None, None)
@@ -408,6 +441,11 @@ class Controller:
                 issue = "transcript-storage-failed"
                 # The durable manifest already requests paste on publication of this text.
                 take.save_text(text)
+                if self.sources:
+                    try:
+                        edits = getattr(self.engine, "last_edits", None)
+                    except Exception:
+                        pass
             else:
                 take = take.update(state="pasting", issue="")
             issue = "text-ready-to-paste"
@@ -419,8 +457,12 @@ class Controller:
             self._clear_credential_notice()
             self._show_delivered(take.id, text)
             self._record_delivery(take, text)
+            if self.sources:
+                self.sources.delivered(take.id, target, text, clock["paste"], retained=take.keep, edits=edits)
         except Exception as exc:
             # A committed transcript always takes precedence over another inference attempt.
+            if self.sources and issue == "text-ready-to-paste" and take.keep:
+                self.sources.available(take.id)
             code = getattr(exc, "code", None)
             detail = getattr(exc, "detail", None)
             allowed = {"empty", "silence", "partial", "exposure", "cancelled", "settings",
@@ -471,6 +513,8 @@ class Controller:
 
     def _finish(self, identifier, clock, issue):
         with self.lock:
+            if self.sources and issue != "paste-dispatched":
+                self.sources.invalidate()
             self.jobs.discard(identifier)
             self.clocks.pop(identifier, None)
             if not self.jobs and not self.active and (release := getattr(self.engine, "release", None)):
@@ -559,5 +603,12 @@ class Controller:
         self.checkpoints.shutdown(wait=True)
         self.finalizing.shutdown(wait=True)
         self.processing.shutdown(wait=True)
+        if self.helper:
+            try:
+                self.helper.close()
+            except Exception:
+                pass
+        if self.sources:
+            self.sources.close()
         self.engine.close()
         self.indicator.close()

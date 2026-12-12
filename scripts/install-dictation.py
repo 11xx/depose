@@ -60,6 +60,7 @@ def install(installer):
 
     intake_pill.build(launcher.with_name("depose-intake-pill"))
     for attr, helper_name in (
+        ("build_dictionary_helper", "depose-dictionary-helper"),
         ("build_edge", "depose-dictation-edge"),
         ("build_pdeath_exec", "depose-pdeath-exec"),
         ("build_audio_helper", "depose-intake-audio"),
@@ -85,7 +86,7 @@ def install(installer):
     edge = launcher.with_name("depose-dictation-edge")
     if not all(os.environ.get(key) for key in ("WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")):
         print("Desktop dictation enabled. The recorder warms at graphical login.")
-        print(f"Bind press/release/paste to: {edge} start | stop | paste")
+        print(f"Bind the native controls with {edge} start | stop | paste | dictionary | collect")
         return
     run(*ctl, "import-environment", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")
     if subprocess.run((*ctl, "is-active", "--quiet", service)).returncode == 0:
@@ -95,7 +96,7 @@ def install(installer):
             return
     run(*ctl, "restart", service)
     run(launcher, "dictation", "status")
-    print(f"Bind press/release/paste to: {edge} start | stop | paste")
+    print(f"Bind the native controls with {edge} start | stop | paste | dictionary | collect")
 
 
 if __name__ == "__main__":

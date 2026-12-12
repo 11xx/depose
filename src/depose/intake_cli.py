@@ -15,7 +15,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .domain import ProviderFailure
-from .intake_client import IntakeError, edge, exchange, socket_path
+from .intake_client import TEACHING_ACTIONS, IntakeError, edge, exchange, socket_path
 from .intake_controller import Controller
 from .intake_store import History
 
@@ -55,6 +55,8 @@ def _handle(conn, controller):
             if type(tick) is not int or tick < 0:
                 raise ValueError
             result = controller.key(action, tick)
+        elif action in TEACHING_ACTIONS and set(command) == {"action"}:
+            result = controller.teach(action)
         elif action == "paste" and set(command) == {"action"}:
             result = controller.paste_last()
         elif (action == "retry" and command.keys() <= {"action", "id", "accept_charge", "setup", "accept_network"}
@@ -240,7 +242,10 @@ def _run_service():
             return source_available(name) if result is None else result
 
         controller = Controller(history, partial(Capture, audio_client=audio_client), salvage, engine, indicator,
-                                focused_target, paste, lambda: True, timing, routes=routes)
+                                focused_target, paste, lambda: settings.read(override).keep_dictation_history,
+                                timing, routes=routes)
+        if hasattr(controller, "enable_teaching"):
+            controller.enable_teaching()
         controller.audio_client = audio_client
         controller.source = lambda: settings.read(override).dictation_source
         controller.source_available = check_source
@@ -493,7 +498,7 @@ def main(argv):
         prog="depose dictation",
         description="Capture, transcribe and recover desktop dictation",
         epilog=(
-            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|stop|paste` "
+            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|stop|paste|dictionary|collect` "
             "(installed beside `depose` by `make install-dictation`). "
             + CONFIG_HELP
         ),
@@ -503,6 +508,8 @@ def main(argv):
                             ("status", "Show recorder and queue state"), ("list", "List private takes and their paths"),
                             ("daemon", "Serve the systemd-activated control socket"), ("units", "Print the user unit directory")):
         subs.add_parser(name, help=help_text, epilog=CONFIG_HELP if name == "daemon" else None)
+    subs.add_parser("dictionary", help="Open the dictation dictionary and review edits")
+    subs.add_parser("collect", help="Queue edits from freshly selected dictation for review")
     retry = subs.add_parser("retry", help="Retry a saved take in the focused window")
     retry.add_argument("id")
     retry.add_argument("--accept-possible-charge", action="store_true")
@@ -554,7 +561,7 @@ def main(argv):
                 command["setup"] = args.setup
         if args.action == "model":
             command = {"action": f"model-{args.model_action}"}
-        if args.action in ("start", "stop", "status"):
+        if args.action in ("start", "stop", "status", *TEACHING_ACTIONS):
             return edge(args.action)
         if args.action == "retry":
             command["id"] = args.id

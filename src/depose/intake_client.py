@@ -5,6 +5,9 @@ import socket
 import sys
 
 
+TEACHING_ACTIONS = ("dictionary", "collect")
+
+
 class IntakeError(Exception):
     pass
 

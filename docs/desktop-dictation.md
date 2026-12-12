@@ -44,7 +44,7 @@ make install-dictation
 depose dictation status
 ```
 
-The target installs the CLI, builds the indicator and native capture/edge helpers (`depose-intake-pill`, `depose-dictation-edge`, `depose-pdeath-exec`, and `depose-intake-audio`) beside the launcher, prepares the clipboard owner and enables both `depose-intake.socket` and `depose-intake.service` for the current user. Run it again after updating the checkout. In a Hyprland session it warms an idle recorder immediately. Outside a graphical session it enables the units for login. The control socket accepts only the same user's commands. Bare `make install` installs the evidence CLI.
+The target installs the CLI, builds the indicator, dictionary window and native capture/edge helpers (`depose-intake-pill`, `depose-dictionary-helper`, `depose-dictation-edge`, `depose-pdeath-exec`, and `depose-intake-audio`) beside the launcher, prepares the clipboard owner and enables both `depose-intake.socket` and `depose-intake.service` for the current user. The dictionary window requires the development packages for Umber Shell including its host, Umber, Gishur, SDL3, Fontconfig, Wayland client and json-c. Run the target again after updating the checkout. In a Hyprland session it warms an idle recorder immediately. Outside a graphical session it enables the units for login. The control socket accepts only the same user's commands. Bare `make install` installs the evidence CLI.
 
 The compositor session must export `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` to the user systemd manager **before** starting its graphical session target. A launcher that starts the target before launching Hyprland gives the recorder an incomplete environment. For a shell-managed session, import the two variables from Hyprland's startup hook and start the session target after the import succeeds. If the daemon is already running with the old environment, rerun `make install-dictation` from the graphical session while the recorder is idle.
 
@@ -56,6 +56,8 @@ Bind push-to-talk keys to the native `depose-dictation-edge` helper installed be
 depose-dictation-edge start   # key press
 depose-dictation-edge stop    # key release
 depose-dictation-edge paste   # reinsert the latest transcript in the focused field
+depose-dictation-edge dictionary  # open the dictation dictionary
+depose-dictation-edge collect     # collect edits from a fresh selection
 ```
 
 `depose dictation start`, `depose dictation stop`, and `depose dictation paste` speak the same socket protocol as portable CLI fallbacks when native helpers are not installed. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
@@ -81,6 +83,60 @@ depose dictation mic build
 ```
 
 `depose dictation mic` (or `mic pick`) opens the native Wayland dropdown picker, lists available input sources alongside **System default**, and updates `[dictation].source` in `config.toml` while preserving unrelated settings and comments. `mic set` verifies that the source exists unless `--force` is passed. `mic reset` returns to the system default source. `mic build [DIR]` builds the `depose-mic-picker` binary into `DIR` (default `~/.local/bin`); otherwise Depose builds and caches it privately on first launch.
+
+## Teach a spelling
+
+Bind `depose-dictation-edge dictionary` to one shortcut and
+`depose-dictation-edge collect` to another. The CLI equivalents are
+`depose dictation dictionary` and `depose dictation collect`.
+The service prepares the dictionary window while hidden. Opening it selects
+the latest available text without reading the clipboard or submitting audio.
+Saving changes affects future dictation. The destination text and original
+take stay as they were.
+
+* **One term**. Select a phrase in the displayed transcript, then type the
+  correct spelling. Add other versions with **+**. **Always replace** rewrites
+  matching phrases. **Review only** leaves them unchanged. The preview uses
+  the [personal dictionary matcher](personal-dictionary.md). Choose **New term**
+  to work without a recording or **Saved terms** to edit existing phrases.
+* **Full text**. Edit the displayed copy or paste the corrected passage.
+  Check a change to keep it as a private example. Open its action menu to
+  choose a dictionary rule. **Use only part** lets you trim an adjacent
+  addition from a real correction. A missing or spurious word can be an
+  example. An empty phrase cannot become a replacement.
+* **Skip**. All changes start unchecked. An unchecked change, a change of
+  mind or a phrase you added or removed while writing stays out of saved
+  examples and rules. Reasons are optional. Skip all clears the selections.
+* **Choose dictation**. The source button offers recent takes and a group
+  of up to three consecutive deliveries to the same window within two minutes.
+  Search retained takes by words, local time or take ID. With history off,
+  only the latest retired text is available in memory.
+
+The default scope is **Dictation only**. Select **Dictation and voice notes**
+to include the `notes` setup used by Tray. Saving a local rule grants no
+provider upload permissions. The helper requires confirmation before narrowing
+an existing broader entry, including its associated spelling hints. Use the
+CLI to administer other setups or independent grants for the same term.
+
+### Collect after editing in another application
+
+Select the changed passage with some unchanged words on both sides, then
+press Collect within 15 seconds of selecting it and within two minutes of
+delivery. Only a new Wayland primary selection associated with the focused
+delivery window is eligible. The service observes offers and requests text
+only on invocation. The ordinary clipboard stays untouched. Some applications
+do not publish a primary selection. For a short name, stale selection, changed
+window or uncertain alignment, open the helper and select the source directly.
+
+Collect keeps only matched differences in a private queue in recorder memory
+(up to 32 groups). Open **Review** to keep, discard or promote them. Closing
+the helper leaves unconfirmed collections pending until reviewed or the
+recorder exits. Explicit examples are stored under
+`$XDG_STATE_HOME/depose/dictation-edits` (up to 256 groups and 1 MiB). Delete
+an example in Review. Repeated edits never install a rule automatically.
+When an edit reverses a known automatic correction, **Stop replacing** can
+move that phrase to review. The recorder keeps the original applied spans
+in memory for recent deliveries. There is no extra raw transcript archive.
 
 ## Switch between cloud and local dictation
 

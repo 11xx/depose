@@ -331,13 +331,18 @@ Use `depose --help` to discover the command tree.
 | `run`, `plan` | Execute a request or inspect its plan without dispatch |
 | `evidence verify/read/view/export/correct/enrich/reconcile/custody` | Read and publish verified evidence and contributions |
 | `model list/show/compare/refresh` | Inspect route eligibility, capabilities and prices |
-| `setup list/show/policy`, `key list/set/use`, `dictionary list/add/remove/check` | Inspect and manage request defaults, policies and local inputs |
+| `setup list/show/policy`, `key list/set/use`, `dictionary list/add/amend/share/remove/check` | Inspect and manage request defaults, policies and local inputs |
 | `usage` | Report usage by route, model, setup or caller |
 | `doctor` | Report unmigrated legacy directories, pre-transcripts exports, and yt-dlp health read-only |
 | `local runtime`, `local model` | Manage runtime and model manifests |
 | `serve`, `replay` | Serve dictation and recover undelivered dictation |
 
 ## Personal dictionary
+
+For desktop speech, `depose-dictation-edge dictionary` opens the
+[dictation editor](docs/desktop-dictation.md#teach-a-spelling). Select the
+words to replace or paste your edited passage and keep just the corrections.
+`depose-dictation-edge collect` queues changes from a fresh selection.
 
 Use `depose dictionary add TERM` to keep a term for future calls.
 A setup can authorize specific routes to receive vocabulary. The dictionary
