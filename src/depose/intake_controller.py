@@ -146,20 +146,24 @@ class Controller:
     def key(self, action, tick):
         with self.lock:
             previous, edge = self.last_key
-            if tick < previous or (tick == previous and edge == "stop" and action == "start"):
+            if tick < previous or (tick == previous and edge == "stop" and action != "stop"):
                 return self.status()
             self.last_key = (tick, action)
-            return self.start() if action == "start" else self.stop()
+            return self.stop() if action == "stop" else self.start(fast=action == "start-fast")
 
     def _lost_capture(self, identifier):
         with self.lock:
             if self.active and self.active[0].id == identifier:
                 self.stop()
 
-    def start(self):
+    def start(self, *, fast=False):
         with self.lock:
             if self.active:
+                if fast and (self.active[0].routing is None or self.active[0].routing.setup != "fast"):
+                    raise IntakeError("Finish the current recording before starting a fast take")
                 return self.active[0].describe()
+            if fast and not self.routes:
+                raise IntakeError("Fast dictation requires local routing support")
             received = time.monotonic_ns()
             self.visible_take = None
             self._show("starting")
@@ -195,12 +199,12 @@ class Controller:
             self._show("recording")
             if self.routes:
                 try:
-                    route, keep = self.routes.current()
-                    take = take.update(keep=keep, routing=route)
+                    route, keep = self.routes.fast() if fast else self.routes.current()
+                    take = take.stage_capture(keep=keep, routing=route)
                 except (IntakeError, OSError):
                     take = replace(take, keep=True, issue="settings")
                     try:
-                        take = take.update()
+                        take = take.stage_capture()
                     except OSError:
                         pass
             stopped = threading.Event()
@@ -231,12 +235,21 @@ class Controller:
             clock = self.clocks[take.id]
 
             def seal():
-                path = capture.finish()
-                clock["sealed"] = time.monotonic_ns()
-                return path, getattr(capture, "sealed_peak", None)
+                try:
+                    path = capture.finish()
+                    clock["sealed"] = time.monotonic_ns()
+                    return path, getattr(capture, "sealed_peak", None)
+                finally:
+                    for name in ("encoded", "synced"):
+                        moment = getattr(capture, name + "_ns", None)
+                        if type(moment) is int and moment >= clock["release"]:
+                            clock[name] = moment
 
             sealing = self.finalizing.submit(seal)
-            self.processing.submit(self._work, take, target, sealing, checkpoint)
+            prepare = None
+            if take.routing and getattr(self.engine, "guards_upload", False):
+                prepare = getattr(capture, "wait_encoded", None)
+            self.processing.submit(self._work, take, target, sealing, checkpoint, prepare=prepare)
             return {"id": take.id, "state": "finishing"}
 
     def submit(self, identifier, *, paste_only, accept_charge, setup=None, accept_network=False):
@@ -391,16 +404,31 @@ class Controller:
             except Exception:
                 pass
 
-    def _work(self, take, target, sealing, checkpoint=None, from_unlock=False, *, routing=None):
+    def _work(self, take, target, sealing, checkpoint=None, from_unlock=False, *, routing=None, prepare=None):
         issue = "recording-incomplete"
         detail = None
         edits = None
         clock = self.clocks[take.id]
-        try:
-            audio, peak = sealing.result() if sealing is not None else (None, None)
+        clock["worker"] = time.monotonic_ns()
+
+        def custody():
+            nonlocal issue
+            if sealing is None:
+                return None, None
+            previous = issue
+            issue = "recording-incomplete"
+            recording = sealing.result()
             if checkpoint:
                 issue = "capture-checkpoint-failed"
                 checkpoint.result()
+            issue = previous
+            return recording
+
+        try:
+            # Local validation and quoting may overlap the audio sync. Both the
+            # upload acknowledgement and delivery require the completed checkpoint.
+            prepared = prepare() if prepare else None
+            audio, peak = prepared or custody()
             text = take.text() if sealing is None else None
             if not text:
                 if audio is None:
@@ -418,10 +446,13 @@ class Controller:
                 def exposed():
                     nonlocal take
                     if not take.exposed:
+                        clock.setdefault("requested", time.monotonic_ns())
+                        custody()
+                        clock["authorized"] = time.monotonic_ns()
                         take = take.update(state="processing", exposed=True, issue="")
                     clock.setdefault("admitted", time.monotonic_ns())
 
-                started = time.monotonic_ns()
+                started = clock["engine"] = time.monotonic_ns()
                 try:
                     options = {}
                     if (snapshot := routing or take.routing) is not None:
@@ -429,18 +460,21 @@ class Controller:
                     if peak is not None:
                         options["sealed_peak"] = peak
                     text = self.engine.transcribe(audio, exposed, **options)
-                    clock["text"] = time.monotonic_ns()
                 finally:
+                    if prepared:
+                        custody()
                     timing = getattr(self.engine, "timing", None)
                     admission(timing, clock, started)
                     clock["stages"] = stages(timing)
                     if isinstance(timing, dict):
                         clock["attempts"] = attempt_summary(timing)
+                clock["text"] = time.monotonic_ns()
                 if not text or not text.strip():
                     raise IntakeError("empty-transcript")
                 issue = "transcript-storage-failed"
                 # The durable manifest already requests paste on publication of this text.
                 take.save_text(text)
+                clock["saved"] = time.monotonic_ns()
                 if self.sources:
                     try:
                         edits = getattr(self.engine, "last_edits", None)
@@ -520,7 +554,10 @@ class Controller:
             if not self.jobs and not self.active and (release := getattr(self.engine, "release", None)):
                 release()
         if self.timing:
-            pairs = (("start", "audio"), ("release", "sealed"), ("release", "admitted"),
+            pairs = (("start", "audio"), ("release", "worker"), ("release", "encoded"),
+                     ("encoded", "synced"), ("release", "sealed"), ("release", "engine"),
+                     ("engine", "requested"), ("requested", "authorized"), ("authorized", "admitted"),
+                     ("text", "saved"), ("saved", "paste"), ("release", "admitted"),
                      ("admitted", "text"), ("release", "text"), ("text", "paste"), ("release", "paste"))
             milliseconds = {f"{a}_to_{b}_ms": round((clock[b] - clock[a]) / 1e6, 1)
                             for a, b in pairs if a in clock and b in clock}
@@ -535,11 +572,11 @@ class Controller:
                 status["issue"] = self.model_issue
             return status
 
-    def preload_model(self):
+    def preload_model(self, *, fast=False):
         with self.lock:
             if not self.routes:
                 raise IntakeError("Dictation setup controls are unavailable")
-            route, _ = self.routes.current()
+            route, _ = self.routes.fast() if fast else self.routes.current()
             if route.network_eligible or route.pinned_route is None:
                 raise IntakeError("Select a pinned local dictation setup to preload")
             return self._queue_model("preload", route)
@@ -577,6 +614,8 @@ class Controller:
                       "last_paste": self.last_paste}
             if self.routes:
                 status["route"] = self.routes.show()
+                if self.active and (route := self.active[0].routing):
+                    status["active_setup"] = route.setup
                 status["model"] = self.model_status()
             if self.source is not None:
                 try:

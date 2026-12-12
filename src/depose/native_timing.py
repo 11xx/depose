@@ -12,6 +12,7 @@ def cloud_attempts(fields):
 
 
 _STAGES = frozenset({
+    "reserve_ms", "usage_write_ms",
     "audio_check_ms", "prepare_ms", "route_resolve_ms", "observation_ms",
     "preflight_ms", "gpu_admit_ms", "worker_start_ms", "model_load_ms", "inference_ms",
 })

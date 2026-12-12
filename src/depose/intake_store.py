@@ -50,6 +50,22 @@ class Take:
             _durability.replace_bytes_at(fd, "state.json", take.record())
         return take
 
+    def stage_capture(self, **changes):
+        """Publish recording metadata atomically. History.checkpoint owns the durability barrier."""
+        if self.state != "recording" or self.exposed:
+            raise ValueError("Only a new recording can be staged")
+        take = replace(self, **changes)
+        with _directory(self.path) as fd:
+            stream = os.open(".initial", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            try:
+                with os.fdopen(stream, "wb") as out:
+                    out.write(take.record())
+                os.replace(".initial", "state.json", src_dir_fd=fd, dst_dir_fd=fd)
+            except BaseException:
+                os.unlink(".initial", dir_fd=fd)
+                raise
+        return take
+
     def save_text(self, text):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("empty transcript")
@@ -93,12 +109,7 @@ class History:
         take = Take(self.path / identifier, "recording", keep, paste_on_text=True)
         with _directory(self.path, create=True) as fd:
             os.mkdir(identifier, 0o700, dir_fd=fd)
-        with _directory(take.path) as fd:
-            stream = os.open(".initial", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
-            with os.fdopen(stream, "wb") as out:
-                out.write(take.record())
-            os.rename(".initial", "state.json", src_dir_fd=fd, dst_dir_fd=fd)
-        return take
+        return take.stage_capture()
 
     def checkpoint(self, take, stopped):
         # Capture runs while its first directory entry and manifest reach disk.

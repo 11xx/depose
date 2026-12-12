@@ -140,6 +140,22 @@ in memory for recent deliveries. There is no extra raw transcript archive.
 
 ## Switch between cloud and local dictation
 
+For one fast local take, run `depose model install fast` once, then use
+`depose dictation start --fast` and the usual `depose dictation stop`.
+A separate push-to-talk binding can pair `depose-dictation-edge start-fast`
+with `depose-dictation-edge stop`. The next ordinary press uses the previously
+selected setup. `depose dictation model preload --fast` warms Parakeet without
+changing the selected route. Use `depose dictation model unload` to release
+GPU memory. A missing local model cannot trigger a cloud fallback.
+
+Run `depose dictation latency --limit 50` for a content-free report of recent
+timed pastes from the user journal. Add `--json` for numeric aggregates.
+Stages overlap. Encoded audio can be validated while recording storage syncs.
+A cloud upload waits for successful audio and metadata checkpoints, daily cost
+reservation and a durable exposure record. Delivery waits for the saved text.
+A long storage stall can still delay both. CPU and I/O weights give the recorder
+a larger share among competing sibling services where the controllers apply.
+
 For offline Parakeet dictation, run `depose model install fast` and
 `depose dictation route set fast`. Use `depose dictation model preload`
 to load it before recording. `depose dictation route reset` restores the

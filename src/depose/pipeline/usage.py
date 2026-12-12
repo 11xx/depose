@@ -13,7 +13,7 @@ from uuid import UUID
 from .. import _durability, catalog
 from ..adapters.fixture import ROUTE as FIXTURE_ROUTE
 from ..catalog.openrouter import corroborated_model
-from ..native_timing import cloud_attempts
+from ..native_timing import cloud_attempts, timed
 from ..domain import ErrorCode, Problem, Processing, ProviderFailure, cost_upper_bound, json_bytes
 from ..request import CALLER_TAG, RETENTION
 from ..result import STAGES, Cost, primary_reading, refused, reported_model, status_word
@@ -221,6 +221,7 @@ def _directory():
     return root("STATE")
 
 
+@timed("usage_write_ms")
 def _append(data):
     directory = _durability.open_directory(_directory(), create=True)
     try:

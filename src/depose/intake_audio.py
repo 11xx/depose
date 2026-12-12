@@ -351,6 +351,9 @@ class Capture:
         self._on_error = on_error
         self._stop = threading.Event()
         self._ready = threading.Event()
+        self._encoded = threading.Event()
+        self.encoded_ns = None
+        self.synced_ns = None
         self._startup_error: CaptureError | None = None
         self._error: Exception | None = None
         self._thread: threading.Thread | None = None
@@ -391,6 +394,13 @@ class Capture:
         self._check_error()
         return self.path
 
+    def wait_encoded(self):
+        """Allow local preparation of validated Opus. Only finish authorizes upload or delivery."""
+        self._encoded.wait()
+        if self._sealed_peak is not None:
+            return self.path, self._sealed_peak
+        return None
+
     @property
     def sealed_peak(self) -> SealedPeak | None:
         return self._sealed_peak
@@ -429,6 +439,7 @@ class Capture:
             self._stop.set()
             self._level_changed.set()
             self._ready.set()
+            self._encoded.set()
         if self._error is not None and self._on_error is not None:
             threading.Thread(target=self._on_error, name="depose-capture-error", daemon=True).start()
 
@@ -441,14 +452,17 @@ class Capture:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 self._run_workers(fd)
+                with os.fdopen(os.dup(fd), "rb") as audio:
+                    audio.seek(0)
+                    self._sealed_peak = SealedPeak(self._peak, hashlib.file_digest(audio, "sha256").hexdigest())
+                self.encoded_ns = time.monotonic_ns()
+                self._encoded.set()
             finally:
                 try:
                     os.fsync(fd)
                 finally:
                     os.fsync(parent)
-            with os.fdopen(os.dup(fd), "rb") as audio:
-                audio.seek(0)
-                self._sealed_peak = SealedPeak(self._peak, hashlib.file_digest(audio, "sha256").hexdigest())
+                self.synced_ns = time.monotonic_ns()
         finally:
             os.close(fd)
 

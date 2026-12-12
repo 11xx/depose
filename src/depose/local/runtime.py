@@ -80,7 +80,7 @@ def isolated_environment() -> dict[str, str]:
            if not key.startswith(("PYTHON", "UV_", "PIP_", "HF_", "HUGGINGFACE_", "HUGGING_FACE_", "TRANSFORMERS_"))
            and not key.endswith(("_TOKEN", "_API_KEY", "_PASSWORD", "_SECRET"))
            and key not in ("VIRTUAL_ENV", "LD_LIBRARY_PATH")}
-    env.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", TRANSFORMERS_OFFLINE="1",
+    env.update(ORT_DISABLE_TELEMETRY="1", HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", TRANSFORMERS_OFFLINE="1",
                PYTHONDONTWRITEBYTECODE="1")
     return child_environment(env, private_home=True)
 

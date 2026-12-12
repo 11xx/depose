@@ -148,6 +148,13 @@ class Routes:
     def current(self):
         return self._resolve(self._override() or "dictation")
 
+    def fast(self):
+        """Resolve a single local take without modifying the persistent override."""
+        snapshot, keep = self._resolve("fast")
+        if snapshot.network_eligible or snapshot.pinned_route is None:
+            raise IntakeError("Fast dictation requires a pinned local setup")
+        return snapshot, keep
+
     def auto_preload(self, snapshot):
         from .surface import route_selector
 

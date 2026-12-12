@@ -195,14 +195,14 @@ static bool write_all(int fd, const char *buf, size_t len) {
 
 int main(int argc, char **argv) {
     if (argc != 2) {
-        fprintf(stderr, "usage: depose-dictation-edge start|stop|status|paste|dictionary|collect\n");
+        fprintf(stderr, "usage: depose-dictation-edge start|start-fast|stop|status|paste|dictionary|collect\n");
         return 2;
     }
     const char *action = argv[1];
-    bool needs_tick = strcmp(action, "start") == 0 || strcmp(action, "stop") == 0;
+    bool needs_tick = strcmp(action, "start") == 0 || strcmp(action, "start-fast") == 0 || strcmp(action, "stop") == 0;
     if (!needs_tick && strcmp(action, "status") != 0 && strcmp(action, "paste") != 0 &&
         strcmp(action, "dictionary") != 0 && strcmp(action, "collect") != 0) {
-        fprintf(stderr, "usage: depose-dictation-edge start|stop|status|paste|dictionary|collect\n");
+        fprintf(stderr, "usage: depose-dictation-edge start|start-fast|stop|status|paste|dictionary|collect\n");
         return 2;
     }
 

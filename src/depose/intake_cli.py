@@ -42,6 +42,8 @@ def _handle(conn, controller):
         elif (action == "route-set" and set(command) == {"action", "setup"}
               and isinstance(command["setup"], str) and controller.routes):
             result = controller.routes.set(command["setup"])
+        elif action == "model-preload-fast" and set(command) == {"action"}:
+            result = controller.preload_model(fast=True)
         elif action in ("model-status", "model-preload", "model-unload") and set(command) == {"action"}:
             handler = {"model-status": controller.model_status, "model-preload": controller.preload_model,
                        "model-unload": controller.unload_model}[action]
@@ -50,7 +52,7 @@ def _handle(conn, controller):
             raise ValueError
         elif action in ("start", "stop", "status") and len(command) == 1:
             result = getattr(controller, action)()
-        elif action in ("start", "stop") and set(command) == {"action", "edge_tick"}:
+        elif action in ("start", "start-fast", "stop") and set(command) == {"action", "edge_tick"}:
             tick = command["edge_tick"]
             if type(tick) is not int or tick < 0:
                 raise ValueError
@@ -498,7 +500,7 @@ def main(argv):
         prog="depose dictation",
         description="Capture, transcribe and recover desktop dictation",
         epilog=(
-            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|stop|paste|dictionary|collect` "
+            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|stop|paste|dictionary|collect` "
             "(installed beside `depose` by `make install-dictation`). "
             + CONFIG_HELP
         ),
@@ -507,7 +509,13 @@ def main(argv):
     for name, help_text in (("start", "Begin a microphone take"), ("stop", "Seal and transcribe the current take"),
                             ("status", "Show recorder and queue state"), ("list", "List private takes and their paths"),
                             ("daemon", "Serve the systemd-activated control socket"), ("units", "Print the user unit directory")):
-        subs.add_parser(name, help=help_text, epilog=CONFIG_HELP if name == "daemon" else None)
+        sub = subs.add_parser(name, help=help_text, epilog=CONFIG_HELP if name == "daemon" else None)
+        if name == "start":
+            sub.add_argument("--fast", action="store_true",
+                             help="Use offline Parakeet for this take only. Run depose model install fast once.")
+    latency = subs.add_parser("latency", help="Summarize recent key-to-paste timings from the user journal")
+    latency.add_argument("--limit", type=int, default=50, help="Number of recent journal events (default 50)")
+    latency.add_argument("--json", action="store_true")
     subs.add_parser("dictionary", help="Open the dictation dictionary and review edits")
     subs.add_parser("collect", help="Queue edits from freshly selected dictation for review")
     retry = subs.add_parser("retry", help="Retry a saved take in the focused window")
@@ -525,7 +533,8 @@ def main(argv):
     model = subs.add_parser("model", help="Inspect or control the desktop local model")
     model_actions = model.add_subparsers(dest="model_action", required=True)
     model_actions.add_parser("status", help="Show local model residency")
-    model_actions.add_parser("preload", help="Load the selected local model without recording")
+    preload = model_actions.add_parser("preload", help="Load a local model without recording")
+    preload.add_argument("--fast", action="store_true", help="Warm Parakeet while keeping the selected route")
     model_actions.add_parser("unload", help="Release the model after previously queued work")
     _indicator_commands(subs)
     _mic_commands(subs)
@@ -539,6 +548,10 @@ def main(argv):
             return 0
         if args.action == "mic":
             _mic_main(args)
+            return 0
+        if args.action == "latency":
+            from .intake_latency import report
+            report(args.limit, args.json)
             return 0
         if args.action == "units":
             print(Path(__file__).with_name("systemd"))
@@ -561,8 +574,10 @@ def main(argv):
                 command["setup"] = args.setup
         if args.action == "model":
             command = {"action": f"model-{args.model_action}"}
+            if args.model_action == "preload" and args.fast:
+                command = {"action": "model-preload-fast"}
         if args.action in ("start", "stop", "status", *TEACHING_ACTIONS):
-            return edge(args.action)
+            return edge("start-fast" if args.action == "start" and args.fast else args.action)
         if args.action == "retry":
             command["id"] = args.id
             command["accept_charge"] = args.accept_possible_charge

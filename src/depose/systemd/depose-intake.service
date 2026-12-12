@@ -7,6 +7,9 @@ PartOf=graphical-session.target
 Type=exec
 ExecStart=%h/.local/bin/depose dictation daemon
 UMask=0077
+CPUWeight=1000
+IOWeight=1000
+Environment=ORT_DISABLE_TELEMETRY=1
 RuntimeDirectory=depose-intake
 RuntimeDirectoryMode=0700
 Environment=TMPDIR=%t/depose-intake

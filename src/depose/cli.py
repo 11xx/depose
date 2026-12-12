@@ -102,6 +102,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(argv) -> int:
+    if list(argv) == ["dictation", "start", "--fast"]:
+        from .intake_client import edge
+        return edge("start-fast")
     if len(argv) == 2 and argv[0] == "dictation" and argv[1] in ("start", "stop", "status", "paste", "dictionary", "collect"):
         from .intake_client import edge
         return edge(argv[1])

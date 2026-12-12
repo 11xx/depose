@@ -423,6 +423,7 @@ def test_finish_waits_for_durable_custody(tmp_path, monkeypatch):
     try:
         capture.request_stop()
         assert syncing.wait(5)
+        assert capture.wait_encoded()[0] == path
         monkeypatch.setattr(audio, "_STOP_SECONDS", 0.1)
         thread.start()
         with pytest.raises(audio.CaptureError, match="still open"):

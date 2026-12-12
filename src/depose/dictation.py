@@ -20,6 +20,7 @@ from .cloud import HTTPTransport, inference_transport
 from .dictation_http import Handler
 from .dictation_metadata import MetadataWorker
 from .dictation_state import DailyExposure, Recovery, _private
+from .native_timing import measuring
 from .domain import ErrorCode, Problem, ProviderFailure
 from .local.launch import WarmWorker
 from .provider import ProviderPolicy
@@ -123,7 +124,8 @@ class DictationEngine:
                                                        "Cloud dispatch cannot be accounted for with retention none"))
                 settle = None
             else:
-                settle = self.exposure.reserve(estimate)
+                with measuring("reserve_ms"):
+                    settle = self.exposure.reserve(estimate)
             if mark_exposed is not None:
                 try:
                     mark_exposed()

@@ -77,6 +77,8 @@ class _Worker:
 
 
 class RecordingEngine:
+    # A request cannot leave the worker until the controller acknowledges reserve.
+    guards_upload = True
     # Keep the stateless relay worker (and its HTTP/2 connection pool) warm between
     # cloud takes without caching credentials or keeping local ASR models alive.
     RELAY_IDLE_SECONDS = 300.0
