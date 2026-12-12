@@ -34,6 +34,33 @@ class NetworkRefused(OSError):
     pass
 
 
+# Workers collect the same package. Distribute a single AST inventory with
+# the session configuration so that every worker sees the same ordered IDs.
+_PACKAGE_MAINS = pytest.StashKey[list[str]]()
+
+
+def _scan_package_mains():
+    import ast
+    root = Path(keys.__file__).parent
+    return [".".join(("depose", *path.relative_to(root).with_suffix("").parts))
+            for path in sorted(root.rglob("*.py"))
+            if any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in ast.parse(path.read_text()).body)]
+
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node):
+    if _PACKAGE_MAINS not in node.config.stash:
+        node.config.stash[_PACKAGE_MAINS] = _scan_package_mains()
+    node.workerinput["depose_package_mains"] = node.config.stash[_PACKAGE_MAINS]
+
+
+def package_mains(config):
+    if hasattr(config, "workerinput"):
+        return config.workerinput["depose_package_mains"]
+    return _scan_package_mains()
+
+
 @dataclass(frozen=True)
 class Isolation:
     root: Path

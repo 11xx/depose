@@ -602,15 +602,12 @@ def test_a_response_that_could_carry_the_key_is_never_retained(stores, media_too
 
 # --- every entry point ----------------------------------------------------------------------
 
-def package_mains():
-    import ast
-    root = Path(keys.__file__).parent
-    return [".".join(("depose", *path.relative_to(root).with_suffix("").parts))
-            for path in sorted(root.rglob("*.py"))
-            if any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in ast.parse(path.read_text()).body)]
+def pytest_generate_tests(metafunc):
+    if metafunc.function is test_every_main_removes_the_one_off_key_before_anything_else:
+        from support.isolation import package_mains
+        metafunc.parametrize("module", package_mains(metafunc.config))
 
 
-@pytest.mark.parametrize("module", package_mains())
 def test_every_main_removes_the_one_off_key_before_anything_else(module, monkeypatch, capsys):
     # Claim: no entry point of the package hands the one-off key to a child. Rejects a main, a worker's
     # included, that starts a child or reads its arguments with the variable still in its environment.
