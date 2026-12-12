@@ -1496,7 +1496,7 @@ def test_direct_scribe_enrich_keeps_trimmed_neighbor_when_aligned_owner_retains_
                 assert descriptor.converter.options["timing_quality"] == expected_quality
 
 
-@pytest.mark.landing_cases("partial", "lost")
+@pytest.mark.landing_cases("right-partial")
 @pytest.mark.parametrize("mode", ["owned", "partial", "lost", "right-partial", "right-dropped", "right-owned"])
 def test_unstructured_enrich_overlap_ownership_keeps_retained_and_restores_lost_owner(tmp_path, monkeypatch, mode):
     """Unstructured enrichment assigns one selected owner per overlapped portion in both directions."""
@@ -1580,9 +1580,15 @@ def test_unstructured_enrich_overlap_ownership_keeps_retained_and_restores_lost_
         assert body.count("next example") == 1
 
 
-@pytest.mark.landing_cases("True")
-@pytest.mark.parametrize("repeat", [False, True])
-def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stable_ids(tmp_path, monkeypatch, repeat):
+@pytest.mark.landing_cases("repeat-stable")
+@pytest.mark.parametrize(("repeat", "followups"), [
+    pytest.param(False, ("lost", "unproven", "retained", "partial"), id="plain"),
+    pytest.param(True, ("lost", "unproven"), id="repeat-stable"),
+    pytest.param(True, ("retained", "partial"), id="repeat-reassigned"),
+])
+def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stable_ids(
+    tmp_path, monkeypatch, repeat, followups,
+):
     """Successive enrichment after full loss reconciles the original cut and rejects unproven rewrites."""
     overlap = "telling you what it thinks"
     left = f"{overlap} 7 examples walking beside the old city gates {overlap}" if repeat else f"7 examples {overlap}"
@@ -1609,7 +1615,7 @@ def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stab
             starts = [1.0 + 0.34 * i for i in range(len(words))]
         return [{"word": w, "start": s, "end": s + 0.1, "matched": True} for w, s in zip(words, starts)]
 
-    root, src_bundle, first_bundle, _, _, first_outcome, first_primary = _run_public_enrich_scribe(
+    root, src_bundle, first_bundle, _, src_primary, first_outcome, first_primary = _run_public_enrich_scribe(
         tmp_path, monkeypatch, f"successive-{'repeat' if repeat else 'plain'}", [{"text": left}, {"text": right}],
         aligner, duration=15, chunk_seconds=8, route="openai:gpt-transcribe", credentials={"openai": True},
     )
@@ -1617,7 +1623,14 @@ def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stab
     first_header, first_rows = read_projection(first_bundle)
     first_text = projection_text(first_header, (r for r in first_rows if isinstance(r, Utterance)))
     assert first_text.count(overlap) == expected_count
-    assert first_primary["utterances"][1]["text"] == right
+    first_left, first_right = first_primary["utterances"]
+    assert first_left["timing_origin"] == "aligned"
+    assert (first_right["text"], first_right["timing_origin"]) == (right, "chunk-only")
+    assert first_right["source_unit"]["source_utterance_ids"] == [src_primary["utterances"][1]["id"]]
+    boundary, = first_header.options["chunk_text_overlap"]["boundaries"]
+    assert not boundary["merged"] and boundary["reason"] == "missing-incomplete-or-timed-output"
+    assert boundary["retained_left_units"] == 0
+    assert boundary["source_overlap"]["normalized_units"] == overlap.split()
 
     policy = ProviderPolicy(resolve(), as_of=OBSERVED_ON, credentials={"openai": True}, paths=LocalPaths())
 
@@ -1631,12 +1644,9 @@ def test_public_successive_enrichment_reconciles_original_cut_and_preserves_stab
 
     src_before, first_before = tree(src_bundle), tree(first_bundle)
     with JobStore(root / "jobs-second") as store:
-        for next_mode, expected_right in (
-            ("lost", right),
-            ("unproven", right),
-            ("retained", "next example"),
-            ("partial", "it thinks next example"),
-        ):
+        expected_rights = {"lost": right, "unproven": right, "retained": "next example", "partial": "it thinks next example"}
+        for next_mode in followups:
+            expected_right = expected_rights[next_mode]
             phase["mode"] = next_mode
             second_dir = root / f"second-{next_mode}"
             outcome = enrich(
@@ -2765,6 +2775,12 @@ def test_public_enrich_preserves_unchanged_cue_id_and_parentage_in_mixed_rows_wi
         utts = tuple(row for row in rows if isinstance(row, Utterance))
         assert [u["text"] for u in reading["utterances"]] == expected_cues
         assert projection_text(header, utts) == "An example telling you what it thinks middle. Please subscribe."
+        if mode == "partial":
+            boundary, = header.options["chunk_text_overlap"]["boundaries"]
+            assert boundary["merged"] and boundary["reason"] == "partial-timed-overlap"
+            assert boundary["owner"] == "chunk-1" and boundary["retained_left_units"] == 3
+            assert boundary["removed_right_prefix"] == "telling you what "
+            assert boundary["source_overlap"]["normalized_units"] == ["telling", "you", "what", "it", "thinks"]
         flags = [fl for fl in reading["review_flags"] if fl["reason"].startswith("marker-phrase:")]
         assert [fl["utterance_id"] for fl in flags] == [preserved_uid]
         for fmt in ("srt", "vtt"):

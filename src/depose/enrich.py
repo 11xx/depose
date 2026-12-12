@@ -344,8 +344,13 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
                          for w in r["native"].get("words", []))} if entry["status"]["processing"] == "succeeded" else set()
         raw_source = project(_native(writer, inference, prefer_alignment=True), planned.plan, segmentation.speech_map,
             job_id=writer.manifest.job_id, references=header.references, text_ownership=False)
+        # A correction may have been selected several projections ago. Only
+        # the current per-row text supplier establishes whether it still applies.
+        corrections = {f"records/{r.id}.json" for r in records if r.kind == "transcript-correction"}
+        corrected = {uid for uid, unit in prior_units.items()
+                     if (unit.get("text") or {}).get("path") in corrections}
         projection = merge_timing(original_projection, projection, aligned_windows=owned,
-            raw_source=raw_source, plan=planned.plan, language=language[0] if language else None)
+            raw_source=raw_source, plan=planned.plan, corrected_ids=corrected, language=language[0] if language else None)
         if any(f.reason.startswith("alignment-text-mapping-unavailable:") for f in projection.flags):
             problems.append(Problem.make(ErrorCode.ALIGNMENT_FAILED,
                 "Aligned units cannot reproduce attributed source text", arguments={"operation": "enrich"}))

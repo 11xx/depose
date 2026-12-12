@@ -1357,6 +1357,19 @@ def test_merge_timing_preserves_unchanged_rows_and_exact_parentage_in_partly_cha
                           timing_origin="aligned", word_joiner=" "), end(a),
         *rows[3:],
     ], text_ownership=False)
+    # A neighboring cut cannot replace a selected correction with raw words.
+    selected = replace(src, utterances=(src.utterances[0], replace(orig_mid, text="center."), orig_sub))
+    preserved = merge_timing(selected, cand, aligned_windows=(a.id,), raw_source=raw, plan=plan,
+                             corrected_ids={str(orig_mid.id)})
+    assert preserved.utterances == selected.utterances
+    assert preserved.header.options["source_units"] == selected.header.options["source_units"]
+
+    from depose.project import _slice_window_utterances
+    blank = replace(orig_mid, text=" ")
+    assert _slice_window_utterances([blank, orig_sub], prefix_cut=2, suffix_cut=None,
+                                    verbatim=False) == (orig_sub,)
+    assert _slice_window_utterances([blank, orig_sub], prefix_cut=None, suffix_cut=None,
+                                    verbatim=False) == (blank, orig_sub)
     merged = merge_timing(src, cand, aligned_windows=(a.id,), raw_source=raw, plan=plan)
     assert [u.text for u in merged.utterances] == ["An example telling you what", "it thinks middle.", r1_text]
     enr_mid, enr_sub = merged.utterances[1], merged.utterances[2]

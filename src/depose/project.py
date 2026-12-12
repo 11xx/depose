@@ -472,7 +472,11 @@ def _slice_window_utterances(utterances, *, prefix_cut, suffix_cut, verbatim):
         u_end = u_start + len(utterance.text)
         pos = u_end + (sep_len if index + 1 < len(utterances) else 0)
         if not utterance.text.strip():
-            result.append(utterance)
+            # A prefix consumes leading separators too. A zero-width
+            # trailing observation still owns its empty-output review.
+            if (u_end > start or u_start >= start) and (
+                    end is None or u_start < end or not utterance.text):
+                result.append(utterance)
             continue
         clip_start = max(start, u_start) - u_start
         clip_end = (u_end if end is None else min(end, u_end)) - u_start
@@ -508,55 +512,50 @@ def _slice_prefix_owned(utterances, *, prefix_cut, verbatim):
     return tuple(owned)
 
 
-def _prior_window_cuts(window, raw_utts, *, plan, prior_by_pair, verbatim, language):
+def _prior_window_cuts(raw_utts, *, left_prior, right_prior, verbatim, language):
     raw_text = ("" if verbatim else " ").join(u.text for u in raw_utts)
-    prev_id, next_id = _window_neighbors(window, plan)
     prior_prefix = 0
-    if prev_id is not None:
-        left_prior = prior_by_pair.get((prev_id, window))
-        if isinstance(left_prior, dict) and left_prior.get("merged") and left_prior.get("owner") == prev_id:
-            chars = left_prior.get("right_prefix_characters")
-            removed = left_prior.get("removed_right_prefix")
-            if type(chars) is int and 0 <= chars <= len(raw_text):
-                prior_prefix = chars
-            elif isinstance(removed, str) and raw_text.startswith(removed):
-                prior_prefix = len(removed)
-            else:
-                phrase = left_prior.get("normalized_units")
-                leading = left_prior.get("right_leading_units", 0)
-                boundary_language = left_prior.get("language") if "language" in left_prior else language
-                if isinstance(phrase, list) and phrase and type(leading) is int and leading >= 0:
-                    head = overlap_tokens(raw_text, boundary_language)
-                    if (len(head) >= leading + len(phrase)
-                            and [t[0] for t in head[leading:leading + len(phrase)]] == phrase):
-                        prior_prefix = head[leading + len(phrase)][1] if len(head) > leading + len(phrase) else len(raw_text)
-                    else:
-                        return None
+    if isinstance(left_prior, dict) and left_prior.get("merged") and left_prior.get("owner") == left_prior["left"]:
+        chars = left_prior.get("right_prefix_characters")
+        removed = left_prior.get("removed_right_prefix")
+        if type(chars) is int and 0 <= chars <= len(raw_text):
+            prior_prefix = chars
+        elif isinstance(removed, str) and raw_text.startswith(removed):
+            prior_prefix = len(removed)
+        else:
+            phrase = left_prior.get("normalized_units")
+            leading = left_prior.get("right_leading_units", 0)
+            boundary_language = left_prior.get("language") if "language" in left_prior else language
+            if isinstance(phrase, list) and phrase and type(leading) is int and leading >= 0:
+                head = overlap_tokens(raw_text, boundary_language)
+                if (len(head) >= leading + len(phrase)
+                        and [t[0] for t in head[leading:leading + len(phrase)]] == phrase):
+                    prior_prefix = head[leading + len(phrase)][1] if len(head) > leading + len(phrase) else len(raw_text)
                 else:
                     return None
+            else:
+                return None
     prior_suffix = None
-    if next_id is not None:
-        right_prior = prior_by_pair.get((window, next_id))
-        if isinstance(right_prior, dict) and right_prior.get("merged") and right_prior.get("owner") == next_id:
-            chars = right_prior.get("left_suffix_characters")
-            removed = right_prior.get("removed_left_suffix")
-            if type(chars) is int and 0 <= chars <= len(raw_text):
-                prior_suffix = len(raw_text) - chars
-            elif isinstance(removed, str) and raw_text.endswith(removed):
-                prior_suffix = len(raw_text) - len(removed)
-            else:
-                phrase = right_prior.get("normalized_units")
-                trailing = right_prior.get("left_trailing_units", 0)
-                boundary_language = right_prior.get("language") if "language" in right_prior else language
-                if isinstance(phrase, list) and phrase and type(trailing) is int and trailing >= 0:
-                    tail = overlap_tokens(raw_text, boundary_language)
-                    span = _tail_matches_phrase([t[0] for t in tail], phrase, trailing)
-                    if span is not None:
-                        prior_suffix = tail[span[0]][1]
-                    else:
-                        return None
+    if isinstance(right_prior, dict) and right_prior.get("merged") and right_prior.get("owner") == right_prior["right"]:
+        chars = right_prior.get("left_suffix_characters")
+        removed = right_prior.get("removed_left_suffix")
+        if type(chars) is int and 0 <= chars <= len(raw_text):
+            prior_suffix = len(raw_text) - chars
+        elif isinstance(removed, str) and raw_text.endswith(removed):
+            prior_suffix = len(raw_text) - len(removed)
+        else:
+            phrase = right_prior.get("normalized_units")
+            trailing = right_prior.get("left_trailing_units", 0)
+            boundary_language = right_prior.get("language") if "language" in right_prior else language
+            if isinstance(phrase, list) and phrase and type(trailing) is int and trailing >= 0:
+                tail = overlap_tokens(raw_text, boundary_language)
+                span = _tail_matches_phrase([t[0] for t in tail], phrase, trailing)
+                if span is not None:
+                    prior_suffix = tail[span[0]][1]
                 else:
                     return None
+            else:
+                return None
     return prior_prefix, prior_suffix
 
 
@@ -615,33 +614,20 @@ def _slice_compatible(originals, raw_utts, raw_indices, *, allow_prefix_trim=Tru
     return True
 
 
-def _window_neighbors(window, plan):
-    if plan is None:
-        return None, None
-    ids = [chunk.id for chunk in plan.chunks]
-    if window not in ids:
-        return None, None
-    idx = ids.index(window)
-    return (ids[idx - 1] if idx > 0 else None), (ids[idx + 1] if idx + 1 < len(ids) else None)
-
-
-def _match_source_rows(window, originals, raw_utts, raw_index_by_id, *,
+def _match_source_rows(originals, raw_utts, raw_index_by_id, *,
                        original_units, raw_units, source_pos, raw_pos,
-                       plan, prior_by_pair, language):
+                       left_prior, right_prior, language):
     if not raw_utts or len(raw_index_by_id) != len(raw_utts):
         return None
     if not originals:
         return {}
-    prev_id, next_id = _window_neighbors(window, plan)
-    left_prior = prior_by_pair.get((prev_id, window)) if prev_id is not None else None
-    right_prior = prior_by_pair.get((window, next_id)) if next_id is not None else None
     allow_prefix_trim = (
         left_prior is None or not isinstance(left_prior, dict)
-        or (bool(left_prior.get("merged")) and left_prior.get("owner") == prev_id)
+        or (bool(left_prior.get("merged")) and left_prior.get("owner") == left_prior["left"])
     )
     allow_suffix_trim = (
         right_prior is None or not isinstance(right_prior, dict)
-        or (bool(right_prior.get("merged")) and right_prior.get("owner") == next_id)
+        or (bool(right_prior.get("merged")) and right_prior.get("owner") == right_prior["right"])
     )
     if all(orig.id in raw_index_by_id for orig in originals):
         indices = [raw_index_by_id[orig.id] for orig in originals]
@@ -654,7 +640,7 @@ def _match_source_rows(window, originals, raw_utts, raw_index_by_id, *,
         original_units.get(str(u.id), {}).get("verbatim_fragments") for u in originals
     )
     cuts = _prior_window_cuts(
-        window, raw_utts, plan=plan, prior_by_pair=prior_by_pair,
+        raw_utts, left_prior=left_prior, right_prior=right_prior,
         verbatim=verbatim, language=language,
     )
     if cuts is not None:
@@ -947,7 +933,30 @@ def _reconcile_overlap_boundaries(plan, *, prior_boundaries, windows, chunk_only
     return prefix_cuts, suffix_cuts, reconciled, origins, unsafe_windows, preserved_chunk_only, preserved_boundaries
 
 
-def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(),
+def _corrected_windows(options, corrected_ids):
+    """Keep selected text and its connected cuts when raw offsets cannot be reapplied."""
+    units = options.get("source_units", {})
+    protected = {units[uid]["window"] for uid in corrected_ids if uid in units}
+    if not protected:
+        return protected
+    neighbors = {}
+    for edge in (options.get("chunk_text_overlap") or {}).get("boundaries") or ():
+        if not isinstance(edge, dict) or not edge.get("merged"):
+            continue
+        left, right = edge.get("left"), edge.get("right")
+        if isinstance(left, str) and isinstance(right, str):
+            neighbors.setdefault(left, []).append(right)
+            neighbors.setdefault(right, []).append(left)
+    pending = list(protected)
+    while pending:
+        for adjacent in neighbors.get(pending.pop(), ()):
+            if adjacent not in protected:
+                protected.add(adjacent)
+                pending.append(adjacent)
+    return protected
+
+
+def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(), corrected_ids=(),
                  raw_source: Projection | None = None, plan: ChunkPlan | None = None,
                  language: str | None = None) -> Projection:
     original_units = source.header.options.get("source_units", {})
@@ -955,6 +964,8 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     raw_units = dict(raw_source.header.options.get("source_units", {})) if raw_source else {}
     windows = set(aligned_windows) | {candidate_units[str(u.id)]["window"] for u in candidate.utterances
                if u.timing_origin is TimingOrigin.ALIGNED and str(u.id) in candidate_units}
+    protected = _corrected_windows(source.header.options, corrected_ids)
+    windows -= protected
     structured = set(candidate.structured_windows)
     source_pos = dict(source.segment_positions)
     raw_pos = dict(raw_source.segment_positions) if raw_source else {}
@@ -1101,6 +1112,11 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
             if not windows:
                 return replace(source, flags=_dedupe_flags((*source.flags, *flags)),
                                header=replace(candidate.header, options=source.header.options))
+    # Keep the exact source row IDs and layer references. A new cut would
+    # require attributing text from two different suppliers to one row.
+    preserved_chunk_only.update(protected)
+    preserved_boundaries.update({pair: edge for pair, edge in prior_by_pair.items()
+                                 if edge.get("merged") and protected.intersection(pair)})
     restored_windows = (source_chunk_only - windows - preserved_chunk_only) if raw_source is not None else set()
     restored_list = []
     if raw_source is not None:
@@ -1192,6 +1208,12 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     b0_windows = {w for pair in boundary_origins for w in pair}
     preserved_ids = set()
     if restored_windows:
+        left_boundary, right_boundary = {}, {}
+        if plan is not None and prior_by_pair:
+            for left, right in zip(plan.chunks, plan.chunks[1:]):
+                boundary = prior_by_pair.get((left.id, right.id))
+                if boundary is not None:
+                    left_boundary[right.id] = right_boundary[left.id] = boundary
         by_final_window = {}
         for item in utterances:
             by_final_window.setdefault(units[str(item.id)]["window"], []).append(item)
@@ -1203,10 +1225,10 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
             raw_index_by_id = {u.id: idx for idx, u in enumerate(raw_utts)}
             orig_by_raw_index = (
                 _match_source_rows(
-                    window, originals, raw_utts, raw_index_by_id,
+                    originals, raw_utts, raw_index_by_id,
                     original_units=original_units, raw_units=raw_units,
                     source_pos=source_pos, raw_pos=raw_pos,
-                    plan=plan, prior_by_pair=prior_by_pair, language=language,
+                    left_prior=left_boundary.get(window), right_prior=right_boundary.get(window), language=language,
                 )
                 if all(rep.id in raw_index_by_id for rep in replacements)
                 else None

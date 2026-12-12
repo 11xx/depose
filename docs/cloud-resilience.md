@@ -604,6 +604,12 @@ recovered utterances cite only the preceding rows that contributed to them in
 removed row), falling back to window-level ancestry only when row-level
 correspondence cannot be established.
 
+When a selected text supplier is a literal correction, enrichment keeps that
+window and its connected, recorded overlap cuts intact. Native offsets cannot
+locate spelling edits or attribute a mixed row to a single supplier. Independent
+windows can still receive timing. Blank rows wholly inside a removed span stay
+outside the reading and subtitle exports.
+
 Historical projections without ownership metadata replay without text cuts
 during evidence viewing and export; when a later enrichment accepts alignment
 on another window, remaining chunk-only pairs are cut normally and record fresh
