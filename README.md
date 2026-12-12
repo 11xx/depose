@@ -164,11 +164,40 @@ and full result. Keep it private because it includes the transcript.
 
 ```sh
 depose batch first.wav second.flac
+depose batch --hold /path/to/archive youtube/videos/VIDEO_ID local/recordings/MEETING_ID
 depose batch --files-from recordings.txt --json > results.jsonl
 depose batch --retention receipt --json clips/ > notes.jsonl
 depose model update fast --dry-run
 depose model update fast
 ```
+
+With `--hold ROOT` the arguments and list entries are subject identities.
+Depose pins the archive ID, resolves and verifies each subject independently,
+and keeps its transcript outside the archive. To add a transcript to custody,
+run `depose evidence custody deposit-transcripts BUNDLE --hold ROOT` explicitly.
+
+### Sending a queue from another program
+
+Start `depose batch --requests` once. Write one UTF-8 JSON object per line
+(up to 4 MiB including the newline), starting at ID 1 and increasing by one.
+Read the matching line from stdout after every write. For example,
+
+```json
+{"schema":"depose-batch-request/1","id":1,"request":{"source":{"location":"clip.wav"}}}
+```
+
+Each `request` uses the [request fields](docs/request.md) with the offline
+`fast` setup, evidence retention, one reading and its own source. A held
+source takes `source.hold` with `root`, `subject` and optionally `archive_id`.
+An explicit `output.bundle_dir` lets the caller manage a separate destination
+and retries for each item. Keep diagnostics on stderr separate from stdout.
+
+Each `depose-batch-result/1` reply has the matching `id`, the individual
+`exit_code` and the complete `ai-transcribe-result/1` in `result`. Inspect
+each reply even when the process exits successfully. Closing stdin releases
+the worker and returns 0 after a complete exchange. Invalid framing stops
+the queue with exit 2. Cancellation stops it with exit 130. Treat a missing
+acknowledgement as an uncertain outcome and check the job before retrying.
 
 Use `depose model install large-v3` for Whisper Large V3, or add
 `--profile cpu` for a CPU installation. The [local model guide](docs/local-runtime.md)
@@ -353,7 +382,7 @@ Use `depose --help` to discover the command tree.
 |---|---|
 | `run`, `plan` | Execute a request or inspect its plan without dispatch |
 | `evidence verify/read/view/export/correct/enrich/reconcile/custody` | Read and publish verified evidence and contributions |
-| `batch` | Transcribe local files and directories with the fast setup |
+| `batch` | Transcribe files, directories or held subjects with the fast setup |
 | `model local/install/update` | Inspect, install and update pinned local models and runtimes |
 | `model list/show/compare/refresh` | Inspect route eligibility, capabilities and prices |
 | `setup list/show/policy`, `key list/set/use`, `dictionary list/add/amend/share/remove/check` | Inspect and manage request defaults, policies and local inputs |
