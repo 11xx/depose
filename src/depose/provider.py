@@ -25,6 +25,7 @@ from .cloud_turns import OPTIONS as TEXT_OPTIONS
 from .feature_requests import requested as requested_features, required as required_features, supports_request
 from .request import Request
 from .local.assets import LocalError, LocalPaths
+from .local.families import profiles as engine_profiles
 from .local.models import model_status, resolve_model, verify_model
 from .local.runtime import load_lock, runtime_status, verify_runtime
 from .native_timing import timed
@@ -471,6 +472,8 @@ def _local_routes(query, policy, snapshot, snapshot_digest, *, target=None):
     profiles = target.profiles() if target else ("cuda", "cpu")
     for candidate, selected in selectors:
         for profile in profiles:
+            if profile not in engine_profiles(candidate.engine):
+                continue
             stages = []
             for engine, name, model_digest in selected:
                 model = models.get(model_digest, {})
@@ -498,7 +501,8 @@ def _local_routes(query, policy, snapshot, snapshot_digest, *, target=None):
                               or policy.timing == "word" and adapter.composed))
             normalized = tuple(code.lower().split("-", 1)[0] for code in languages)
             explicit = not adapter.native_language
-            language_ok = not explicit or not normalized or all(code in candidate.languages for code in normalized)
+            language_ok = (not explicit or not normalized or adapter.automatic_hint and languages == ("auto",)
+                           or all(code in candidate.languages for code in normalized))
             undeclared = any(code not in ("auto", *(candidate.languages or ())) for code in languages)
             unsupported = _unsupported_features(candidate, policy)
             checks = (
@@ -516,7 +520,7 @@ def _local_routes(query, policy, snapshot, snapshot_digest, *, target=None):
                                            candidate.model, profile, first["model_digest"], first["model_repo"],
                                            first["model_revision"], first["runtime_digest"], candidate.segment_timing,
                                            candidate.word_timing, candidate.languages, "unqualified", evidence, cost, checks,
-                                           stages=tuple(stages) if explicit else (),
+                                           stages=tuple(stages) if adapter.composed else (),
                                            features={k: v.to_dict() for k, v in candidate.features.items()},
                                            unsupported_features=unsupported or None))
     return routes

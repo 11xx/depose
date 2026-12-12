@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .assets import MODEL_MANIFEST, MODEL_SCHEMA, LocalError, LocalPaths, _inventory_stamp, contained, digest, file_digest, read_json, safe_relative, stat_fact, verify_inventory, write_json
-from .families import MODEL_PINS
+from .families import FAST_ENGINE, MODEL_PINS
 from .licensing import declaration, verify_declaration
 from .models import HubFetcher, _provenance, _required, _set_name, _sync_directory, _sync_model
 
@@ -91,7 +91,7 @@ def _remote_identity(path: Path, remote) -> None:
 def verify_snapshot(manifest: dict, hub: Path, expected_digest: str, *, use_cache: bool = False,
                     verification_dir: Path | None = None) -> tuple[Path, dict]:
     if (manifest["schema"] != MODEL_SCHEMA or manifest["storage"] != {"kind": "borrowed-hf-snapshot"}
-            or manifest["engine"] not in MODEL_PINS or digest(manifest) != expected_digest
+            or manifest["engine"] == FAST_ENGINE or manifest["engine"] not in MODEL_PINS or digest(manifest) != expected_digest
             or (manifest["repo"], manifest["revision"]) != MODEL_PINS[manifest["engine"]]):
         raise ValueError("borrowed snapshot manifest identity mismatch")
     root = snapshot_path(hub, manifest["repo"], manifest["revision"])
@@ -132,7 +132,7 @@ def borrow_snapshot(repo: str, revision: str, *, engine: str, paths: LocalPaths 
                     name: str | None = None, fetcher=None) -> dict:
     paths = paths or LocalPaths()
     try:
-        if MODEL_PINS.get(engine) != (repo, revision):
+        if engine == FAST_ENGINE or MODEL_PINS.get(engine) != (repo, revision):
             raise ValueError("borrowed family requires its immutable catalog revision")
         root = snapshot_path(paths.hub, repo, revision)
         files = snapshot_inventory(root, paths.hub)

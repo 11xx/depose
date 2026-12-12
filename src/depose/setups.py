@@ -5,6 +5,7 @@ from collections.abc import Mapping
 
 from . import settings as settings_file
 from .domain import Sha256, json_bytes
+from .local.families import FAST_ROUTE
 from .request import DICTIONARY_TERMS, EVIDENCE_OPTIONS, REGION_ENGINES, RETENTION, Request, TABLE, refusal
 
 POLICY_SCHEMA = "depose-policy/1"
@@ -13,6 +14,10 @@ POLICY_SCHEMA = "depose-policy/1"
 # the built-in setup of the same name, and may define a setup of its own.
 BUILT_IN: dict[str, dict] = {
     "cli": {"routing.setup_order": "evidence"},
+    "fast": {"routing.model": FAST_ROUTE, "routing.backend": "local", "routing.prefer": "local",
+             "routing.offline": True, "routing.cloud": False, "routing.fallback": False,
+             "routing.for": None, "routing.also": (), "routing.profile": "cuda", "routing.compute_type": "float16",
+             RETENTION: "receipt", "audio.chunk_seconds": 28, "regions.mode": "off", "regions.requires_regions": False},
     "evidence": {"routing.setup_order": "evidence"},
     "notes": {"routing.setup_order": "protected", RETENTION: "receipt", "routing.zdr": True, "regions.mode": "observe"},
     "dictation": {"routing.setup_order": "protected", RETENTION: "receipt", "routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False,
@@ -20,6 +25,7 @@ BUILT_IN: dict[str, dict] = {
 }
 SUMMARIES = {
     "cli": "What the bare command uses.",
+    "fast": "Quick offline transcription with Parakeet v3 on CUDA, with a usage receipt.",
     "evidence": "A bundle for a program that reads evidence.",
     "notes": "The user's own speech, kept as notes.",
     "dictation": "The user's own speech, typed where the cursor is.",
@@ -42,6 +48,11 @@ def resolve(*, setup: str | None = None, call: Mapping | None = None, settings=N
                                    "`depose setup list` names them")
         layers += [BUILT_IN.get(setup, {}), settings.setups.get(setup, {})]
     layers.append(call or {})
+    if setup == "fast":
+        effective = {key: value for layer in layers for key, value in layer.items()}
+        for key in ("routing.model", "routing.backend", "routing.offline", "routing.cloud", "routing.fallback"):
+            if effective[key] != BUILT_IN["fast"][key]:
+                raise refusal(key, "The fast setup requires its pinned offline local route")
     if any("routing.preset" in layer for layer in layers) or next(
             (layer["routing.sort"] for layer in reversed(layers) if "routing.sort" in layer), None) == "speed":
         layers.append({"routing.setup_order": None})

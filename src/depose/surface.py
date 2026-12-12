@@ -116,6 +116,8 @@ def admit(request: Request) -> Request:
                 raise ValueError("routing.profile and routing.compute_type need routing.model to name a local model")
             if profile not in COMPUTE_TYPES:
                 raise ValueError("routing.compute_type needs routing.profile")
+            if not compute_types(engine, profile):
+                raise ValueError(f"{engine} does not support the {profile} profile")
             if request["routing.compute_type"] is not None and request["routing.compute_type"] not in compute_types(engine, profile):
                 raise ValueError("routing.compute_type is unsupported for the selected profile")
         policy = ProviderPolicy(request)
@@ -708,9 +710,20 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             yield from record_layer_decision(decision)
         early_pass = None
         explicit_engine, _, _ = named_route(request)
-        local_only = request["routing.backend"] == "local" or explicit_engine in {
-            row.engine for row in catalog.LOCAL_CANDIDATES}
-        local_only |= request["routing.offline"] or not policy.allow_cloud
+        local = local_adapter(explicit_engine) if explicit_engine in {
+            row.engine for row in catalog.LOCAL_CANDIDATES} else None
+        local_only = (request["routing.backend"] == "local" or local is not None
+                      or request["routing.offline"] or not policy.allow_cloud)
+        direct = bool(local and local.direct_pcm and not retain_audio and not decision
+                      and not request["routing.also"] and not request["readings"])
+        early_selection = None
+        if direct:
+            # Reject unavailable models before decoding a potentially long source.
+            early_selection = next(pass_selections(policy, duration))
+            selection, pass_policy, observed = early_selection
+            early_pass = resolve_pass(pass_policy, duration, route=selection, observed=observed)
+            if early_pass[0].problems:
+                raise ProviderFailure(early_pass[0].problems[0])
         if raw.eligible(request, policy, acquired.facts) and (decision or not local_only):
             if decision:
                 formats = {c.route: raw.source_format(acquired.facts, c.selected, c.policy.catalog_view)
@@ -728,7 +741,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         if original_formats:
             prepared, segmentation, planned = yield from raw.plan_original(acquired)
         else:
-            prepared = yield from prepare_audio(acquired, work_directory=work, runner=runner,
+            prepared = yield from prepare_audio(acquired, work_directory=work, runner=runner, direct_pcm=direct,
                                  retain_pcm=request["evidence.reference_pcm"], retain_audio=retain_audio)
             segmentation = yield from segment_audio_stage(prepared, segmenter=FixedSegmenter(request["audio.chunk_seconds"]))
             planned = yield from plan_chunks_stage(prepared, segmentation, limits=local_adapter(DEFAULT_ENGINE).limits())
@@ -739,9 +752,12 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 duration = prepared.duration
                 decision = requested_plan(policy, duration, acquired.facts)
             layer_plan_ref = yield from record_layer_decision(decision, planned.record)
-        selections = ((c.route, c.policy, c.plan, None) for c in decision.passes) if decision else (
-            (selection, pass_policy, None, observed)
-            for selection, pass_policy, observed in pass_selections(policy, duration))
+        if decision:
+            selections = ((c.route, c.policy, c.plan, None) for c in decision.passes)
+        else:
+            candidates = (early_selection,) if early_selection else pass_selections(policy, duration)
+            selections = ((selection, pass_policy, None, observed)
+                          for selection, pass_policy, observed in candidates)
         passes = []
         region_results, region_maps, region_plans = {}, {}, {}
 
@@ -870,6 +886,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                     engine = adapter.engine_runner(_infer_stage, worker)
                 else:
                     engine = cloud_engine(route.backend, transport)
+                if adapter and adapter.limit and not adapter.composed:
+                    execution_plan = yield from bound_plan_stage(prepared, execution_plan, max_input_seconds=adapter.limit)
                 if execution_plan.plan.chunks and adapter and adapter.automatic_language_probe and not languages:
                     execution_plan = yield from bound_plan_stage(prepared, execution_plan, max_input_seconds=adapter.limit)
                     progress("identify-language")
@@ -1431,7 +1449,7 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
         {"requested_device": route.profile, "requested_compute_type": compute_type},
         Status(Processing.UNAVAILABLE if failure else worker_status,
                ResultKind.PARTIAL if partial_windows(rows) else ResultKind.NONE), tuple(refs),
-        {"engine": route.engine, "engine_version": loaded.get("versions", {}).get(DEFAULT_ENGINE),
+        {"engine": route.engine, "engine_version": loaded.get("versions", {}).get(route.engine),
          "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,
          "model_acquisition": model_acquisition,
          "model_storage_kind": storage_kind, "model_verification": model_verification,

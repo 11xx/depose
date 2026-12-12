@@ -678,7 +678,7 @@ sys.exit(worker.main(["--request", "example", "--output", "example", "--model", 
 """
 
 
-@pytest.mark.parametrize("module", ["depose.local.worker", "depose.local.transformer_worker"])
+@pytest.mark.parametrize("module", ["depose.local.worker", "depose.local.transformer_worker", "depose.local.fast_worker"])
 def test_a_worker_started_directly_gives_its_children_no_key(module, tmp_path):
     # Claim: a worker run as its own process, without the launcher, starts no child that has the key.
     # Rejects a child started before the removal, and an environment captured when the worker was imported.

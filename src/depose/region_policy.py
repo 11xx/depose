@@ -46,9 +46,13 @@ def route_region_policy(request, engine, *, paths=None) -> dict:
     Mode `auto` observes when the region provider is registered or regions are required, and
     classifies nothing otherwise.
     """
+    from .adapters.local import LOCAL
     from .local.assets import LocalPaths
 
-    values = request.region_policy(engine if engine in FAMILIES else "cloud")
+    if engine in LOCAL and engine not in FAMILIES:
+        values = {key: request[f"regions.{key}"] for key in RegionPolicy.__dataclass_fields__}
+    else:
+        values = request.region_policy(engine if engine in FAMILIES else "cloud")
     if values["mode"] == "auto":
         mode = "observe"
         if not values["requires_regions"]:

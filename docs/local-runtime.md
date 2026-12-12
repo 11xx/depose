@@ -5,6 +5,74 @@ and owned model files or manifests for borrowed snapshots. Asset management is e
 consume verified assets. Status, verification and preflight require no network
 and do not import an engine or load a model.
 
+## Install and update
+
+```sh
+depose model local
+depose model local --profile cpu
+depose model install fast --dry-run
+depose model install fast
+depose model install large-v3 --profile cpu
+depose model update fast
+```
+
+`model local` lists the packaged releases and checks the installed model and
+runtime separately. Sizes cover the whole model repository. Add `--json`
+for revision and digest details. Ready means verified files for this profile.
+Actual CUDA execution also needs a compatible driver and sufficient free VRAM.
+The CUDA profile is the default. CPU availability depends on the engine.
+
+Install verifies the named release, repairs missing or damaged files and
+reuses matching assets. Public downloads check free space and report byte
+progress on a terminal. Run the same command after an interruption. Partial
+weight files are keyed by SHA-256 under the model cache in `.downloads`.
+The server can resume a range or send a complete replacement. A checksum
+failure discards the partial file. The next attempt starts it from scratch.
+
+After upgrading Depose, use `model update NAME` to apply the packaged
+revision and runtime lock. Preview with `--dry-run`. If a name already points
+at a different verified model, only update can reassign it through these
+commands. Previous files remain addressable by digest. `model refresh`
+updates cloud prices independently. Neither transcription nor a readiness
+check fetches anything.
+
+## Parakeet on CUDA
+
+`fast` selects `local:scriptrs:cuda:parakeet-v3`. The
+[scriptrs runtime](https://github.com/avencera/scriptrs) loads the
+[CUDA export](https://huggingface.co/avencera/parakeet-tdt-0.6b-v3-cuda)
+of [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
+from verified local files. NVIDIA's weights are exported to safetensors
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The worker uses FP16. It accepts one language hint or lets the model choose.
+The available codes are `bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro ru sk sl es sv uk`.
+An input hint is not a language observation. Token confidence is uncalibrated
+and remains with the native tokens. Spaces group token spans into words for
+timing and overlap ownership. The raw stream also retains native chunks.
+
+Single calls use `depose --setup fast FILE`. The default setup for other
+calls and the cloud preset named `fast` are independent. Batch execution
+loads a single worker on demand and releases it at exit. Each request feeds
+up to eight windows at once, each at most 30 seconds including padding.
+A 28 second core leaves one second of context on each side. Long recordings
+use a prepared WAV on disk. Worker PCM memory scales with the batch size.
+The complete source's output and evidence metadata still need working memory.
+
+A single fast reading decodes directly from the acquired source unless
+prepared audio must be retained. The `native-source` preparation record
+binds the reference clock and PCM digest to those bytes. Keep the source
+available for later verification or use `--keep-source` with evidence.
+An explicit prepared audio request keeps the Opus preparation contract.
+
+Directory traversal uses recognized media extensions in sorted order.
+Explicit file arguments may have any extension. Batch jobs reuse Depose's
+per-source checkpoint when the input and request match. A failed file is
+reported and the batch exits nonzero. A shared runtime or GPU refusal stops
+the queue. A cancelled file stops the run with exit 130. Resume works at file
+granularity. Receipt and no-retention calls return text without a checkpoint.
+
+## Asset verification
+
 `depose.provider.provider_list` uses those observations for local route
 eligibility. CPU and CUDA runtime identities and model manifest digests are
 reported separately from hardware readiness. Catalog names `large-v3` and
@@ -25,7 +93,7 @@ resolved blob path and its device, inode, mode, size, modification and change
 times. Snapshot symlink stat facts alone cannot detect edits to shared blobs.
 Missing, unreadable or corrupt records require a full SHA-256 pass. Records
 are checksummed and published atomically under a per-asset writer lock.
-`local status --verify` and `models verify` discard the matching records and
+`local runtime status --verify` and `local model verify` discard the matching records and
 rehash full inventories; a failed full hash leaves no reusable record.
 Workers verify their models before engine import using the same records and
 rehash whenever stat facts differ. Verification observations identify
@@ -48,7 +116,7 @@ depose local model verify example-model
 depose local model verify
 ```
 
-`local install` explicitly downloads Python and wheels, using `uv` to install
+`local runtime install` explicitly downloads Python and wheels, using `uv` to install
 only binary distributions with required hashes. Locks target Linux x86_64,
 CPython 3.12.15, faster-whisper 1.2.1 and CTranslate2 4.8.2. The CUDA profile
 includes pinned CUDA 12 runtime, cuBLAS and cuDNN 9 wheels; the host supplies
@@ -58,16 +126,16 @@ A repeated installation reuses a verified matching worker or rebuilds an
 incomplete, corrupt or different worker installation. A failed rebuild retains
 the previous directory. Installation refuses while a worker holds the runtime.
 
-`local install` prints a short JSON summary containing `engine`, `profile`,
-`lock_digest`, `path` and `verified`. `local install ... --json` prints the full
+`local runtime install` prints a short JSON summary containing `engine`, `profile`,
+`lock_digest`, `path` and `verified`. `local runtime install ... --json` prints the full
 installed identity retained in `runtime.json`, including its file inventory.
-`local status` includes each runtime's `lock_digest` and `selected_by` list of
+`local runtime status` includes each runtime's `lock_digest` and `selected_by` list of
 profiles whose packaged locks select that directory. Selection is independent
 of verification; an invalid selected runtime remains selected. Superseded
 runtimes have an empty `selected_by` list.
 
-`local prune` prints a JSON dry run listing runtime directories selected by
-neither packaged CPU nor CUDA lock. `local prune --yes` removes those directories;
+`local runtime prune` prints a JSON dry run listing runtime directories selected by
+neither packaged CPU nor CUDA lock. `local runtime prune --yes` removes those directories;
 its result sets `dry_run` to false and marks each removed runtime with
 `removed: true`. Selected directories are retained even if verification fails.
 Invalid packaged locks prevent pruning. Both modes refuse if any candidate is
@@ -115,7 +183,7 @@ Workers disable bytecode writes. Extra files, missing files, changed
 hashes and symlinks escaping the runtime fail verification.
 The recorded worker digest must match the packaged worker source. A mismatch
 refuses status verification, provider eligibility and launch with
-`engine-not-installed`; `local install` rebuilds the runtime at the selected
+`engine-not-installed`; `local runtime install` rebuilds the runtime at the selected
 lock identity without requiring manual deletion.
 
 ## Pinned executable providers
@@ -145,7 +213,7 @@ model download or GPU admission for the CPU region pass.
 
 ## Models
 
-`models fetch` is the model subsystem's only network operation. It downloads
+The advanced `depose local model fetch` command downloads
 the whole repository at an explicit 40-hex commit, checking repository identity,
 remote sizes, LFS SHA-256 or Git blob identities, and the complete local file
 inventory before publication. A failed or partial download publishes no model
@@ -160,7 +228,7 @@ destination is reused. An invalid destination is preserved under a unique
 bytes at the selected digest. Quarantine entries are excluded from the inventory
 listing and require deliberate operator cleanup.
 
-`models import DIR` requires `DIR/model-manifest.json`. A supplier can create
+`local model import DIR` requires `DIR/model-manifest.json`. A supplier can create
 it offline with `depose.local.models.build_manifest(directory, repo=...,
 revision=...)` and `depose.local.assets.write_json`. This observes the
 files and records supplier-asserted repository provenance; it does not verify
@@ -193,11 +261,10 @@ and digest; transcription preflight accepts only the retained digest.
 without downloading, importing faster-whisper, or probing a GPU. Typed
 `LocalError` instances expose `code`, `detail` and `recovery` (`engine-not-installed`
 or `model-not-verified`, naming the appropriate installation or model command).
-`local status` reports verified and invalid installations; `models verify`
+`local runtime status` reports verified and invalid installations; `local model verify`
 returns nonzero if any selected manifest fails.
 
-XDG defaults are `~/.local/share`, `~/.cache` and `~/.config`. Management
-commands print JSON. No asset command dispatches a transcription request.
+XDG defaults are `~/.local/share`, `~/.cache` and `~/.config`. The advanced `depose local` commands print JSON. No asset command dispatches a transcription request.
 
 ## GPU memory admission
 
@@ -436,7 +503,7 @@ Benchmark observations require qualification before catalog defaults change.
 
 ## Borrowed Hugging Face snapshots and licence provenance
 
-`models borrow --engine cohere-transcribe|qwen3-align --repo OWNER/NAME
+`local model borrow --engine cohere-transcribe|qwen3-align --repo OWNER/NAME
 --revision COMMIT --name NAME` registers a complete pinned snapshot in the
 standard Hugging Face hub cache. The approved root follows `HF_HUB_CACHE`,
 `HUGGINGFACE_HUB_CACHE`, `HF_HOME`, then the XDG cache default. Only an owned
@@ -450,7 +517,7 @@ while complete snapshot and resolved-blob stat facts match.
 Replacements, edits, relinking, inventory changes and a different approved root
 invalidate reuse; changes during verification are refused. Each observation
 retains its verification method, `hashed_at` for the full SHA-256 pass and its own
-`observed_at`. `models verify` and `local status --verify` discard matching
+`observed_at`. `local model verify` and `local runtime status --verify` discard matching
 records and rehash all borrowed bytes. The worker checks the same complete stat
 facts before engine import and hashes the snapshot when they differ.
 Shared cache contents are never mutated or pruned. Repair requires restoring
@@ -476,10 +543,10 @@ optional field retain their existing verification contract.
 
 ## Transformer runtime families
 
-`local install cohere-transcribe --profile cuda|cpu` selects an isolated,
+`local runtime install cohere-transcribe --profile cuda|cpu` selects an isolated,
 hash-locked legacy remote-code runtime: Transformers 4.57.6, PyTorch 2.10.0,
 CUDA 12.8 for the CUDA wheel, and CPython 3.12.15. Runtime installation,
-inventory verification, usage leases and `local prune --engine ENGINE` apply
+inventory verification, usage leases and `local runtime prune --engine ENGINE` apply
 independently to each family. CUDA requires BF16; CPU requires FP32. FP16 and
 unqualified quantizations are refused. Cohere's model identity pins its legacy
 repository revision and all processor/tokenizer/remote-code hashes. Native
@@ -617,11 +684,11 @@ its provenance and basis, margin and observed memory.
 CPU records retain input duration with GPU admission marked not applicable.
 
 
-`local install qwen3-align --profile cuda|cpu` selects its own PyTorch 2.10.0
+`local runtime install qwen3-align --profile cuda|cpu` selects its own PyTorch 2.10.0
 and Transformers 5.18.0 lock. It consumes the native
 `Qwen/Qwen3-ForcedAligner-0.6B-hf` format at its immutable catalog revision;
 legacy Qwen package checkpoints are a different format. Explicit
-`models fetch --engine qwen3-align` or `models borrow --engine qwen3-align`
+`local model fetch --engine qwen3-align` or `local model borrow --engine qwen3-align`
 registers its complete tokenizer, processor, template and weight identity.
 CUDA uses BF16 and CPU uses FP32, with eager attention and compilation off.
 

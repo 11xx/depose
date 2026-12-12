@@ -187,7 +187,7 @@ def test_dictation_does_not_fall_back_after_a_cost_refusal_and_notes_does(policy
     assert routes and all(route.startswith("local:") for route in routes)
     assert {entry["activation"] for entry in plans["notes"].data["routes"]} == {"cloud-route-unavailable"}
     assert {name: (resolve(setup=name)["routing.zdr"], resolve(setup=name)["routing.fallback"]) for name in setups.BUILT_IN} == {
-        "cli": (False, True), "evidence": (False, True), "notes": (True, True), "dictation": (True, False)}
+        "cli": (False, True), "fast": (False, False), "evidence": (False, True), "notes": (True, True), "dictation": (True, False)}
 
 
 def test_bare_dictation_plans_zdr_cloud_without_local_fallback(capsys, policy, source, tmp_path, monkeypatch):
@@ -278,7 +278,7 @@ def test_bare_setup_prints_the_verbs_and_reads_no_settings_file(capsys):
 def test_setup_list_names_the_users_setups_and_show_prints_the_whole_request(capsys):
     configure("[setups.field.routing]\nzdr = true\n[setups.notes.cloud]\nmax_cost_usd = 0.4\n")
     assert commands.setup_command(["list"]) == 0
-    assert capsys.readouterr().out.split() == ["cli", "evidence", "notes", "dictation", "field"]
+    assert capsys.readouterr().out.split() == ["cli", "fast", "evidence", "notes", "dictation", "field"]
     assert commands.setup_command(["show", "notes", "--json"]) == 0
     stored = json.loads(capsys.readouterr().out)
     assert stored["schema"] == SCHEMA and Request.from_stored(stored) == resolve(setup="notes")

@@ -144,7 +144,8 @@ def _render_table(headers: list[str], rows: list[list[str]], indent: str = "  ")
 
 
 def comparison() -> dict:
-    from . import use_case_routes
+    from . import LOCAL_CANDIDATES, use_case_routes
+    from .install import BENCHMARKS
     from .features import support_matrix
 
     candidates = _listed_candidates(public_prices=True)
@@ -174,6 +175,8 @@ def comparison() -> dict:
             "presets": {name: {"summary": preset.summary,
                                "routes": [f"{row.backend}:{row.model}" for row in preset.candidates]}
                         for name, preset in PRESETS.items()},
+            "local_benchmarks": [b for b in BENCHMARKS if any(
+                (r.engine, r.model) == (b["engine"], b["model"]) for r in LOCAL_CANDIDATES)],
             "columns": headers, "rows": rows, "notes": TABLE_NOTES, "features": support_matrix(),
             "use_cases": use_case_routes(), "aliases": USE_CASE_ALIASES,
             "leanings": {row.model: row.use_case_note for row in candidates if row.use_case_note}}
@@ -190,6 +193,10 @@ def format_presets(document=None) -> str:
                  "price=USD/1000min unless stated, a promotion beside it with its last day)")
     lines.extend(_render_table(document["columns"], document["rows"]))
     lines.extend(f"  {note}" for note in document["notes"])
+    for row in document.get("local_benchmarks", []):
+        lines.extend(("", f"LOCAL {row['model']} ({row['engine']}, {row['profile']}, {row['precision']}), ${row['provider_cost_usd']} provider cost",
+                      f"  {row['conditions']}: {row['wer_percent']}% WER, {row['speed_factor']}x",
+                      f"  {row['limitation']}", f"  {row['observed_on']} {row['source']}"))
     lines.append("")
 
     aliases = {use_case: alias for alias, use_case in document["aliases"].items()}

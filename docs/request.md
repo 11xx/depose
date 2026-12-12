@@ -139,6 +139,7 @@ Retained evidence preserves the underlying observations in either mode.
 | Setup | For | Sets |
 |---|---|---|
 | `cli` | What the bare command uses. | `routing.setup_order = evidence` |
+| `fast` | Quick offline transcription with Parakeet v3 on CUDA, with a usage receipt. | `routing.model = local:scriptrs:cuda:parakeet-v3`, `routing.backend = local`, `routing.prefer = local`, `routing.offline = true`, `routing.cloud = false`, `routing.fallback = false`, `routing.for = unset`, `routing.also = ()`, `routing.profile = cuda`, `routing.compute_type = float16`, `output.retention = receipt`, `audio.chunk_seconds = 28`, `regions.mode = off`, `regions.requires_regions = false` |
 | `evidence` | A bundle for a program that reads evidence. | `routing.setup_order = evidence` |
 | `notes` | The user's own speech, kept as notes. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.zdr = true`, `regions.mode = observe` |
 | `dictation` | The user's own speech, typed where the cursor is. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `cloud.max_cost_usd = unset`, `regions.mode = off`, `regions.requires_regions = false` |

@@ -12,7 +12,7 @@ import wave
 from pathlib import Path
 
 from .assets import MODEL_MANIFEST, LocalError, read_json, verification_scratch
-from .families import (COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS,
+from .families import (FAST_ENGINE, FAST_WINDOW_SECONDS, COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS,
                        COHERE_TOKENS_PER_SECOND, ALIGNER_MAX_INPUT_SECONDS, compute_types)
 from .gpu import check_chunk_margin
 from .hypotheses import repetition_observation
@@ -145,7 +145,7 @@ def load_backend(engine: str, model_path: Path, device: str, compute_type: str):
 
 
 def validate_pcm(path: Path, chunks, *, engine="cohere-transcribe") -> int:
-    cap = COHERE_MAX_INPUT_SECONDS if engine == "cohere-transcribe" else ALIGNER_MAX_INPUT_SECONDS
+    cap = {"cohere-transcribe": COHERE_MAX_INPUT_SECONDS, FAST_ENGINE: FAST_WINDOW_SECONDS}.get(engine, ALIGNER_MAX_INPUT_SECONDS)
     with wave.open(str(path), "rb") as reader:
         if (reader.getcomptype() != "NONE" or reader.getnchannels() != 1
                 or reader.getsampwidth() != 2 or reader.getframerate() != 16000):

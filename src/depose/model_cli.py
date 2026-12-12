@@ -38,23 +38,36 @@ def render_listing(result):
         lines.append(f"{route['id']}  {status}")
     if data["next_cursor"]:
         lines.append(f"Next page: --cursor {data['next_cursor']}")
+    lines.append("Local setup and downloads: depose model local")
     return "\n".join(lines)
 
 
 def show(args):
-    from .catalog import catalog_digest, read_view
+    from .catalog import LOCAL_CANDIDATES, catalog_digest, read_view
     from .catalog.features import support_matrix
+    from .catalog.install import RELEASES, WEIGHT_BYTES
+    from .local.families import FAST_MODEL, profiles
 
     matrix = support_matrix()
-    identity = args.id
+    name = FAST_MODEL if args.id == "fast" else args.id
+    identity = f"local:{RELEASES[name][0]}:{name}" if name in RELEASES else name
     parts = identity.split(":", 3)
     if len(parts) == 4 and parts[0] == "local" and parts[2] in ("cpu", "cuda"):
         identity = ":".join((parts[0], parts[1], parts[3]))
+        if parts[2] not in profiles(parts[1]):
+            raise invalid("model", f"{parts[1]} requires CUDA")
     if identity not in matrix:
         raise invalid("model", "Use an exact catalog model ID shown by model list or model compare")
     features = matrix[identity]
     document = {"schema": "ai-transcribe-feature-catalog/1", "catalog_sha256": str(catalog_digest()),
                 "routes": {args.id: features}}
+    local = next((row for row in LOCAL_CANDIDATES if identity == f"local:{row.engine}:{row.model}"), None)
+    if local and local.model in RELEASES:
+        engine, repo, revision = RELEASES[local.model]
+        document["local"] = {"model": local.model, "engine": engine, "repo": repo, "revision": revision,
+                             "model_bytes": WEIGHT_BYTES[local.model], "profiles": profiles(engine),
+                             "languages": local.languages, "qualification": local.qualification,
+                             "provider_cost_usd": 0, "auto_select": local.auto_select}
     candidate = next((row for row in read_view().rows if f"{row.backend}:{row.model}" == args.id), None)
     if candidate is not None:
         document["price"] = {"usd_per_1000min": candidate.usd_per_1000min, "observed_on": candidate.price_observed_on}
@@ -62,6 +75,12 @@ def show(args):
         print(json.dumps(document, ensure_ascii=False, allow_nan=False))
     else:
         print(next(iter(document["routes"])))
+        if release := document.get("local"):
+            print(f"  {local.label} ({', '.join(release['profiles'])}), no provider fee")
+            print(f"  {release['repo']} @ {release['revision']}")
+            print(f"  Catalog languages: {', '.join(local.languages or ())}")
+            profile = f" --profile {parts[2]}" if len(parts) == 4 else ""
+            print(f"  Install: depose model install {local.model}{profile}")
         if price := document.get("price"):
             amount = price["usd_per_1000min"]
             if amount is not None:
@@ -81,14 +100,16 @@ def compare(args):
 
 def main(argv):
     from .keys import adopt_environment
+    from .local.install import add_commands, manage
 
     adopt_environment()
 
     def action():
         parser = Parser(prog="depose model", description="Transcription models and public prices.")
         commands = parser.add_subparsers(dest="command")
+        add_commands(commands)
         add_listing_flags(commands.add_parser("list", help="List routes and their local eligibility"))
-        details = commands.add_parser("show", help="Show one exact catalog model's capabilities")
+        details = commands.add_parser("show", help="Show a local name or exact catalog route and its capabilities")
         details.add_argument("id")
         details.add_argument("--json", action="store_true", help="Print the model's capabilities as JSON")
         comparison = commands.add_parser("compare", help="Compare catalog prices, benchmarks and presets")
@@ -98,6 +119,8 @@ def main(argv):
         if args.command is None:
             parser.print_help()
             return 0
+        if args.command in ("local", "install", "update"):
+            return manage(args)
         if args.command == "refresh":
             from .catalog.refresh import refresh
             return refresh()

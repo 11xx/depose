@@ -1,0 +1,24 @@
+{
+  "distributions": {
+    "numpy": "2.5.3",
+    "nvidia-cublas-cu12": "12.9.2.10",
+    "nvidia-cuda-nvrtc-cu12": "12.9.86",
+    "scriptrs": "0.5.1"
+  },
+  "engine": "scriptrs",
+  "kind": "lock",
+  "platform": "linux-x86_64",
+  "profile": "cuda",
+  "python": {
+    "build": "20261003",
+    "sha256": "731af898886c5f821890dc901eca3c651cca8e51fa7308c159d12a1194aeac91",
+    "size": 34285590,
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261003/cpython-3.12.15%2B20261003-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "version": "3.12.15"
+  },
+  "requirements": {
+    "path": "scriptrs-cuda.txt",
+    "sha256": "c3241d044e3dc0db9df62740ae8119d883522d4ce6e57469ef73a12c9ee4a63c"
+  },
+  "schema": "ai-transcribe-local-runtime/1"
+}

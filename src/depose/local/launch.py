@@ -19,7 +19,7 @@ from .assets import LocalError, LocalPaths, read_json, verification_scratch
 from .preflight import preflight
 from .runtime import isolated_environment, load_lock, runtime_lock, worker_package
 from .worker import WorkerRequest
-from .families import compute_types, window_seconds
+from .families import FAST_DECODING, FAST_ENGINE, compute_types, window_seconds, worker_module
 from .gpu import selected_device
 from .transformer_worker import parse_request
 
@@ -101,8 +101,10 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                              "Retry the transcription with the current packaged lock.")
         if compute_type not in compute_types(engine, profile):
             raise ValueError("unsupported precision for the selected runtime family")
-        if engine == "faster-whisper":
-            request = WorkerRequest.from_dict(read_json(request_path))
+        module = worker_module(engine)
+        if module != "transformer_worker":
+            decoding = FAST_DECODING if engine == FAST_ENGINE else None
+            request = WorkerRequest.from_dict(read_json(request_path), decoding_options=decoding)
         else:
             request, _ = parse_request(read_json(request_path), engine)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,18 +112,19 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
             raise FileExistsError(output_path)
         with tempfile.TemporaryDirectory(prefix=".worker-hub-", dir=output_path.parent) as temporary, ExitStack() as stack:
             hub_cache = Path(temporary)
-            module = "worker" if engine == "faster-whisper" else "transformer_worker"
             command = worker_command(assets, paths, profile, compute_type, hub_cache, module)
-            command.extend(["--request", str(request_path.resolve()), "--output", str(output_path.resolve())])
+            device_index = command.index("--device")
+            command[device_index:device_index] = [
+                "--request", str(request_path.resolve()), "--output", str(output_path.resolve())]
             if (scratch := verification_scratch.get()) is not None:
                 command.extend(["--verification-scratch", str(scratch)])
-            if engine != "faster-whisper":
+            if module == "transformer_worker":
                 command.extend(["--engine", engine, "--manifest",
                                 assets.model.get("manifest_path", str(assets.model_path / "model-manifest.json")),
                                 "--approved-hub", str(paths.hub.resolve())])
             margin = (TABLE["local.gpu_memory_margin_mb"].default if gpu_memory_margin_mb is None
                       else gpu_memory_margin_mb)
-            if warm is not None and engine == "faster-whisper":
+            if warm is not None and module != "transformer_worker":
                 duration = sum(chunk.input_end - chunk.input_start for chunk in request.chunks)
                 return warm.run(command, assets, lease, request_path, output_path, scratch, paths,
                                 profile=profile, model=model_name or model_digest, compute_type=compute_type,
@@ -131,7 +134,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                 if log_path is not None:
                     log = stack.enter_context(log_path.open("xb"))
                     streams = {"stdout": log, "stderr": log}
-                memory_model = engine if engine != "faster-whisper" else model_name or model_digest
+                memory_model = engine if module == "transformer_worker" else model_name or model_digest
                 duration = {"input_seconds": window_seconds(request.chunks)} if engine == "qwen3-align" else {}
                 admission = admit_gpu(profile, memory_model, compute_type, margin,
                                       observer=admission_observer, **duration)
@@ -156,9 +159,10 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
 
 
 class WarmWorker:
-    """Lease a verified faster-whisper process on CPU or an admitted CUDA device."""
+    """Lease a verified transcription process on CPU or an admitted CUDA device."""
 
-    def __init__(self, seconds):
+    def __init__(self, seconds, *, cache_root=None):
+        self.cache_root = cache_root
         self.seconds = seconds
         self.process = self.response = self.cache = self.identity = None
         self.device_uuid = self.log_thread = None
@@ -227,7 +231,7 @@ class WarmWorker:
             assets = preflight(profile, model_digest, paths=paths, engine=engine)
             if assets.runtime["record"]["lock_digest"] != lock_digest:
                 raise LocalError("engine-not-installed", "runtime lock changed during preload", "Retry model preload.")
-            command = worker_command(assets, paths, profile, compute_type, paths.cache, "worker")
+            command = worker_command(assets, paths, profile, compute_type, paths.cache, worker_module(engine))
             self.ready(command, assets, lease, paths, profile=profile, model=model_name,
                        compute_type=compute_type, margin=margin, observer=None)
             return self._exchange({"action": "preload"}, 120)
@@ -251,7 +255,7 @@ class WarmWorker:
             return 130
 
     def _start(self, command, hub, runtime, lease, identity, *, paths, gpu_uuid):
-        root = paths.cache / "warm-workers"
+        root = self.cache_root or paths.cache / "warm-workers"
         with private_directory(root, create=True), ExitStack() as stack:
             cache = tempfile.TemporaryDirectory(prefix="lease-", dir=root)
             stack.callback(cache.cleanup)

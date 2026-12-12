@@ -288,6 +288,12 @@ def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False,
                      arguments={"selection": {"route": route, "preset": preset, "backend": backend, "use_case": use_case}},
                      remaining_capabilities=("model list", "local runtime status", "local model verify")),
     )
+    if explicit and not ordered and by_id[route].backend == "local":
+        local = by_id[route]
+        if "language-required" in local.reasons:
+            problems = (route_refusal(local),)
+        elif {"engine-not-installed", "model-not-verified"}.intersection(local.reasons):
+            problems = (replace(problems[0], message=_asset_help(local)),)
     if explicit and not ordered and (dynamic or by_id[route].price_evidence["freshness"] == "stale"
                                      or "tariff" in by_id[route].price_evidence):
         problems = (route_refusal(by_id[route]),)
@@ -323,16 +329,26 @@ def _feature_decisions(route, policy):
             for name, spec in policy.features.items()}
 
 
+def _asset_help(route):
+    from .catalog.install import RELEASES
+    if route.model in RELEASES and RELEASES[route.model][0] == route.engine:
+        return f"Requested local assets are unavailable. Run depose model install {route.model} --profile {route.profile}"
+    return "Requested local assets are unavailable"
+
+
 def route_refusal(route):
     if "language-required" in route.reasons:
-        return Problem.make(ErrorCode.LANGUAGE_REQUIRED, "The local stage requires an explicit supported language",
+        message = ("Unsupported language. Omit --language for automatic selection or choose a supported code."
+                   if route.engine and route.backend == "local" and local_adapter(route.engine).automatic_hint
+                   else "The local stage requires an explicit supported language")
+        return Problem.make(ErrorCode.LANGUAGE_REQUIRED, message,
                             arguments={"route": route.id, "languages": list(route.languages or ())})
     for code in ("cost-ceiling-exceeded", "cost-unverifiable", *LOCAL_UNAVAILABILITY):
         if code in route.reasons:
             return Problem.make(ErrorCode(code),
                 "Cloud estimate exceeds --max-cost; raise --max-cost or use local" if code == "cost-ceiling-exceeded" else
                 unverifiable_price(route.id, route.price_evidence) if code == "cost-unverifiable" else
-                "Requested local assets are unavailable",
+                _asset_help(route),
                 arguments={"route": route.id, "estimate": route.cost.to_dict(), "max_cost_usd": route.cost.ceiling_usd})
     if any(reason.startswith("credential-") for reason in route.reasons):
         # The problem dispatch would raise, when the resolver has one; a caller's own observation has none.

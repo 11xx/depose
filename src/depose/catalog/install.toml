@@ -1,0 +1,39 @@
+# Model size includes every file at the pinned revision. Engines with one
+# supported revision take the pin from their worker format contract.
+[releases.parakeet-v3]
+engine = "scriptrs"
+bytes = 2508603559
+
+[releases.large-v3]
+engine = "faster-whisper"
+repo = "Systran/faster-whisper-large-v3"
+revision = "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+bytes = 3090839273
+
+[releases.turbo]
+engine = "faster-whisper"
+repo = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+revision = "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+bytes = 1621668947
+
+[releases.cohere-transcribe]
+engine = "cohere-transcribe"
+bytes = 4134794009
+
+[releases.qwen3-align]
+engine = "qwen3-align"
+bytes = 1847236856
+
+[[benchmarks]]
+model = "parakeet-v3"
+engine = "scriptrs"
+profile = "cuda"
+precision = "float16"
+source = "https://huggingface.co/avencera/parakeet-tdt-0.6b-v3-cuda/blob/01ffcdb65d1e0087f4f12bbe87f5413f9b429626/README.md"
+observed_on = "2026-12-12"
+provider_cost_usd = 0
+qualification = "unqualified"
+conditions = "Exporter report, RTX 5090, LibriSpeech test-clean, batch 16, transcription only"
+wer_percent = 1.93
+speed_factor = 4767
+limitation = "Independent accuracy and throughput on representative recordings in Depose are unmeasured."

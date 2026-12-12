@@ -6,8 +6,7 @@ A transcript alone cannot show which audio was transcribed, which engine produce
 each passage, or where a run stopped. depose keeps those facts beside the
 text so a recording can be checked, compared and transcribed again.
 
-The command acquires URL or local media, retains native Opus or a recorded Opus
-transcode, and tries the configured preferred kind, local by default. Cloud execution requires a dated
+The command acquires URL or local media and tries the configured preferred kind, local by default. Cloud execution requires a dated
 price estimate and enforces a job cost ceiling when `cloud.max_cost_usd` (`--max-cost`) is configured. Transcription
 never installs an engine or downloads a model.
 
@@ -135,22 +134,45 @@ seconds (default 120) for each child process they start, such as `depose`,
 a helper script, FFmpeg or phonotope; a test that checks a child's own documented
 deadline waits that deadline instead. Owned local runtimes target Linux x86_64
 and include their pinned Python and engine libraries.
-Model installation is explicit:
 
-```bash
-depose local runtime install faster-whisper --profile cuda
-depose local model fetch --engine faster-whisper --repo example/whisper-model \
-  --revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --name large-v3
-depose local model verify large-v3
-depose local model fetch --engine faster-whisper --repo example/whisper-turbo \
-  --revision bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --name turbo
-depose local model verify turbo
+## Quick offline text and batch transcription
+
+For English, Portuguese and [other supported European languages](docs/local-runtime.md#parakeet-on-cuda),
+the `fast` setup runs Parakeet TDT 0.6B v3 locally on an NVIDIA GPU.
+There is no provider fee or cloud fallback. The first install needs network access,
+`uv` and room for the CUDA runtime plus 2.51 GB of model files.
+
+```sh
+depose model local
+depose model install fast
+depose --setup fast clip.wav
+depose batch --output-dir transcripts recordings/
 ```
 
-Use compatible converted large-v3 and large-v3-turbo repositories and immutable
-revisions in place of the placeholders, or import a model
-with its manifest. CPU runtimes are available through `--profile cpu`. See
-[local assets](docs/local-runtime.md) for installation and model contracts.
+A single fast call prints the text and keeps a content-free usage receipt.
+Use `--retention none` to skip the receipt or `--retention evidence` to keep
+a job, bundle and readable exports. For an independent reading alongside
+another model, add `--also local:scriptrs:cuda:parakeet-v3` to an evidence run.
+The primary route keeps its own network and cost policy.
+
+`batch` takes files, directory trees or a newline-delimited list. It keeps one
+worker loaded and saves evidence per source by default. Rerun the same command
+to reuse matching finished jobs and retry incomplete ones. Use `--force` for
+fresh readings after an upgrade. Paths in a list are relative to the working
+directory. JSON output has one line per processed file with its index, path
+and full result. Keep it private because it includes the transcript.
+
+```sh
+depose batch first.wav second.flac
+depose batch --files-from recordings.txt --json > results.jsonl
+depose batch --retention receipt --json clips/ > notes.jsonl
+depose model update fast --dry-run
+depose model update fast
+```
+
+Use `depose model install large-v3` for Whisper Large V3, or add
+`--profile cpu` for a CPU installation. The [local model guide](docs/local-runtime.md)
+covers updates, recovery, advanced downloads and verification.
 
 For offline caller tests, the [scripted fixture backend](docs/fixture-engine.md)
 runs the transcription pipeline with synthetic readings.
@@ -195,11 +217,12 @@ hints.languages = ["en"]
 features.timestamps = "segment"
 ```
 
-A setup is request fields under a name. Four are built in:
+A setup is request fields under a name. The built-in setups are listed below.
 
 | Setup | For | Sets |
 |---|---|---|
-| `cli` | The bare command | nothing |
+| `cli` | The bare command | Evidence route order |
+| `fast` | Quick local text and batch work | Parakeet v3 on CUDA, offline, usage receipt for single calls |
 | `evidence` | `run --setup evidence`, for a program that reads evidence | nothing |
 | `notes` | The user's own speech, kept as notes | `output.retention = receipt`, `routing.zdr = true` |
 | `dictation` | The user's own speech, typed where the cursor is | `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false` |
@@ -330,6 +353,8 @@ Use `depose --help` to discover the command tree.
 |---|---|
 | `run`, `plan` | Execute a request or inspect its plan without dispatch |
 | `evidence verify/read/view/export/correct/enrich/reconcile/custody` | Read and publish verified evidence and contributions |
+| `batch` | Transcribe local files and directories with the fast setup |
+| `model local/install/update` | Inspect, install and update pinned local models and runtimes |
 | `model list/show/compare/refresh` | Inspect route eligibility, capabilities and prices |
 | `setup list/show/policy`, `key list/set/use`, `dictionary list/add/amend/share/remove/check` | Inspect and manage request defaults, policies and local inputs |
 | `usage` | Report usage by route, model, setup or caller |

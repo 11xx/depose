@@ -210,7 +210,8 @@ def warn_explicit_language_hints(request):
 
 
 def parse_run_request(argv, *, prog="depose run", stdin=None):
-    parser = request_parser(prog, "Transcribe a source as the request says.")
+    parser = request_parser(prog, "Transcribe a source. For quick offline text, run depose model install fast "
+                            "once, then use --setup fast. Use depose batch for several files.")
     if prog == "depose":
         from .cli import COMMANDS
         parser.epilog = "Commands: " + ", ".join(COMMANDS) + ". Use COMMAND --help for details. " + CONFIG_HELP

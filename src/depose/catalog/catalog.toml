@@ -979,6 +979,21 @@ peak_mb = 4919
 provenance = "measured"
 basis = "Sampled peak above resident baseline on RTX 3080; batch one, BF16, at most 35 seconds of PCM"
 
+[[local]]
+model = "parakeet-v3"
+label = "NVIDIA Parakeet TDT 0.6B v3"
+engine = "scriptrs"
+segment_timing = "native"
+word_timing = "native"
+languages = ["bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk"]
+auto_select = false
+
+[[local.gpu_memory]]
+compute_type = "float16"
+peak_mb = 4608
+provenance = "estimated"
+basis = "CUDA FP16, up to eight 30 second inputs with workspace and load headroom"
+
 # What a local model no row names is assumed to need.
 [[unclassified_local_memory]]
 compute_type = "float16"

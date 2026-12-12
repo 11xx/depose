@@ -140,7 +140,12 @@ in memory for recent deliveries. There is no extra raw transcript archive.
 
 ## Switch between cloud and local dictation
 
-Use a named setup from the daemon's configuration. For example, on a machine
+For offline Parakeet dictation, run `depose model install fast` and
+`depose dictation route set fast`. Use `depose dictation model preload`
+to load it before recording. `depose dictation route reset` restores the
+default setup.
+
+Use a named setup from the daemon's configuration for other models. For example, on a machine
 with a verified faster-whisper CUDA runtime and the `large-v3` model:
 
 ```toml
@@ -233,7 +238,7 @@ The receipt can also include upstream provider observations if OpenRouter
 reports them through generation metadata. Audio, transcript text, request
 headers and provider error bodies are excluded from these timing summaries.
 
-A desktop setup that names a local faster-whisper model preloads it in the
+A desktop setup that names a local faster-whisper or Parakeet model preloads it in the
 background after capture starts. The worker stays resident across takes without
 an idle deadline, including while a take uses a cloud route. It releases the
 model on explicit unload, recorder shutdown, or replacement by an incompatible
@@ -254,7 +259,7 @@ depose dictation model preload
 depose dictation model unload
 ```
 
-Manual preload requires a setup naming a local faster-whisper model with
+Manual preload requires a setup naming a local faster-whisper or Parakeet model with
 residency enabled and returns while loading runs in the background. Status
 shows the process and last memory admission when resident. A null idle
 deadline means the worker has no automatic expiry. Unload waits for previously

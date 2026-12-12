@@ -176,7 +176,7 @@ def _ffmpeg(source: Path, output: Path, filters: str, codec_args: list[str]) -> 
 
 
 def prepare_audio_stage(acquired: AcquiredMedia, *, work_directory: Path,
-                  retain_pcm: bool = False, retain_audio: bool = False, opus_kbps: int = 64,
+                  retain_pcm: bool = False, retain_audio: bool = False, opus_kbps: int = 64, direct_pcm: bool = False,
                   runner: Runner = subprocess_runner):
     if type(opus_kbps) is not int or not 1 <= opus_kbps <= 64:
         raise invalid("opus_kbps", "Retained Opus bitrate must be an integer from 1 to 64 kbps")
@@ -189,7 +189,8 @@ def prepare_audio_stage(acquired: AcquiredMedia, *, work_directory: Path,
         source_offset = 0.0
         retained_probe, retained_probe_ref = acquired.probe, acquired.facts.probe_output
         audio_only = all(stream.get("codec_type") == "audio" for stream in acquired.facts.streams)
-        if acquired.facts.codec == "opus" and audio_only:
+        native_opus = acquired.facts.codec == "opus" and audio_only
+        if native_opus or (direct_pcm and not retain_audio):
             saved = None
             if retain_audio and acquired.source is None:
                 saved = yield from publish_file(acquired.path, extension=_extension(acquired.path),
@@ -199,7 +200,7 @@ def prepare_audio_stage(acquired: AcquiredMedia, *, work_directory: Path,
             retained_content = acquired.facts.content
             retained_stream = acquired.facts.audio_stream
             retained_observation = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "retained-audio",
-                PRODUCER, {"policy": "native-opus", "verbatim": True}, Status(Processing.SUCCEEDED),
+                PRODUCER, {"policy": "native-opus" if native_opus else "native-source", "verbatim": True}, Status(Processing.SUCCEEDED),
                 tuple(ref for ref in (acquired.record, retained) if ref), {"content": retained_content.to_dict(), "derived": False})
             yield from record_to(retained_observation)
         elif acquired.facts.codec == "opus":

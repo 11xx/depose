@@ -7,7 +7,8 @@ from depose import cli, engine
 GROUPS = {
     "dictation": ("start", "stop", "retry", "paste", "list", "dictionary", "collect"),
     "evidence": ("verify", "read", "view", "export", "correct", "enrich", "reconcile", "custody"),
-    "model": ("list", "show", "compare", "refresh"),
+    "model": ("list", "show", "compare", "refresh", "install", "update", "local"),
+    "batch": ("--files-from", "--json"),
     "setup": ("list", "show", "policy"),
     "key": ("list", "set", "use"),
     "dictionary": ("list", "add", "remove", "check", "amend", "share"),

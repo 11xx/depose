@@ -109,7 +109,7 @@ def summarize(observations, *, acquired, acquisition_ref, prepared, segmentation
         retained_probe = prepared.retained_probe_ref if remuxed else acquired.facts.probe_output
         retained_bitrate = _observed_bitrate(prepared.retained_probe) if remuxed else bitrate
         retained.update(**(_file(observations, prepared.retained_audio) or {"file": None, "sha256": str(prepared.retained_content.sha256)}), bytes=prepared.retained_content.bytes,
-                        codec="opus", bitrate_kbps=observation.options.get("opus_kbps") if derived and not remuxed
+                        codec="opus" if derived else acquired.facts.codec, bitrate_kbps=observation.options.get("opus_kbps") if derived and not remuxed
                         else retained_bitrate, derivation="remux" if remuxed else "transcode" if derived else "native",
                         derived_from_sha256=str(acquired.facts.content.sha256) if derived else None,
                         references=_references(prepared.retained_record, prepared.retained_audio,

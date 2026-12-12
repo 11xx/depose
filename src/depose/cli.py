@@ -5,7 +5,7 @@ import os
 import sys
 
 
-COMMANDS = ("run", "plan", "evidence", "model", "setup", "key", "dictionary", "usage", "doctor", "dictation", "serve", "replay", "local")
+COMMANDS = ("run", "batch", "plan", "evidence", "model", "setup", "key", "dictionary", "usage", "doctor", "dictation", "serve", "replay", "local")
 
 
 CONFIG_HELP = "--config PATH selects a TOML config file for this invocation, overriding DEPOSE_CONFIG."
@@ -134,6 +134,9 @@ def _run(command, argv):
     if command == "dictation":
         from .intake_cli import main as dictation_main
         return dictation_main(argv[1:])
+    if command == "batch":
+        from .batch import main as batch_main
+        return batch_main(argv[1:])
     if command == "model":
         from .model_cli import main as model_main
         return model_main(argv[1:])

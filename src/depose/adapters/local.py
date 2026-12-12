@@ -7,7 +7,8 @@ from pathlib import Path
 from .._archive import read_bytes
 from ..domain import ChunkPlan, EngineLimits, Producer, ProviderFailure
 from ..local.assets import HEX_DIGEST
-from ..local.families import ALIGNER_MAX_INPUT_SECONDS, COHERE_MAX_INPUT_SECONDS, window_seconds
+from ..local.families import (ALIGNER_MAX_INPUT_SECONDS, COHERE_MAX_INPUT_SECONDS, FAST_ENGINE,
+                              FAST_DECODING, FAST_WINDOW_SECONDS, window_seconds)
 from ..local.transformer_worker import ALIGN_DECODING, COHERE_DECODING
 from ..local.worker import LID_DECODING, WorkerRequest
 from ..stage_tools import invalid, json_object
@@ -31,6 +32,8 @@ class LocalAdapter(ProviderAdapter[ChunkPlan, WorkerRequest, WorkerOptions, dict
     decoding: dict | None = None
     limit: float | None = None
     composed: bool = False
+    direct_pcm: bool = False
+    automatic_hint: bool = False
     native_language: bool = False
     native_segment_timing: bool = False
     automatic_language_probe: bool = False
@@ -58,7 +61,7 @@ class LocalAdapter(ProviderAdapter[ChunkPlan, WorkerRequest, WorkerOptions, dict
         return (TransformerEngine if self.composed else LocalEngine)(infer_worker, worker)
 
     def admission(self, model, chunks, sample_rate=16000):
-        return (model if self.arbitrary_models else self.engine,
+        return (model if not self.composed and not self.scales_with_input else self.engine,
                 {"input_seconds": window_seconds(chunks, sample_rate)} if self.scales_with_input else {})
 
     def worker_options(self):
@@ -98,6 +101,8 @@ class LocalAdapter(ProviderAdapter[ChunkPlan, WorkerRequest, WorkerOptions, dict
 
 
 LOCAL = {
+    FAST_ENGINE: LocalAdapter(FAST_ENGINE, FAST_DECODING, FAST_WINDOW_SECONDS, direct_pcm=True, automatic_hint=True,
+                              native_segment_timing=True),
     DEFAULT_ENGINE: LocalAdapter(DEFAULT_ENGINE, native_language=True, native_segment_timing=True, arbitrary_models=True,
                                  auxiliary_models=("large-v3", "turbo")),
     "cohere-transcribe": LocalAdapter("cohere-transcribe", COHERE_DECODING, COHERE_MAX_INPUT_SECONDS,
@@ -112,7 +117,7 @@ def local_adapter(engine) -> LocalAdapter:
 
 
 def supports_model_residency(engine):
-    return engine == DEFAULT_ENGINE
+    return engine in (DEFAULT_ENGINE, FAST_ENGINE)
 
 
 def local_engines_with_segment_timing():

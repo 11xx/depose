@@ -311,10 +311,10 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
     return {"complete": 0, "partial": 3, "interrupted": 130}[status]
 
 
-def _serve_attempts(args, options):
+def _serve_attempts(args, options, attempt, load):
     # The parent passes paths only. Each attempt still verifies its runtime input and writes its own stream.
     configure_offline(args.hub_cache)
-    loader = lru_cache(maxsize=1)(_load_model)
+    loader = lru_cache(maxsize=1)(load)
     with os.fdopen(args.control_fd, "w", encoding="ascii", buffering=1) as responses:
         while select.select([sys.stdin], [], [], args.warm_seconds)[0]:
             line = sys.stdin.readline()
@@ -334,7 +334,7 @@ def _serve_attempts(args, options):
             request, output, scratch = command
             token = verification_scratch.set(Path(scratch) if scratch else None)
             try:
-                code = run_worker(Path(request), Path(output), model_loader=loader, configure_cache=False, **options)
+                code = attempt(Path(request), Path(output), model_loader=loader, configure_cache=False, **options)
                 # Mark the idle state before acknowledging the completed attempt.
                 if code:
                     loader.cache_clear()
@@ -344,10 +344,12 @@ def _serve_attempts(args, options):
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, attempt=None, load=None) -> int:
     from . import key_variables
     key_variables.remove()  # before an engine loads or a child starts
-    parser = argparse.ArgumentParser(description="Owned offline faster-whisper worker")
+    attempt = attempt or run_worker
+    load = load or _load_model
+    parser = argparse.ArgumentParser(description="Owned offline transcription worker")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--control-fd", type=int)
@@ -374,8 +376,8 @@ def main(argv: list[str] | None = None) -> int:
                        hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type,
                        verification_dir=args.verification_dir, gpu_memory_margin_mb=args.gpu_memory_margin_mb)
         if args.control_fd is not None:
-            return _serve_attempts(args, options)
-        return run_worker(args.request, args.output, **options)
+            return _serve_attempts(args, options, attempt, load)
+        return attempt(args.request, args.output, **options)
     finally:
         verification_scratch.reset(token)
         for signum, handler in previous.items():

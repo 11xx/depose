@@ -338,7 +338,7 @@ def prepared_input(directory, manifest, records, preparation, work, **options):
         if acquisition is None or rendition is None:
             raise invalid("source", "Preparation has no acquired source identity")
         source = resolve_source(directory, manifest, acquisition, work, **options)
-        if rendition.options["policy"] == "native-opus":
+        if rendition.options["policy"] in ("native-opus", "native-source"):
             path = source
         else:
             argv = list(rendition.options["argv"])

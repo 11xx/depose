@@ -19,7 +19,7 @@ from .assets import (
     contained, digest, exclusive_lock, file_digest, inventory, read_json,
     safe_relative, verify_files, write_json,
 )
-from .families import REQUIRED, MODEL_PINS
+from .families import FAST_ENGINE, REQUIRED, MODEL_PINS
 from .licensing import declaration, verify_declaration
 
 
@@ -68,7 +68,7 @@ class HubFetcher:
             try:
                 source = hf_hub_download(repo, file.path, revision=revision, cache_dir=cache)
                 shutil.copyfile(source, target)
-            except Exception as exc:
+            except Exception:
                 raise ValueError("explicit Hugging Face download failed; check access acceptance, "
                                  "HF_TOKEN or the saved Hugging Face token") from None
 
@@ -87,6 +87,10 @@ def _required(root: Path, paths: set[str], engine: str = "faster-whisper", *, re
     for name in REQUIRED[engine] | paths.intersection(VOCABULARIES):
         if resolve(root, name).stat().st_size == 0:
             raise ValueError(f"empty model asset: {name}")
+    if engine == FAST_ENGINE:
+        if not read_json(resolve(root, "parakeet_vocab.json")):
+            raise ValueError("empty Parakeet vocabulary")
+        return
     tokenizer = read_json(resolve(root, "tokenizer.json"))
     if not isinstance(tokenizer, dict) or not tokenizer:
         raise ValueError("tokenizer.json must contain a tokenizer object")
@@ -206,18 +210,22 @@ def _publish(stage: Path, manifest: dict, paths: LocalPaths, name: str | None, m
         else:
             stage.rename(destination)
             _sync_directory(paths.models)
+    verify_manifest(destination, manifest, model_digest, verification_dir=paths.verifications, use_cache=True)
     if name is not None:
         _set_name(paths, name, model_digest)
-    verify_manifest(destination, manifest, model_digest, verification_dir=paths.verifications, use_cache=True)
     return {"manifest_digest": model_digest, "path": str(destination), "manifest": manifest,
             "acquisition": acquisition}
 
 
-def _set_name(paths: LocalPaths, name: str, model_digest: str) -> None:
+def _set_name(paths: LocalPaths, name: str, model_digest: str, *, expected=...) -> None:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name) or HEX_DIGEST.fullmatch(name):
         raise ValueError("friendly name must be 1-64 characters and not a manifest digest")
     with exclusive_lock(paths.config / ".model-names.lock"):
         record = read_json(paths.names) if paths.names.exists() else {"schema": MODEL_SCHEMA, "names": {}}
+        if record.get("schema") != MODEL_SCHEMA or not isinstance(record.get("names"), dict):
+            raise ValueError("Invalid model name map")
+        if expected is not ... and record["names"].get(name) not in (expected, model_digest):
+            raise ValueError("Model name changed during installation. Check depose model local.")
         record["names"][name] = model_digest
         with tempfile.NamedTemporaryFile(dir=paths.config, delete=False) as stream:
             temporary = Path(stream.name)

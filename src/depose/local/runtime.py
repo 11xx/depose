@@ -15,7 +15,7 @@ from .assets import (
     HEX_DIGEST, RUNTIME_SCHEMA, LocalError, LocalPaths, contained, digest, exclusive_lock,
     file_digest, inventory, read_json, safe_relative, verify_files, write_json,
 )
-from .families import ENGINES
+from .families import ENGINES, profiles
 
 
 LOCKS = Path(__file__).parent / "locks"
@@ -62,6 +62,8 @@ def load_lock(profile: str, *, locks: Path = LOCKS, engine: str = "faster-whispe
         raise ValueError("profile must be cpu or cuda")
     if engine not in ENGINES:
         raise ValueError("unknown runtime family")
+    if profile not in profiles(engine):
+        raise ValueError(f"{engine} requires a CUDA runtime")
     lock = read_json(locks / f"{engine}-{profile}.json")
     if (lock["schema"] != RUNTIME_SCHEMA or lock["kind"] != "lock"
             or lock["engine"] != engine or lock["profile"] != profile):
@@ -133,6 +135,7 @@ WORKER_MODULES = (
     "__init__.py",
     "assets.py",
     "families.py",
+    "fast_worker.py",
     "gpu.py",
     "hypotheses.py",
     "key_variables.py",
@@ -315,7 +318,7 @@ def verify_runtime(profile: str, *, paths: LocalPaths | None = None, locks: Path
 def _current_selections(locks: Path, engine: str = "faster-whisper") -> dict[str, list[str]]:
     selections: dict[str, list[str]] = {}
     try:
-        for profile in ("cpu", "cuda"):
+        for profile in profiles(engine):
             _, lock_digest, _ = load_lock(profile, locks=locks, engine=engine)
             selections.setdefault(lock_digest, []).append(profile)
     except (OSError, ValueError, KeyError, TypeError) as exc:

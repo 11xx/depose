@@ -7,7 +7,7 @@ from dataclasses import asdict
 from ..catalog import gpu_memory_requirement, aligner_memory_scaling
 from ..native_timing import local_admitted, timed
 from .assets import LocalError
-from .gpu import measure_gpu, resident_memory, selected_device
+from .gpu import measure_gpu, resident_memory
 
 
 
@@ -37,7 +37,9 @@ def admit_gpu(profile, model, compute_type, margin_mb, *, observer=None, input_s
     if observer:
         observer(observation)
     if observation["status"] == "refused":
-        recovery = ("Select verified CPU assets, free GPU memory, or use cloud." if compute_type == "bfloat16" else
+        from .families import FAST_MODEL
+        recovery = ("Free GPU memory and try again." if model == FAST_MODEL else
+                    "Select verified CPU assets, free GPU memory, or use cloud." if compute_type == "bfloat16" else
                     "Select a smaller compute type, --profile cpu, free GPU memory, or use cloud.")
         raise LocalError("local-resources-unavailable",
             f"CUDA device {observation['device_index']} ({observation['device_uuid']}): "
