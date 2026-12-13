@@ -238,3 +238,112 @@ def _malformed_file(directory):
     path = directory / "malformed"
     path.write_text("appearance =")
     return path
+
+
+def test_portal_watcher_retries_after_boot_race_and_reloads_daemon(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEPOSE_CONFIG", str(tmp_path / "config.toml"))
+    service = controller(tmp_path)
+    read, write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(intake_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(intake_desktop, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    class DelayedPortal:
+        scheme = None
+        retry_at = 100.0
+        retries = 0
+
+        def fileno(self):
+            return read
+
+        def process(self):
+            os.read(read, 8)
+            return False
+
+        def retry(self):
+            self.retries += 1
+            self.scheme = "light"
+            self.retry_at = None
+            return True
+
+        def close(self):
+            os.close(read)
+
+    portal = DelayedPortal()
+    monkeypatch.setattr(indicator_watch, "PortalWatcher", lambda: portal)
+    indicator = service.indicator = intake_desktop.Indicator()
+    reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    indicator.channel = writer
+    reader.settimeout(3)
+    monkeypatch.setattr(indicator, "warm", lambda: None)
+
+    with reader, os.fdopen(write, "wb", buffering=0), control_socket(monkeypatch, service):
+        first = json.loads(reader.recv(4096))
+        second = json.loads(reader.recv(4096))
+        assert first["scheme"] == "dark"
+        assert second["scheme"] == "light"
+        assert portal.retries == 1 and portal.retry_at is None
+
+
+def test_portal_watcher_keeps_bus_open_when_initial_portal_read_fails(monkeypatch):
+    calls = {"read": 0, "matches": []}
+
+    def open_user(out):
+        out._obj.value = 42
+        return 0
+
+    def set_timeout(_bus, _us):
+        return 0
+
+    def add_match(_bus, _slot, rule, cb, _ud):
+        calls["matches"].append((rule, cb))
+        return 0
+
+    def call_method(_bus, _dest, _path, _iface, _method, _err, reply, _sig, _ns, _key):
+        calls["read"] += 1
+        if calls["read"] <= 2:
+            return -1
+        reply._obj.value = 99
+        return 0
+
+    def enter(_msg, _t, _c):
+        return 1
+
+    def read_basic(_msg, _t, out):
+        out._obj.value = 2  # light
+        return 1
+
+    def unref(_ptr):
+        return None
+
+    def get_fd(_bus):
+        return 7
+
+    def process(_bus, _msg):
+        return 0
+
+    fake = SimpleNamespace(
+        sd_bus_open_user=open_user,
+        sd_bus_set_method_call_timeout=set_timeout,
+        sd_bus_add_match=add_match,
+        sd_bus_call_method=call_method,
+        sd_bus_message_enter_container=enter,
+        sd_bus_message_read_basic=read_basic,
+        sd_bus_message_unref=unref,
+        sd_bus_get_fd=get_fd,
+        sd_bus_process=process,
+        sd_bus_unref=unref,
+    )
+    monkeypatch.setattr(indicator_watch.c, "CDLL", lambda _name: fake)
+    watcher = indicator_watch.PortalWatcher()
+    try:
+        assert watcher.fileno() == 7
+        assert watcher.scheme is None
+        assert watcher.retry_at is not None
+        assert any(b"NameOwnerChanged" in rule for rule, _ in calls["matches"])
+        assert watcher.retry() is True
+        assert watcher.scheme == "light"
+        assert watcher.retry_at is None
+    finally:
+        watcher.close()
+    assert watcher.fileno() == -1 and watcher.retry_at is None

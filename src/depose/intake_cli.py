@@ -162,7 +162,17 @@ def serve(listener, controller, shutdown):
             except OSError:
                 pass
         while True:
-            deadline = indicator.preview_until if themes else None
+            deadlines = []
+            if themes:
+                with controller.lock:
+                    expiry = indicator.preview_until
+                    idle = not controller.active and not controller.jobs
+                if expiry is not None:
+                    deadlines.append(expiry)
+                portal_retry = getattr(themes.portal, "retry_at", None)
+                if portal_retry is not None:
+                    deadlines.append(portal_retry if idle else max(portal_retry, time.monotonic() + 0.5))
+            deadline = min(deadlines) if deadlines else None
             timeout = max(0, deadline - time.monotonic()) if deadline is not None else None
             for key, _ in events.select(timeout):
                 if key.fileobj is shutdown:
@@ -197,10 +207,16 @@ def serve(listener, controller, shutdown):
                     if watch.fileno() < 0:
                         events.unregister(key.fd)
             if themes:
+                now = time.monotonic()
                 with controller.lock:
                     expiry = indicator.preview_until
-                    if expiry is not None and expiry <= time.monotonic():
+                    if expiry is not None and expiry <= now:
                         indicator.finish_preview()
+                    idle = not controller.active and not controller.jobs
+                portal_retry = getattr(themes.portal, "retry_at", None)
+                if idle and portal_retry is not None and portal_retry <= now:
+                    if themes.portal.retry():
+                        themes.reload()
 
 
 def _run_service():

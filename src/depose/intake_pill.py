@@ -86,9 +86,16 @@ def build_mic_picker(output, strict=None):
 
 def build_dictionary_helper(output, strict=None):
     """Prepare the editor at installation so opening it never starts a build."""
-    packages = ("umber-shell-host", "gishur", "umber", "json-c", "sdl3", "fontconfig", "wayland-client")
-    flags = shlex.split(pkg_config("--static", "--cflags", *packages))
-    libs = shlex.split(pkg_config("--static", "--libs", *packages))
+    shared = ("json-c", "sdl3", "fontconfig", "wayland-client")
+    static = ("umber-shell-host", "gishur", "umber")
+    flags = [
+        *shlex.split(pkg_config("--cflags", *shared)),
+        *shlex.split(pkg_config("--static", "--cflags", *static)),
+    ]
+    libs = [
+        *shlex.split(pkg_config("--libs", *shared)),
+        *shlex.split(pkg_config("--static", "--libs", *static)),
+    ]
     cc = shlex.split(os.environ.get("CC", "cc"))
     strict_flags = _STRICT_C_FLAGS if _strict_enabled(strict) else ()
     output = Path(output).absolute()
@@ -96,7 +103,7 @@ def build_dictionary_helper(output, strict=None):
         binary = Path(temporary) / output.name
         subprocess.run([*cc, *_BASE_C_FLAGS, "-ffp-contract=off", *strict_flags, *flags,
                         _SOURCE / "teach.c", _SOURCE / "teach_host.c", _SOURCE / "teach_edit.c",
-                        "-o", binary, *libs, "-lm"], check=True)
+                        "-o", binary, "-Wl,--as-needed", *libs, "-lm"], check=True)
         binary.replace(output)
 
 

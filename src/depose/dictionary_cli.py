@@ -21,6 +21,59 @@ def _options(parser, *, share=False):
     parser.add_argument("--mishearing", action="append", default=[], help="Literal mishearing to review, repeatable")
 
 
+def _dedupe(words, skip=()):
+    seen = set(skip)
+    result = []
+    for word in words:
+        key = word.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(word)
+    return tuple(result)
+
+
+def _add(current, args):
+    unambiguous = _dedupe(args.unambiguous)
+    mishearings = _dedupe(args.mishearing)
+    if {w.casefold() for w in unambiguous} & {w.casefold() for w in mishearings}:
+        raise ValueError("conflicting actions for the same mishearing (ignoring case)")
+    existing = [e for e in current.entries if e.term == args.term]
+    if not existing:
+        entry = dictionary.Entry(
+            args.term, tuple(args.setup), tuple(args.recipient), args.language,
+            unambiguous, mishearings, hints=False if args.local_only else None)
+        return current.changed(sorted((*current.entries, entry), key=lambda item: item.term))
+    # Append-first: when the canonical term already exists, append deduplicated
+    # mishearings to the matching grant rather than rejecting the command.
+    matches = existing
+    if args.setup:
+        wanted = set(args.setup)
+        matches = [e for e in matches if set(e.setups) == wanted]
+    if args.language is not None:
+        matches = [e for e in matches if e.language == args.language]
+    if args.local_only:
+        matches = [e for e in matches if e.hints is False]
+    if args.recipient:
+        wanted_r = tuple(sorted(args.recipient))
+        matches = [e for e in matches if e.recipients == wanted_r]
+    if not matches:
+        raise ValueError("Term already exists with different scopes. Use dictionary amend or share.")
+    if len(matches) > 1:
+        raise ValueError("Multiple grants exist for this term. Specify --setup or use dictionary amend.")
+    grant, = matches
+    existing_u = {w.casefold() for w in grant.unambiguous}
+    existing_m = {w.casefold() for w in grant.mishearings}
+    if ({w.casefold() for w in unambiguous} & existing_m) or ({w.casefold() for w in mishearings} & existing_u):
+        raise ValueError("conflicting actions for the same mishearing (ignoring case)")
+    added_u = _dedupe(unambiguous, existing_u)
+    added_m = _dedupe(mishearings, existing_m)
+    if not added_u and not added_m:
+        return current
+    changed = replace(grant, unambiguous=grant.unambiguous + added_u,
+                      mishearings=grant.mishearings + added_m)
+    return current.changed(changed if e is grant else e for e in current.entries)
+
+
 def _amend(current, args):
     grants = [e for e in current.entries if e.term == args.term and (
         not args.for_setup or not e.setups or args.for_setup in e.setups)]
@@ -47,9 +100,18 @@ def _amend(current, args):
         targets = tuple(args.recipient)
     elif hints is not False and grant.setups and set(args.setup) - set(grant.setups):
         raise ValueError("Expanding a hint grant requires --recipient or --local-only")
+    kept_u = tuple(w for w in grant.unambiguous if w.casefold() not in drop)
+    kept_m = tuple(w for w in grant.mishearings if w.casefold() not in drop)
+    req_u = _dedupe(args.unambiguous)
+    req_m = _dedupe(args.mishearing)
+    if ({w.casefold() for w in req_u} & {w.casefold() for w in req_m}
+            or {w.casefold() for w in req_u} & {w.casefold() for w in kept_m}
+            or {w.casefold() for w in req_m} & {w.casefold() for w in kept_u}):
+        raise ValueError("conflicting actions for the same mishearing (ignoring case)")
+    added_u = _dedupe(req_u, {w.casefold() for w in kept_u})
+    added_m = _dedupe(req_m, {w.casefold() for w in kept_m})
     changed = replace(grant, setups=tuple(args.setup) or grant.setups, recipients=targets, hints=hints,
-                      unambiguous=tuple(w for w in grant.unambiguous if w.casefold() not in drop) + tuple(args.unambiguous),
-                      mishearings=tuple(w for w in grant.mishearings if w.casefold() not in drop) + tuple(args.mishearing))
+                      unambiguous=kept_u + added_u, mishearings=kept_m + added_m)
     return current.changed(changed if e is grant else e for e in current.entries)
 
 
@@ -92,9 +154,7 @@ def main(argv):
                 if broad:
                     print(f"Entries with rules in every setup, including cli and evidence: {broad}")
             elif args.verb == "add":
-                dictionary.update(args.term, entry=dictionary.Entry(
-                    args.term, tuple(args.setup), tuple(args.recipient), args.language,
-                    tuple(args.unambiguous), tuple(args.mishearing), hints=False if args.local_only else None))
+                dictionary.transact(lambda current: _add(current, args))
             elif args.verb == "amend":
                 dictionary.transact(lambda current: _amend(current, args))
             elif args.verb == "share":

@@ -7,14 +7,9 @@ from . import teaching_edits as review, voice_dictionary as voice
 from .domain import ProviderFailure
 
 
-# A checkbox opts in to an example. Only an explicit replacement action changes speech.
+# Unchecked rows are ignored. Checking a row chooses Auto-replace for rule-eligible
+# replacements, Stop replacing when undoing a prior edit, or Example only otherwise.
 _KEEP = {"example", "a", "r", "demote"}
-_ACTIONS = {
-    "ignore": "Skip", "mind": "Changed my mind", "added": "I added this",
-    "removed": "I removed this", "edit": "Just editing", "example": "Example only",
-    "a": "Always replace", "r": "Review only", "part": "Use only part…",
-    "demote": "Stop replacing",
-}
 _PAGE = 12
 
 
@@ -112,20 +107,45 @@ class Draft:
                 return edit
         return None
 
+    def default_choice(self, i):
+        diff = self.change(i)
+        if self.prior_edit(i):
+            return "demote"
+        if diff["before"] and diff["after"] and diff["rule"]:
+            return "a"
+        return "example"
+
+    def badge_label(self, i, action):
+        diff = self.change(i)
+        if action == "ignore":
+            return "Ignored"
+        if action == "a":
+            return "Auto-replace"
+        if action == "demote":
+            return "Stop replacing"
+        if action == "example":
+            if not diff["before"]:
+                return "Missed speech"
+            if not diff["after"]:
+                return "Extra words"
+            return "Example only"
+        return "Ignored"
+
     def action_labels(self, i):
         diff = self.change(i)
-        options = {"ignore": "Skip", "mind": "Changed my mind", "edit": "Just editing"}
-        if not diff["before"]:
-            options.update(added="I added this", example="Missed speech")
-        elif not diff["after"]:
-            options.update(removed="I removed this", example="Extra words heard")
-        else:
-            options["example"] = "Example only"
+        options = {}
+        if diff["before"] and diff["after"]:
             if self.prior_edit(i):
-                options["demote"] = _ACTIONS["demote"]
+                options["demote"] = "Stop auto-replacing this phrase"
             elif diff["rule"]:
-                options.update(a="Always replace", r="Review only")
-            options["part"] = _ACTIONS["part"]
+                options["a"] = "Auto-replace in future dictation"
+            options["example"] = "Save example only (don't auto-replace)"
+            options["part"] = "Trim to shorter phrase…"
+        elif not diff["before"]:
+            options["example"] = "Save as missed speech (example only)"
+        else:
+            options["example"] = "Save as extra words (example only)"
+        options["ignore"] = "Ignore this edit"
         return options
 
 
@@ -238,24 +258,28 @@ class Editor:
             body.append([label("existing", d.term, "title", 35)])
         else:
             body.append([_control("input", "term", d.term, placeholder="Word or phrase", height=40)])
-        for k, title in (("a", "Always replace"), ("r", "Review only")):
-            phrases = getattr(d, k)
-            if not phrases:
-                body.append([button("add:r", "+  Review only", "quiet", 146),
-                             label("hint-r", "Suggest without replacing", "quiet")])
-                continue
-            body.append([label("label-" + k, title)])
-            for i, phrase in enumerate(phrases):
-                row = [_control("input", f"{k}{i}", phrase, placeholder="What Depose heard", height=38)]
-                if i == len(phrases) - 1:
-                    row.append(button("add:" + k, "+", "accent", 40))
-                if len(phrases) > 1 or k == "r":
-                    row.append(button(f"remove:{k}{i}", "×", "quiet", 36))
-                body.append(row)
         term = d.term.strip()
         original = self.entries.get(term)
         if original and not d.existing:
-            body.append([label("merge", "Add to saved term · " + _short(term), "accent")])
+            body.append([label("merge", "Appending to saved term · " + _short(term), "accent")])
+            if original["a"]:
+                body.append([label("existing-phrases",
+                                   "Already replacing: " + _short(", ".join(original["a"]), 54), "quiet")])
+            body.append([label("edit-hint", "Open Saved terms to edit or remove existing phrases.", "quiet")])
+        body.append([label("label-a", "Replace when heard as")])
+        for i, phrase in enumerate(d.a):
+            row = [_control("input", f"a{i}", phrase, placeholder="What Depose heard", height=38)]
+            if i == len(d.a) - 1:
+                row.append(button("add:a", "+", "accent", 40))
+            if len(d.a) > 1 or d.existing:
+                row.append(button(f"remove:a{i}", "×", "quiet", 36))
+            body.append(row)
+        if d.existing and d.r:
+            body.append([label("label-r", "Saved without replacing")])
+            for i, phrase in enumerate(d.r):
+                row = [_control("input", f"r{i}", phrase, placeholder="Tracked phrase", height=38),
+                       button(f"remove:r{i}", "×", "quiet", 36)]
+                body.append(row)
         if original and original.get("global"):
             body.append([label("broad", "Applies outside dictation. Review its scope before saving.", "quiet")])
         edit = self._term_edit()
@@ -271,7 +295,7 @@ class Editor:
             else:
                 if preview != d.source:
                     body.append([label("preview", _short(preview, 72), "success", 30)])
-        caption = "Save changes" if d.existing else "Add to term" if original else "Save term"
+        caption = "Save changes" if d.existing else "Append to term" if original else "Save term"
         return caption, valid
 
     def _term_edit(self):
@@ -290,8 +314,8 @@ class Editor:
         if not d.changes:
             self.body.append([label("hint", "Edit here or paste your corrected passage.", "quiet")])
         else:
-            self.body.append([label("count", f"Changes     {n} selected, {len(d.changes) - n} skipped"),
-                              button("skip", "Skip all", "quiet", 100, disabled=not n)])
+            self.body.append([label("count", f"Changes     {n} checked, {len(d.changes) - n} ignored"),
+                              button("skip", "Uncheck all", "quiet", 112, disabled=not n)])
             start = d.page * _PAGE
             for i in range(start, min(start + _PAGE, len(d.changes))):
                 action = d.choice(i)
@@ -300,9 +324,9 @@ class Editor:
                 style = "accent" if on else "quiet"
                 self.body.append([button(f"tick:{i}", "✓" if on else "□", "active" if on else "normal", 35),
                                   button(f"pair:{i}", _short(pair, 42), style),
-                                  button(f"action:{i}", d.action_labels(i)[action] + "  ▾", width=178)])
+                                  button(f"action:{i}", d.badge_label(i, action) + "  ▾", width=164)])
             self._pages(len(d.changes), d.page)
-            self.body.append([label("hint", "Skipped edits stay out of the dictionary and review.", "quiet")])
+            self.body.append([label("hint", "Unchecked edits are ignored. Check a box to auto-replace it.", "quiet")])
         if d.record and not n:
             return "Discard edits" if d.pending else "Delete example", True
         return ("Save 1 correction" if n == 1 else f"Save {n} corrections" if n else "Save corrections"), bool(n)
@@ -329,7 +353,7 @@ class Editor:
         self.footer = [button("cancel", "Close" if self.panel == "receipt" else "Back")]
         d = self.draft
         title = {"history": "Choose dictation", "saved": "Saved terms", "review": "Review edits",
-                 "scope": "Apply corrections to", "action": "What changed?", "trim": "Use only part of this change",
+                 "scope": "Apply corrections to", "action": "What should Depose do?", "trim": "Trim to shorter phrase",
                  "narrow": "Limit to personal speech?", "discard": "Discard from review?"}.get(
                      self.panel, "Dictation dictionary")
         if not self.panel:
@@ -346,7 +370,7 @@ class Editor:
             for key, caption in d.action_labels(self.index).items():
                 style = "active" if d.choice(self.index) == key else "normal"
                 self.body.append([button("set:" + key, caption, style)])
-            self.body.append([label("hint", "Only Always replace changes future text automatically.", "quiet")])
+            self.body.append([label("hint", "Only Auto-replace changes future dictation automatically.", "quiet")])
         elif self.panel == "trim":
             self.body.extend([[_control("source", "whole", _pair(d.changes[self.index]), height=92)],
                               [label("heard", "What Depose heard")], [_control("input", "before", self.before)],
@@ -491,7 +515,10 @@ class Editor:
         elif verb == "add":
             self._add(arg)
         elif verb == "remove":
-            getattr(d, arg[0]).pop(int(arg[1:]))
+            phrases = getattr(d, arg[0])
+            phrases.pop(int(arg[1:]))
+            if arg[0] == "a" and not phrases:
+                phrases.append("")
             self.epoch += 1
         elif key == "reset":
             d.compare(d.source, True)
@@ -500,7 +527,7 @@ class Editor:
             d.choices.clear()
         elif verb == "tick":
             index = int(arg)
-            d.choices[d.changes[index]["key"]] = "ignore" if d.choice(index) in _KEEP else "example"
+            d.choices[d.changes[index]["key"]] = "ignore" if d.choice(index) in _KEEP else d.default_choice(index)
         elif verb in ("pair", "action"):
             self.index = int(arg)
             self._switch("action")
@@ -514,8 +541,9 @@ class Editor:
                 self._switch()
         elif key == "trim":
             original = d.changes[self.index]
-            d.trimmed[original["key"]] = review.trim(original, self.before.strip(), self.after.strip())
-            d.choices[original["key"]] = "example"
+            trimmed = review.trim(original, self.before.strip(), self.after.strip())
+            d.trimmed[original["key"]] = trimmed
+            d.choices[original["key"]] = "a" if trimmed["rule"] else "example"
             self._switch()
         elif key in ("save", "confirm"):
             self._save(key == "confirm")

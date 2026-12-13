@@ -63,6 +63,17 @@ def _validate(edit):
         raise ValueError("Expected a spelling, its mishearings and an explicit voice scope.")
 
 
+def _unique_folded(words, skip=()):
+    seen = set(skip)
+    result = []
+    for word in words:
+        key = word.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(word)
+    return result
+
+
 def _edit(entries, edit, group):
     term = edit["term"]
     target = (*group, "notes") if edit["notes"] else group
@@ -88,6 +99,12 @@ def _edit(entries, edit, group):
     if len(languages) > 1 or (complete and len({frozenset(e.setups) for e in rules}) > 1):
         raise ValueError("Use dictionary amend to edit different scopes or languages separately.")
     language = next(iter(languages), None)
+
+    a_words = _unique_folded(edit["a"])
+    r_words = _unique_folded(edit["r"])
+    if {w.casefold() for w in a_words} & {w.casefold() for w in r_words}:
+        raise ValueError("conflicting actions for the same mishearing (ignoring case)")
+
     if complete:
         if rules:
             # Changing the notes switch must not enroll existing aliases in other local setups.
@@ -103,11 +120,65 @@ def _edit(entries, edit, group):
                     entries.remove(grant)
                 else:
                     entries[entries.index(grant)] = spelling
+    else:
+        # Append-first: deduplicate case-insensitively against existing grants on the same term,
+        # promote same-term candidates when appended to automatic replacements, and upgrade
+        # narrower local-only voice grants cleanly when expanding to notes.
+        probe = dictionary.Entry(term, target, language=language, hints=False)
+        target_set = set(target)
+        a_keys = {w.casefold() for w in a_words}
+        r_keys = {w.casefold() for w in r_words}
+        covered_a, covered_r = set(), set()
+        for grant in list(entries):
+            if grant.term != term or not dictionary._overlapping_scopes(grant, probe):
+                continue
+            covers_target = not grant.setups or target_set.issubset(grant.setups)
+            can_upgrade = (grant.hints is False and grant.language == language
+                           and bool(grant.setups) and set(grant.setups) < target_set)
+            kept_a, kept_r = [], []
+            for word in grant.unambiguous:
+                key = word.casefold()
+                if key in a_keys:
+                    if covers_target:
+                        covered_a.add(key)
+                        kept_a.append(word)
+                    elif can_upgrade:
+                        continue
+                    else:
+                        kept_a.append(word)
+                elif key in r_keys and covers_target:
+                    covered_a.add(key)
+                    kept_a.append(word)
+                else:
+                    kept_a.append(word)
+            for word in grant.mishearings:
+                key = word.casefold()
+                if key in a_keys and grant.language == language and (covers_target or can_upgrade):
+                    # Promote an existing review-only phrase to automatic replacement.
+                    continue
+                if key in r_keys:
+                    if covers_target:
+                        covered_r.add(key)
+                        kept_r.append(word)
+                    elif can_upgrade:
+                        continue
+                    else:
+                        kept_r.append(word)
+                else:
+                    kept_r.append(word)
+            if tuple(kept_a) != grant.unambiguous or tuple(kept_r) != grant.mishearings:
+                if grant.hints is False and not kept_a and not kept_r:
+                    entries.remove(grant)
+                else:
+                    entries[entries.index(grant)] = replace(grant, unambiguous=tuple(kept_a),
+                                                            mishearings=tuple(kept_r))
+        a_words = [w for w in a_words if w.casefold() not in covered_a]
+        r_words = [w for w in r_words if w.casefold() not in covered_r and w.casefold() not in covered_a]
 
-    additions = dictionary.Entry(term, target, language=language, unambiguous=tuple(edit["a"]),
-                                 mishearings=tuple(edit["r"]), hints=False)
+    additions = dictionary.Entry(term, target, language=language, unambiguous=tuple(a_words),
+                                 mishearings=tuple(r_words), hints=False)
     if not (additions.unambiguous or additions.mishearings) and any(
-            e.term == term and e.setups == target for e in entries):
+            e.term == term and (not e.setups or set(target).issubset(e.setups)) for e in entries):
         return
     for index, grant in enumerate(entries):
         if (grant.term == term and grant.hints is False and grant.language == language

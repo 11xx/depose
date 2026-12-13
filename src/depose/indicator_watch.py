@@ -3,13 +3,17 @@
 import ctypes as c
 import os
 import struct
+import time
 
+_DBUS = b"org.freedesktop.DBus"
+_DBUS_PATH = b"/org/freedesktop/DBus"
 _PORTAL = b"org.freedesktop.portal.Desktop"
 _PATH = b"/org/freedesktop/portal/desktop"
 _SETTINGS = b"org.freedesktop.portal.Settings"
 _APPEARANCE = b"org.freedesktop.appearance"
 _COLOR = b"color-scheme"
 _SCHEMES = {0: None, 1: "dark", 2: "light"}
+_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 _POINTER = c.c_void_p
 _CALLBACK = c.CFUNCTYPE(c.c_int, _POINTER, _POINTER, _POINTER)
 
@@ -24,7 +28,12 @@ def _bind(lib, name, result, *arguments):
 class PortalWatcher:
     def __init__(self):
         self.scheme = None
+        self.retry_at = None
+        self._retry_index = 0
+        self._requery = False
         self._bus = _POINTER()
+        self._callback = None
+        self._owner_callback = None
         try:
             lib = c.CDLL("libsystemd.so.0")
             self._unref = _bind(lib, "sd_bus_unref", _POINTER, _POINTER)
@@ -34,8 +43,8 @@ class PortalWatcher:
             self._enter = _bind(lib, "sd_bus_message_enter_container", c.c_int, _POINTER,
                                 c.c_char, c.c_char_p)
             self._read_basic = _bind(lib, "sd_bus_message_read_basic", c.c_int, _POINTER, c.c_char, _POINTER)
-            call = _bind(lib, "sd_bus_call_method", c.c_int, _POINTER, c.c_char_p, c.c_char_p,
-                         c.c_char_p, c.c_char_p, _POINTER, _POINTER, c.c_char_p)
+            self._call = _bind(lib, "sd_bus_call_method", c.c_int, _POINTER, c.c_char_p, c.c_char_p,
+                               c.c_char_p, c.c_char_p, _POINTER, _POINTER, c.c_char_p)
             open_bus = _bind(lib, "sd_bus_open_user", c.c_int, _POINTER)
             timeout = _bind(lib, "sd_bus_set_method_call_timeout", c.c_int, _POINTER, c.c_uint64)
             add_match = _bind(lib, "sd_bus_add_match", c.c_int, _POINTER, _POINTER, c.c_char_p,
@@ -52,20 +61,42 @@ class PortalWatcher:
             if add_match(self._bus, None, rule, self._callback, None) < 0:
                 self.close()
                 return
-            reply = _POINTER()
-            for method in (b"ReadOne", b"Read"):
-                try:
-                    if call(self._bus, _PORTAL, _PATH, _SETTINGS, method, None, c.byref(reply),
-                            b"ss", c.c_char_p(_APPEARANCE), c.c_char_p(_COLOR)) >= 0:
-                        self._apply(reply, nested=method == b"Read")
-                        break
-                finally:
-                    self._message_unref(reply)
-                    reply = _POINTER()
-            else:
-                self.close()
+            self._owner_callback = _CALLBACK(self._owner_changed)
+            owner_rule = (b"type='signal',sender='" + _DBUS + b"',path='" + _DBUS_PATH +
+                          b"',interface='" + _DBUS + b"',member='NameOwnerChanged',arg0='" +
+                          _PORTAL + b"'")
+            add_match(self._bus, None, owner_rule, self._owner_callback, None)
+            self._read_scheme()
+            if self.scheme is None:
+                self._schedule_retry(reset=True)
         except (OSError, AttributeError):
             self.close()
+
+    def _schedule_retry(self, *, reset=False):
+        if not self._bus:
+            self.retry_at = None
+            return
+        if reset:
+            self._retry_index = 0
+        if self._retry_index < len(_RETRY_DELAYS):
+            self.retry_at = time.monotonic() + _RETRY_DELAYS[self._retry_index]
+        else:
+            self.retry_at = None
+
+    def _read_scheme(self):
+        if not self._bus:
+            return False
+        reply = _POINTER()
+        for method in (b"ReadOne", b"Read"):
+            try:
+                if self._call(self._bus, _PORTAL, _PATH, _SETTINGS, method, None, c.byref(reply),
+                              b"ss", c.c_char_p(_APPEARANCE), c.c_char_p(_COLOR)) >= 0:
+                    self._apply(reply, nested=method == b"Read")
+                    return True
+            finally:
+                self._message_unref(reply)
+                reply = _POINTER()
+        return False
 
     def _apply(self, message, *, nested=False):
         if nested and self._enter(message, b"v", b"v") <= 0:
@@ -75,6 +106,8 @@ class PortalWatcher:
                 and self._read_basic(message, b"u", c.byref(value)) > 0
                 and value.value in _SCHEMES):
             self.scheme = _SCHEMES[value.value]
+            if self.scheme is not None:
+                self.retry_at = None
 
     def _signal(self, message, _userdata, _error):
         namespace, key = c.c_char_p(), c.c_char_p()
@@ -84,8 +117,30 @@ class PortalWatcher:
             self._apply(message)
         return 0
 
+    def _owner_changed(self, message, _userdata, _error):
+        name, old_owner, new_owner = c.c_char_p(), c.c_char_p(), c.c_char_p()
+        if (self._read_basic(message, b"s", c.byref(name)) > 0
+                and self._read_basic(message, b"s", c.byref(old_owner)) > 0
+                and self._read_basic(message, b"s", c.byref(new_owner)) > 0
+                and name.value == _PORTAL and new_owner.value):
+            self._requery = True
+        return 0
+
     def fileno(self):
         return self._get_fd(self._bus) if self._bus else -1
+
+    def retry(self):
+        if not self._bus:
+            self.retry_at = None
+            return False
+        before = self.scheme
+        self._read_scheme()
+        if self.scheme is not None:
+            self.retry_at = None
+        else:
+            self._retry_index += 1
+            self._schedule_retry()
+        return before != self.scheme
 
     def process(self):
         before = self.scheme
@@ -95,13 +150,20 @@ class PortalWatcher:
             if result < 0:
                 self.close()
                 self.scheme = None
+            elif self._requery:
+                self._requery = False
+                self._read_scheme()
+                if self.scheme is None:
+                    self._schedule_retry(reset=True)
         return before != self.scheme
 
     def close(self):
+        self.retry_at = None
         if self._bus:
             self._unref(self._bus)
             self._bus = _POINTER()
             self._callback = None
+            self._owner_callback = None
 
 
 _CLOSE_WRITE = 0x0008

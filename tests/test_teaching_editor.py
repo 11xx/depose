@@ -2,6 +2,7 @@
 import json
 import socket
 import threading
+import time
 from types import SimpleNamespace
 
 from depose import dictionary, teaching, teaching_edits as review, voice_dictionary as voice
@@ -56,8 +57,7 @@ def test_latest_select_append_edit_and_explicit_scope():
     ui("a1", "FOld Mark")
     ui("a1", action="enter")
     ui("a2", "Folmark")
-    ui("add:r")
-    ui("r0", "Gold mark")
+    assert "add:r" not in ui.editor.visible
     assert ui.editor.visible["preview"]["text"].startswith("In Foldmark,")
     ui("scope")
     ui("notes")
@@ -67,12 +67,26 @@ def test_latest_select_append_edit_and_explicit_scope():
     assert doc.for_setup("dictation") == doc.for_setup("notes")
     row, = doc.entries
     assert row.hints is False and row.unambiguous == ("Fold mark", "Folmark")
-    assert row.mishearings == ("Gold mark",)
+    assert row.mishearings == ()
 
+    # Typing an existing term in One term appends and deduplicates case-insensitively.
+    ui = UI()
+    ui("term", "Foldmark")
+    assert "merge" in ui.editor.visible and "existing-phrases" in ui.editor.visible
+    ui("a0", "FOLD MARK")
+    ui("add:a")
+    ui("a1", "Folded mark")
+    ui("scope")
+    ui("notes")
+    ui.save()
+    assert voice.snapshot()[1][0]["a"] == ["Fold mark", "Folmark", "Folded mark"]
+
+    # Removing phrases happens on the Saved terms edit page.
     ui = UI()
     ui("saved")
     ui("query", "folmark")
     ui("row:0")
+    ui("remove:a1")
     ui("remove:a1")
     ui("scope")
     ui("desktop")
@@ -86,10 +100,14 @@ def test_full_text_editorial_changes_do_not_teach_or_persist():
     ui("full")
     ui("corrected", EDITED, paste=True)
     assert "save" not in ui.editor.visible
-    ui.select(0, "a")
-    ui.select(1, "mind")
-    ui.select(2, "added")
-    assert ui.editor.visible["count"]["text"].endswith("1 selected, 2 skipped")
+    # Checking a rule-eligible replacement directly selects Auto-replace.
+    ui("tick:0")
+    assert ui.editor.draft.choice(0) == "a"
+    assert ui.editor.visible["count"]["text"].endswith("1 checked, 2 ignored")
+    # Action menu exposes only real actions (no redundant skip/editorial labels).
+    ui("action:0")
+    assert set(ui.editor.draft.action_labels(0)) == {"a", "example", "part", "ignore"}
+    ui("cancel")
     ui.save()
     assert voice.snapshot()[1][0]["a"] == ["Fold mark"]
     assert not review.pending() and not review.examples()
@@ -107,8 +125,11 @@ def test_trim_mixed_phrase_and_reject_stale_actions():
     assert ui.editor.panel == "trim" and ui.editor.message
     ui("after", "Foldmark")
     ui("trim")
+    # A trimmed rule-eligible phrase defaults straight to Auto-replace.
+    assert ui.editor.draft.choice(0) == "a"
     ui.editor.event(dict(epoch=old, id="save", action="click"))
     assert not ui.editor.closed
+    ui.select(0, "example")
     ui.save()
     row, = review.examples()
     change, = row["changes"]
@@ -124,10 +145,10 @@ def test_missing_or_extra_words_need_explicit_example_and_reset_on_paste():
     ui("action:0")
     assert "set:a" not in ui.editor.visible
     ui("set:example")
-    ui.select(1, "removed")
     ui("corrected", text, paste=True)
     assert "save" not in ui.editor.visible
     ui("tick:0")
+    assert ui.editor.draft.choice(0) == "example"
     ui.save()
     change, = review.examples()[0]["changes"]
     assert not change["before"] and change["after"] == "also"
@@ -139,16 +160,16 @@ def test_review_consumes_only_approved_pairs():
     ui = UI()
     ui("review")
     ui("row:0")
-    ui("tick:0")
+    ui.select(0, "example")
     ui.save()
     assert not review.pending()
     assert len(review.examples()[0]["changes"]) == 1
     ui = UI()
     ui("review")
     ui("row:0")
-    ui.select(0, "r")
+    ui("tick:0")
     ui.save()
-    assert not review.examples() and voice.snapshot()[1][0]["r"] == ["Fold mark"]
+    assert not review.examples() and voice.snapshot()[1][0]["a"] == ["Fold mark"]
 
 
 def test_burst_retains_draft_and_older_history_searched_on_demand():
@@ -193,12 +214,22 @@ def test_undo_prior_autocorrection_offers_demotion():
     ui = UI(sources)
     ui("full")
     ui("corrected", ORIGINAL)
+    ui("tick:0")
+    assert ui.editor.draft.choice(0) == "demote"
     ui("action:0")
     assert "set:a" not in ui.editor.visible
     ui("set:demote")
     ui.save()
     row, = voice.snapshot()[1]
     assert not row["a"] and row["r"] == ["Fold mark"]
+    # Demoted phrases remain visible and removable in Saved terms.
+    ui = UI(sources)
+    ui("saved")
+    ui("row:0")
+    assert "r0" in ui.editor.visible
+    ui("remove:r0")
+    ui.save()
+    assert not voice.snapshot()[1][0]["r"]
 
 
 def test_window_is_warm_reusable_and_hides_private_state(monkeypatch, capsys):
@@ -224,3 +255,35 @@ def test_window_is_warm_reusable_and_hides_private_state(monkeypatch, capsys):
         helper.close()
     assert not helper.thread.is_alive()
     assert "Privateword" not in str(capsys.readouterr())
+
+
+def test_helper_logs_content_free_exit_and_follows_updated_theme(monkeypatch, capsys):
+    sources = Sources()
+    sources.controller = SimpleNamespace(lock=threading.Lock(), active=False, jobs=set(),
+                                         _show=lambda *a, **kw: None, indicator=SimpleNamespace(theme={"scheme": "dark"}))
+    closed_socket, peer = socket.socketpair()
+    peer.close()
+    first, second = socket.socketpair()
+    second.settimeout(3)
+    starts = iter((
+        (SimpleNamespace(returncode=127, wait=lambda timeout: 127), closed_socket),
+        (SimpleNamespace(returncode=0, wait=lambda timeout: 0), first),
+    ))
+    monkeypatch.setattr(teaching, "_start", lambda: next(starts))
+    helper = teaching.Helper(sources)
+    helper.warm()
+    try:
+        # Let the first failing start log exit 127 before updating theme and opening.
+        for _ in range(50):
+            if "exit 127" in capsys.readouterr().err:
+                break
+            time.sleep(0.02)
+        sources.controller.indicator.theme = {"scheme": "light"}
+        with second, second.makefile("rb") as reader:
+            helper.open()
+            view = json.loads(reader.readline())
+            assert view["op"] == "show" and view["light"] is True
+            second.sendall(json.dumps(dict(epoch=view["epoch"], seq=1, id="cancel", action="click")).encode() + b"\n")
+            assert json.loads(reader.readline()) == {"op": "hide"}
+    finally:
+        helper.close()

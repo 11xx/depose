@@ -95,18 +95,19 @@ Saving changes affects future dictation. The destination text and original
 take stay as they were.
 
 * **One term**. Select a phrase in the displayed transcript, then type the
-  correct spelling. Add other versions with **+**. **Always replace** rewrites
-  matching phrases. **Review only** leaves them unchanged. The preview uses
-  the [personal dictionary matcher](personal-dictionary.md). Choose **New term**
-  to work without a recording or **Saved terms** to edit existing phrases.
-* **Full text**. Edit the displayed copy or paste the corrected passage.
-  Check a change to keep it as a private example. Open its action menu to
-  choose a dictionary rule. **Use only part** lets you trim an adjacent
-  addition from a real correction. A missing or spurious word can be an
-  example. An empty phrase cannot become a replacement.
-* **Skip**. All changes start unchecked. An unchecked change, a change of
-  mind or a phrase you added or removed while writing stays out of saved
-  examples and rules. Reasons are optional. Skip all clears the selections.
+  correct spelling. Add additional misheard versions with **+**. Typing an
+  existing saved term appends new phrases without overwriting existing ones
+  (deduplicating case-insensitively). The preview uses the
+  [personal dictionary matcher](personal-dictionary.md). Choose **New term** to
+  work without a recording or **Saved terms** to inspect, edit or remove
+  existing phrases.
+* **Full text**. Edit the displayed copy or paste the corrected passage. All
+  changes start unchecked and ignored. Checking a replacement enables
+  **Auto-replace** for future dictation (or **Stop replacing** when undoing a
+  prior automatic replacement, and **Example only** for pure additions,
+  deletions or non-rule spans). Open a row's menu to switch to **Example only**,
+  **Trim to shorter phrase**, or **Ignore**. **Uncheck all** clears all
+  selections.
 * **Choose dictation**. The source button offers recent takes and a group
   of up to three consecutive deliveries to the same window within two minutes.
   Search retained takes by words, local time or take ID. With history off,

@@ -102,12 +102,19 @@ def test_preview_matches_real_rules_and_never_writes():
 def test_atomic_batch_failure_conflicts_and_concurrent_writers(monkeypatch):
     revision = voice.apply(voice.snapshot()[0], [edit()])
     before = d.dictionary_path().read_bytes()
-    for bad in (edit("Third", ["FOLDER 10"]), edit("Third", ["FOURTH", "fourth"]),
+    for bad in (edit("Third", ["FOLDER 10"]),
                 edit("Third", ["FOURTH"], ["fourth"]), edit("Third", [""]), edit("Folder 10", ["Third"]),
                 edit("Third", notes=1), edit("Third", ["Other"], narrow="yes"), {}, None):
         with pytest.raises(ValueError):
             voice.apply(revision, [edit("Second", ["Another"]), bad])
         assert d.dictionary_path().read_bytes() == before
+    # Append-first deduplicates case-insensitive duplicates on the same term cleanly.
+    deduped = voice.apply(revision, [edit("Foldmark", ["FOLDER 10", "folder 10", "Folmark", "FOLMARK"])])
+    assert voice.snapshot()[1][0]["a"] == ["Folder 10", "Folmark"]
+    # Re-appending already-covered phrases is an idempotent no-op.
+    assert voice.apply(deduped, [edit("Foldmark", ["folder 10"])]) == deduped
+    revision = deduped
+    before = d.dictionary_path().read_bytes()
     with monkeypatch.context() as patch:
         def fail(*args, **kwargs):
             raise OSError("Not public")
@@ -142,8 +149,13 @@ def test_cli_amend_drop_scope_conflict_and_share(capsys):
     assert d.read().entries[0].unambiguous == ("folmark",)
     assert d.read().entries[0].mishearings == ("Folder 10",)
     before = d.dictionary_path().read_bytes()
-    assert command("amend", "Foldmark", "--unambiguous", "Folmark") == 2
-    assert "ignoring case" in capsys.readouterr().err
+    # Case-insensitive duplicates on the same term deduplicate cleanly in both add and amend.
+    assert command("amend", "Foldmark", "--unambiguous", "Folmark") == 0
+    assert d.dictionary_path().read_bytes() == before
+    assert command("add", "Foldmark", "--setup", "dictation", "--setup", "notes",
+                   "--unambiguous", "foldy", "--unambiguous", "FOLDY", "--unambiguous", "Folmark") == 0
+    assert d.read().entries[0].unambiguous == ("folmark", "foldy")
+    before = d.dictionary_path().read_bytes()
     assert command("amend", "Foldmark", "--mishearing", "Folmark") == 2
     assert "conflicting actions" in capsys.readouterr().err
     assert command("amend", "Foldmark", "--drop", "absent") == 2

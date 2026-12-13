@@ -84,9 +84,13 @@ class Helper:
                 else:
                     controller._show("failed", text="Dictionary unavailable")
 
+    def _light(self):
+        return getattr(self.sources.controller.indicator, "theme", {}).get("scheme") == "light"
+
     def _run(self):
         opening = False
         while not self.done.is_set():
+            proc = None
             try:
                 proc, channel = _start()
                 try:
@@ -98,9 +102,13 @@ class Helper:
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError, ProviderFailure, subprocess.SubprocessError):
-                if not self.done.is_set() and (opening or getattr(self, "_visible", False)):
-                    self._feedback(False)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, ProviderFailure, subprocess.SubprocessError) as exc:
+                if not self.done.is_set():
+                    code = getattr(proc, "returncode", None) if proc is not None else None
+                    detail = f"exit {code}" if code not in (None, 0) else type(exc).__name__
+                    print(f"Dictation dictionary helper unavailable ({detail})", file=sys.stderr, flush=True)
+                    if opening or getattr(self, "_visible", False):
+                        self._feedback(False)
             if self.done.is_set() or not self.reader.recv(4096):
                 return
             opening = True
@@ -117,8 +125,7 @@ class Helper:
                 started = time.monotonic_ns()
                 if session is None:
                     session = Editor(self.sources, epoch + 1)
-                light = getattr(self.sources.controller.indicator, "theme", {}).get("scheme") == "light"
-                _send(channel, session.view("show", light=light))
+                _send(channel, session.view("show", light=self._light()))
             readable, _, _ = select.select([self.reader, channel], [], [])
             if self.reader in readable:
                 if not self.reader.recv(4096):
@@ -150,7 +157,7 @@ class Helper:
                     if event["id"] != "cancel":
                         self._feedback(True)
                 else:
-                    _send(channel, session.view(ack=event["seq"], light=light))
+                    _send(channel, session.view(ack=event["seq"], light=self._light()))
                 del event
             if len(buffer) >= _MAX_FRAME:
                 raise ValueError("Dictionary reply too large")
