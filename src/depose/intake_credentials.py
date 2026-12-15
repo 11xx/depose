@@ -16,6 +16,15 @@ _KEY_REASONS = frozenset({
 })
 
 
+def credential_backend(detail: dict | None) -> str | None:
+    backend = detail.get("backend") if detail else None
+    return backend if isinstance(backend, str) and backend in keys.BACKENDS else None
+
+
+def unlock_command(backend: str | None) -> str:
+    return f"depose key unlock {backend}" if backend else "depose key list"
+
+
 def _store_label(source: dict) -> str | None:
     kind = source.get("kind")
     detail = source.get("detail")
@@ -37,14 +46,12 @@ def credential_failure(problem, *, include_label=True) -> tuple[str, dict | None
     if not isinstance(args, dict):
         return ErrorCode.CREDENTIAL_UNAVAILABLE.value, None
     detail = {}
-    backend = args.get("backend")
-    if backend not in keys.BACKENDS:
+    backend = credential_backend(args)
+    if not backend:
         route = args.get("route")
         if isinstance(route, str) and ":" in route:
             prefix = route.split(":", 1)[0]
             backend = prefix if prefix in keys.BACKENDS else None
-        else:
-            backend = None
     if backend:
         detail["backend"] = backend
     source = args.get("source")

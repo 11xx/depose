@@ -7,6 +7,7 @@ import threading
 from collections import deque
 
 from . import keys
+from .intake_credentials import credential_backend, unlock_command
 
 _DEST = b"org.freedesktop.Notifications"
 _PATH = b"/org/freedesktop/Notifications"
@@ -33,20 +34,15 @@ def _provider_name(backend: str | None) -> str:
     return _PROVIDERS.get(backend or "", backend or "Provider")
 
 
-def _unlock_command(backend: str | None) -> str:
-    return f"depose key unlock {backend}" if backend else "depose key unlock"
-
-
 def format_credential_notice(issue: str, detail: dict | None, *, retry_after_cancel: bool = False) -> tuple[str, str, str, list[tuple[str, str]]]:
     """Return (icon, summary, body, actions) using only sanitized, secret-free metadata."""
     info = detail if isinstance(detail, dict) else {}
-    backend = info.get("backend") if info.get("backend") in keys.BACKENDS else None
+    backend = credential_backend(info)
     provider = _provider_name(backend)
     store_kind = info.get("store_kind")
     store_label = info.get("store_label")
     where = f" ({store_label})" if store_label else ""
     reason = info.get("reason")
-    cmd = _unlock_command(backend)
 
     if issue == "credential-store-locked":
         live = info.get("live")
@@ -65,7 +61,11 @@ def format_credential_notice(issue: str, detail: dict | None, *, retry_after_can
         if retry_after_cancel:
             summary = "Key store still locked" if reason == "store-locked" else "Unlock incomplete"
             cause = f"Unlock did not complete for {provider}{where}."
-        if live:
+        cmd = unlock_command(backend)
+        if not backend:
+            actions = []
+            saved = "Audio saved locally. To identify the affected key, run"
+        elif live:
             label = {"pass": "Unlock GPG", "secret-service": "Unlock keyring"}.get(store_kind, "Unlock store")
             actions = [("unlock", label)]
             saved = "Audio saved locally. To unlock for your next recording, run"
@@ -428,27 +428,23 @@ class CredentialNotifier:
         if context is None:
             return
         take_id, detail = context
-        if action_key == "unlock-retry" and detail and detail.get("live"):
+        retry = action_key == "unlock-retry"
+        if not detail or (retry and detail.get("live")):
+            return
+        backend = credential_backend(detail)
+        if not backend:
             return
         with self._lock:
             if self._unlocking or self._closed:
                 return
             self._unlocking = True
-        thread = threading.Thread(target=self._run_unlock, args=(nid, take_id, detail, action_key == "unlock-retry"),
+        thread = threading.Thread(target=self._run_unlock, args=(nid, take_id, detail, backend, retry),
                                   name="dictation-key-unlock", daemon=True)
         thread.start()
 
-    def _run_unlock(self, nid: int, take_id: str, detail: dict | None, retry: bool) -> None:
-        info = detail if isinstance(detail, dict) else {}
-        backend = info.get("backend") if info.get("backend") in keys.BACKENDS else None
+    def _run_unlock(self, nid: int, take_id: str, detail: dict, backend: str, retry: bool) -> None:
         try:
-            targets = [backend] if backend else [
-                name for name in keys.BACKENDS if keys.source(name) is not None
-            ]
-            if not targets:
-                raise keys.KeyUnavailable("openrouter", "absent", "No key is configured")
-            for name in targets:
-                self._unlock_backend(name)
+            self._unlock_backend(backend)
         except (keys.KeyUnavailable, ValueError, OSError):
             result = ("unlock-failed", take_id, detail)
         else:

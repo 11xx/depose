@@ -684,3 +684,29 @@ def test_unlock_retry_notifies_when_focus_changed_and_handles_rejected_or_cancel
     finally:
         notifier.close()
         service.close()
+
+
+@pytest.mark.parametrize("backend,store,reason,label", [
+    ("openai", "pass", "store-locked", "GPG locked"),
+    ("elevenlabs", "secret-service", "store-locked", "Keyring locked"),
+    ("openai", "command", "store-timeout", "Store timed out"),
+    (None, "pass", "store-locked", "GPG locked"),
+    ("unsupported", "secret-service", "store-locked", "Keyring locked"),
+])
+def test_live_unlock_hints_target_only_the_reported_provider(backend, store, reason, label):
+    from depose.intake_controller import _credential_pill_text
+    from depose.intake_notify import format_credential_notice
+
+    info = {"live": True, "backend": backend, "reason": reason, "store_kind": store}
+    issue = "credential-store-locked"
+    pill = _credential_pill_text(issue, info)
+    _, _, body, actions = format_credential_notice(issue, info)
+    assert label in pill and len(pill.split()) <= 8
+    assert "openrouter" not in (pill + body).lower()
+    if backend in ("openai", "elevenlabs"):
+        command = f"depose key unlock {backend}"
+        assert pill.endswith(command) and body.endswith(command)
+        assert [key for key, _ in actions] == ["unlock"]
+    else:
+        assert "unsupported" not in pill + body and "depose key unlock" not in pill + body
+        assert "depose key list" in pill and "depose key list" in body and not actions

@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 
 from .cloud_attempts import summary as attempt_summary
 from .intake_client import IntakeError
+from .intake_credentials import credential_backend, unlock_command
 from .native_timing import admission, stages
 
 
@@ -73,10 +74,11 @@ def _credential_pill_text(issue, detail):
     if issue == "credential-store-locked":
         kind = info.get("store_kind")
         if info.get("live"):
+            command = unlock_command(credential_backend(info))
             label = {"pass": "GPG locked", "secret-service": "Keyring locked"}.get(kind, "Store locked")
             if info.get("reason") == "store-timeout":
-                return "Store timed out. Saved. depose key unlock openrouter"
-            return f"{label}. Audio saved. depose key unlock openrouter"
+                return f"Store timed out. Saved. {command}"
+            return f"{label}. Audio saved. {command}"
         if kind == "pass":
             return "GPG key locked · audio saved"
         if kind == "secret-service":
