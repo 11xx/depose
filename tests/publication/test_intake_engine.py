@@ -448,3 +448,28 @@ def test_locked_store_never_marks_exposure_and_401_reports_rejected(recording, t
     finally:
         engine.close()
     assert marks == ["mark"]
+
+
+def test_picked_file_model_survives_route_switch_and_uses_protected_upload(native_take, transport, tmp_path):
+    from depose.intake_route import Routes, RouteSnapshot
+
+    configure(model=None)
+    routes = Routes(tmp_path / "selection")
+    routes.set(ROUTE)
+    snapshot, _ = routes.current()
+    assert snapshot.model_override and snapshot.pinned_route == ROUTE
+    routes.set("fast")
+    sent, marks = [], []
+
+    def handle(request):
+        sent.append(uploaded(request))
+        return response(200, {"text": CONTENT})
+
+    transport(handle)
+    engine = NativeEngine()
+    try:
+        result = engine.transcribe(native_take, lambda: marks.append(daily_exposure()),
+                                   routing=RouteSnapshot.parse(snapshot.wire()))
+    finally:
+        engine.close()
+    assert result == CONTENT and sent == [native_take.read_bytes()] and len(marks) == 1

@@ -262,6 +262,12 @@ in memory for recent deliveries. There is no extra raw transcript archive.
 
 ## Switch between cloud and local dictation
 
+The native model picker is in `depose dictation recover` under **Models**.
+The matching CLI accepts a setup name or an exact catalog file model ID,
+for example `depose dictation route set openrouter:microsoft/mai-transcribe-2`.
+The selection is stored separately from the settings file. Use
+`depose dictation route reset` to return to the configured default.
+
 For one fast local take, run `depose model install fast` once, then use
 `depose dictation start --fast` and the usual `depose dictation stop`.
 A separate push-to-talk binding can pair `depose-dictation-edge start-fast`
@@ -328,6 +334,14 @@ window to keep the original destination in place.
   file setup. This selection applies only to the retry. Review the saved
   result before choosing whether to paste. Closing the window leaves a
   queued retry running without automatic delivery.
+- **Models** changes future recordings. Choose **Cloud**, **On device**,
+  or **Setups & live**, select a row, then choose **Use for new recordings**.
+  The file model list uses the same inventory and availability checks as
+  `depose model list`. A selected model stays pinned. Cloud dictation
+  requires a ZDR-qualified route. A local selection forbids network access.
+  Live sessions require an explicitly configured live setup. **Choose retry
+  model** on a recording only changes that one attempt. It never starts an
+  upload or changes the default.
 - **Tools** shows the current route and opens microphone selection, indicator
   customization or the dictation dictionary.
 

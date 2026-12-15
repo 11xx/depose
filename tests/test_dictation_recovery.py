@@ -172,3 +172,60 @@ def test_retired_transcript_remains_text_only(desk):
     ui.after_hide()
     drain(desk.service)
     assert desk.delivered == [("Private", "original")] and not desk.calls
+
+
+@pytest.mark.production_catalog
+def test_picker_default_retry_and_local_only_routes(desk, monkeypatch):
+    from depose import provider
+    from depose.intake_route import RouteSnapshot, resolve_snapshot
+
+    mai = "openrouter:microsoft/mai-transcribe-2"
+    scribe = "openrouter:elevenlabs/scribe-v2"
+    local = "local:faster-whisper:cuda:large-v3"
+    blocked = "openrouter:microsoft/mai-transcribe-2.5"
+    routes = desk.service.routes
+    rows = [{"id": name, "eligible": name != blocked} for name in (mai, local, scribe, blocked, "unlisted")]
+    monkeypatch.setattr(provider, "provider_list", lambda *_a, **_k: SimpleNamespace(data={"routes": rows, "next_cursor": None}))
+
+    def choose(ui, group, model):
+        click(ui, "models")
+        ui.loading.result(timeout=4)
+        assert ui.poll()
+        click(ui, group)
+        ui.view()
+        assert not any(r.selector == blocked for r, _ in ui.showing)
+        i = next(i for i, (r, _) in enumerate(ui.showing) if r.selector == model)
+        click(ui, f"pick:{i}")
+
+    take = desk.save()
+    ui = RecoveryEditor(desk.service, 1)
+    choose(ui, "cloud", mai)
+    assert routes.current()[0].setup == "live"
+    click(ui, "apply")
+    selected = routes.current()[0]
+    assert selected.selector == mai and selected.model_override
+    assert routes.show()["pinned_route"] == mai and selected.zdr and selected.network_eligible
+    assert RouteSnapshot.parse(selected.wire()) == selected
+    click(ui, "cancel")
+    click(ui, "row:0")
+    assert ui.route.selector == mai and not desk.calls
+    choose(ui, "cloud", scribe)
+    assert all(r.network_eligible for r, _ in ui.models)
+    click(ui, "apply")
+    assert ui.route.selector == scribe and routes.current()[0] == selected and not desk.calls
+    assert routes.retry(take, ui.route.selector) == ui.route
+    click(ui, "cancel")
+    choose(ui, "local", local)
+    click(ui, "apply")
+    snapshot = routes.current()[0]
+    request, policy, _ = resolve_snapshot(snapshot, "-")
+    assert request["routing.model"] == local and policy.offline and not policy.allow_cloud and not policy.fallback
+    assert not routes.retry(take.update(routing=snapshot)).network_eligible
+    assert all(not r.network_eligible for r, _ in routes.model_choices(take.update(routing=snapshot)))
+    with pytest.raises(IntakeError):
+        routes.set("openrouter:invalid/unknown")
+    assert routes.current()[0] == snapshot
+    choose(ui, "named", "live")
+    click(ui, "apply")
+    assert routes.current()[0].setup == "live"
+    assert routes.reset()["setup"] == "dictation"

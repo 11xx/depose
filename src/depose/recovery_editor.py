@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from datetime import UTC, datetime
 
 from . import _durability, settings
@@ -89,6 +90,7 @@ class RecoveryEditor:
         self.closed = self.pasting = self.waiting = False
         self.selected = self.player = self.route = None
         self.options = []
+        self.loading = self.choice = None
         self.text = self.message = self.duration = ""
         self.panel = "recent"
         self.refresh()
@@ -124,7 +126,9 @@ class RecoveryEditor:
     def _choices(self):
         routes = self.controller.routes
         original = self.selected.routing
-        names = [original.setup] if original else []
+        names = [original.selector] if original else []
+        with contextlib.suppress(IntakeError):
+            names.append(routes.current()[0].selector)
         names.extend(("dictation", "fast", *settings.read(routes.config).setups))
         options = []
         for setup in dict.fromkeys(names):
@@ -138,7 +142,7 @@ class RecoveryEditor:
     def _recent(self):
         self.body.append([button("all", "Recent", "normal" if self.attention else "active"),
                           button("attention", "Needs attention", "active" if self.attention else "normal"),
-                          button("tools", "Tools", width=94)])
+                          button("models", "Models", width=96), button("tools", "Tools", width=76)])
         self.body.append([dict(label("recorded", "RECORDED", "quiet", 20), width=160),
                           label("state", "STATUS", "quiet", 20)])
         start = self.page * _PAGE
@@ -178,11 +182,12 @@ class RecoveryEditor:
             self.footer.append(button("paste", "Paste text", "primary", disabled=self.target is None))
         else:
             self.body.extend([[label("no-text", "Audio saved · no transcript", "title", 40)],
-                              [label("hint", "Choose a file setup. Your default dictation route stays the same.", "quiet")]])
-            for i, route in enumerate(self.options):
-                self.body.append([button(f"setup:{i}", _route_name(route), "active" if route == self.route else "normal")])
-            if not self.options:
-                self.body.append([label("missing", "No compatible file setup. Check your dictation settings.", "error")])
+                              [label("hint", "Choose a file model for this recording only.", "quiet")]])
+            if self.route:
+                self.body.append([label("chosen", _route_name(self.route), "accent")])
+            self.body.append([button("models", "Choose retry model…")])
+            if not self.route:
+                self.body.append([label("missing", "Choose a compatible file model to retry.", "quiet")])
             elif self.route.network_eligible:
                 self.body.append([label("cloud", "This uploads the recording and may incur another charge." if row.exposed
                                         else "This uploads the recording and may incur a charge.", "error")])
@@ -190,23 +195,86 @@ class RecoveryEditor:
             else:
                 self.body.append([label("offline", "Runs locally without uploading audio.", "success")])
                 self.footer.append(button("retry", "Transcribe locally", "primary", 196))
-            if self.options:
+            if self.route:
                 self.body.append([label("review", "Review the result here before pasting.", "quiet")])
         if isinstance(row, Take):
             self.footer.insert(1, button("listen", "Stop audio" if self.player else "Play audio"))
         return "Saved recording"
+
+    def _open_models(self):
+        self.return_to = self.panel
+        self.choice = None
+        self.models = []
+        self.named = []
+        routes = self.controller.routes
+        take = self.selected if self.panel == "detail" else None
+        if take:
+            self.named = [(r, _route_name(r)) for r in self.options]
+        else:
+            for name in dict.fromkeys(("dictation", "fast", *settings.read(routes.config).setups)):
+                try:
+                    route, _ = routes._resolve(name)
+                except IntakeError:
+                    continue
+                self.named.append((route, _route_name(route)))
+        self.current = self.route if take else None
+        if not take:
+            with contextlib.suppress(IntakeError):
+                self.current = routes.current()[0]
+        self.group = "local" if self.current and not self.current.network_eligible else "cloud"
+        if not take and self.current and self.current.setup != "dictation" and not self.current.model_override:
+            self.group = "named"
+        self.panel = "models"
+        pending = self.loading = Future()
+
+        def observe():
+            try:
+                pending.set_result(routes.model_choices(take))
+            except Exception as exc:
+                pending.set_exception(exc)
+
+        threading.Thread(target=observe, name="dictation-models", daemon=True).start()
+
+    def _models_view(self):
+        retry = self.return_to == "detail"
+        groups = [("cloud", "Cloud"), ("local", "On device"), ("named", "Setups" if retry else "Setups & live")]
+        self.body.append([button(key, title, "active" if key == self.group else "normal")
+                          for key, title in groups])
+        self.body.append([label("current", "Current    " + (_route_name(self.current) if self.current else "None"), "quiet")])
+        if self.choice:
+            self.body.append([label("picked", "Selected    " + _route_name(self.choice), "accent")])
+            impact = "Cloud · audio leaves this device and charges may apply." if self.choice.network_eligible else (
+                "Local · audio stays on this device.")
+            self.body.append([label("impact", impact, "quiet")])
+            self.footer.append(button("apply", "Use for this retry" if retry else "Use for new recordings", "primary"))
+        self.showing = self.named if self.group == "named" else [
+            item for item in self.models if item[0].route_kind == self.group]
+        if self.group != "named" and self.loading:
+            self.body.append([label("load", "Checking available models…", "accent", 44)])
+        elif not self.showing:
+            self.body.append([label("none", "No compatible models available in this group.", "quiet", 44)])
+            if self.group == "local" and not (retry and self.selected.routing and self.selected.routing.network_eligible):
+                self.body.append([label("install", "Check local installations with depose model local.", "quiet")])
+        for i, (route, name) in enumerate(self.showing):
+            selected = self.choice or self.current
+            style = "active" if route == selected else "normal"
+            self.body.append([button(f"pick:{i}", name, style, height=38)])
+        return "Retry model" if retry else "Dictation model"
 
     def view(self, op="update", ack=0, light=False):
         self.body = []
         self.footer = [button("cancel", "Back")]
         if self.panel == "recent":
             title = self._recent()
+        elif self.panel == "models":
+            title = self._models_view()
         elif self.panel == "tools":
             title = "Dictation tools"
             route = self.controller.routes.show()
             self.body.extend([[label("route", "Current setup", "title", 36)],
                               [label("name", route.get("setup") or "Unavailable", "accent")],
                               [label("model", route.get("pinned_route") or route.get("route_kind") or "Check settings", "quiet")],
+                              [button("models", "Choose dictation model", height=46)],
                               [button("mic", "Choose microphone", height=46)],
                               [button("indicator", "Customize indicator & live captions", height=46)],
                               [button("dictionary", "Open dictation dictionary", height=46)]])
@@ -237,7 +305,15 @@ class RecoveryEditor:
                                            stdin=audio, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def poll(self):
-        if self.player and self.player.poll() is not None:
+        if self.loading:
+            if not self.loading.done():
+                return False
+            try:
+                self.models = self.loading.result()
+            except Exception:
+                self.message = "Could not check model availability. Named setups are still available."
+            self.loading = None
+        elif self.player and self.player.poll() is not None:
             if self.player.returncode:
                 self.message = "Audio playback failed."
             self.player = None
@@ -275,7 +351,10 @@ class RecoveryEditor:
         self.stop_audio()
         try:
             if key == "cancel":
-                if self.panel == "recent":
+                if self.panel == "models":
+                    self.panel = self.return_to
+                    self.loading = None
+                elif self.panel == "recent":
                     self.closed = True
                 else:
                     self.waiting = False
@@ -290,8 +369,20 @@ class RecoveryEditor:
                 self.page += 1 if key == "next" else -1
             elif key.startswith("row:"):
                 self._load(self.rows[self.page * _PAGE + int(key[4:])])
-            elif key.startswith("setup:"):
-                self.route = self.options[int(key[6:])]
+            elif key == "models":
+                self._open_models()
+            elif key in ("cloud", "local", "named"):
+                self.group, self.choice = key, None
+            elif key.startswith("pick:"):
+                self.choice = self.showing[int(key[5:])][0]
+            elif key == "apply":
+                if self.return_to == "detail":
+                    self.route = self.choice
+                else:
+                    self.controller.routes.set(self.choice.selector, expected=self.choice)
+                    self.return_to = "tools"
+                self.panel = self.return_to
+                self.loading = None
             elif key == "listen" and not playing:
                 self._play()
             elif key == "retry":

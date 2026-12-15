@@ -136,7 +136,7 @@ class Helper:
                     else:
                         session = Editor(self.sources, epoch + 1)
                 _send(channel, session.view("show", light=self._light()))
-            polling = self.recovery and session and (session.waiting or session.player)
+            polling = self.recovery and session and (session.waiting or session.player or session.loading)
             readable, _, _ = select.select([self.reader, channel], [], [], .2 if polling else None)
             if polling and session.poll():
                 _send(channel, session.view(light=self._light()))

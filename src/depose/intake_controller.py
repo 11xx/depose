@@ -165,7 +165,7 @@ class Controller:
             take = self.history.read(selected.id)
             if take != selected or take.state not in ("failed", "interrupted") or take.text():
                 raise IntakeError("Recording changed. Refresh and select it again.")
-            actual = self.routes.retry(take, route.setup, accept_network=route.network_eligible)
+            actual = self.routes.retry(take, route.selector, accept_network=route.network_eligible)
             if actual != route:
                 raise IntakeError("Setup changed. Review the new route before retrying.")
             self._begin_delivery(take.id)
