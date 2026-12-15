@@ -1,4 +1,4 @@
-"""Warm native dictionary window with a private, event-driven editor session."""
+"""Native dictionary and recovery windows with private, event-driven sessions."""
 from __future__ import annotations
 
 import contextvars
@@ -21,14 +21,14 @@ _MAX_FRAME = 4 * 1024 * 1024
 _PROGRAM = "depose-dictionary-helper"
 
 
-def _start():
+def _start(*options):
     binary = shutil.which(Path(sys.argv[0]).absolute().with_name(_PROGRAM)) or shutil.which(_PROGRAM)
     if not binary:
         raise FileNotFoundError(_PROGRAM)
     parent, child = socket.socketpair()
     try:
         with child:
-            proc = subprocess.Popen([binary, str(child.fileno())], pass_fds=(child.fileno(),),
+            proc = subprocess.Popen([binary, str(child.fileno()), *options], pass_fds=(child.fileno(),),
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, env={k: v for k, v in os.environ.items()
                                                                    if not k.endswith("_API_KEY")})
@@ -49,13 +49,16 @@ def _send(channel, view):
 class Helper:
     """The recorder only queues edges. A separate thread owns the child and all private text."""
 
-    def __init__(self, sources):
+    def __init__(self, sources, *, recovery=None):
+        self.recovery = recovery
+        self.kind = "recovery" if recovery else "dictionary"
         self.sources = sources
+        self._session = None
         self.reader, self.sender = socket.socketpair()
         self.sender.setblocking(False)
         self.done = threading.Event()
         self.thread = threading.Thread(target=contextvars.copy_context().run, args=(self._run,),
-                                       name="dictation-dictionary", daemon=True)
+                                       name=f"dictation-{self.kind}", daemon=True)
 
     def warm(self):
         self.thread.start()
@@ -76,27 +79,30 @@ class Helper:
         self.reader.close()
 
     def _feedback(self, success):
-        controller = self.sources.controller
+        controller = self.recovery or self.sources.controller
         with controller.lock:
             if not controller.active and not controller.jobs:
                 if success:
                     controller._show("delivered", text="Dictionary updated")
                 else:
-                    controller._show("failed", text="Dictionary unavailable")
+                    controller._show("failed", text="History unavailable" if self.recovery else "Dictionary unavailable")
 
     def _light(self):
-        return getattr(self.sources.controller.indicator, "theme", {}).get("scheme") == "light"
+        return getattr((self.recovery or self.sources.controller).indicator, "theme", {}).get("scheme") == "light"
 
     def _run(self):
         opening = False
         while not self.done.is_set():
             proc = None
             try:
-                proc, channel = _start()
+                proc, channel = _start("--recovery") if self.recovery else _start()
                 try:
                     with channel:
                         self._serve(channel, opening)
                 finally:
+                    if self.recovery and self._session:
+                        self._session.stop_audio()
+                        self._session = None
                     try:
                         proc.wait(timeout=1)
                     except subprocess.TimeoutExpired:
@@ -106,7 +112,7 @@ class Helper:
                 if not self.done.is_set():
                     code = getattr(proc, "returncode", None) if proc is not None else None
                     detail = f"exit {code}" if code not in (None, 0) else type(exc).__name__
-                    print(f"Dictation dictionary helper unavailable ({detail})", file=sys.stderr, flush=True)
+                    print(f"Dictation {self.kind} helper unavailable ({detail})", file=sys.stderr, flush=True)
                     if opening or getattr(self, "_visible", False):
                         self._feedback(False)
             if self.done.is_set() or not self.reader.recv(4096):
@@ -124,9 +130,16 @@ class Helper:
                 self._visible = True
                 started = time.monotonic_ns()
                 if session is None:
-                    session = Editor(self.sources, epoch + 1)
+                    if self.recovery:
+                        from .recovery_editor import RecoveryEditor
+                        session = self._session = RecoveryEditor(self.recovery, epoch + 1)
+                    else:
+                        session = Editor(self.sources, epoch + 1)
                 _send(channel, session.view("show", light=self._light()))
-            readable, _, _ = select.select([self.reader, channel], [], [])
+            polling = self.recovery and session and (session.waiting or session.player)
+            readable, _, _ = select.select([self.reader, channel], [], [], .2 if polling else None)
+            if polling and session.poll():
+                _send(channel, session.view(light=self._light()))
             if self.reader in readable:
                 if not self.reader.recv(4096):
                     return
@@ -146,16 +159,18 @@ class Helper:
                     continue
                 if event.get("action") == "shown":
                     elapsed = (time.monotonic_ns() - started) / 1_000_000
-                    print(json.dumps({"dictionary_open_ms": round(elapsed, 2)}), file=sys.stderr, flush=True)
+                    print(json.dumps({f"{self.kind}_open_ms": round(elapsed, 2)}), file=sys.stderr, flush=True)
                     continue
                 session.event(event)
                 if session.closed:
                     self._visible = False
                     epoch = session.epoch
-                    session = None
                     _send(channel, {"op": "hide"})
-                    if event["id"] != "cancel":
+                    if self.recovery:
+                        session.after_hide()
+                    elif event["id"] != "cancel":
                         self._feedback(True)
+                    session = self._session = None
                 else:
                     _send(channel, session.view(ack=event["seq"], light=self._light()))
                 del event

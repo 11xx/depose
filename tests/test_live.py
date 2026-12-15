@@ -870,3 +870,74 @@ def test_live_key_failure_guides_recovery_without_replay(recorder, monkeypatch, 
         assert not retries and not r.connected and not r.pasted
     finally:
         notifier.close()
+
+
+def test_minute_plus_stream_keeps_one_connection_and_pastes_only_complete_text(recorder, monkeypatch):
+    r = recorder
+    frames = 0
+    commits = []
+    chunks = queue.Queue()
+    original = r.peer.send
+
+    def reply(payload):
+        nonlocal frames
+        frame = json.loads(payload)
+        frames += len(base64.b64decode(frame["audio_base_64"]))
+        if frame["commit"]:
+            commits.append(f"Part {len(commits) + 1}")
+            r.peer.final = {"message_type": "committed_transcript", "text": commits[-1]}
+        original(payload)
+        if frame["commit"]:
+            chunks.put(True)
+
+    r.peer.send = reply
+    block = bytes(24 * 96000)
+    monkeypatch.setattr("test_live.PCM", block)
+    identifier = r.controller.start()["id"]
+    session = r.controller.live[identifier]
+    try:
+        for _ in range(3):
+            assert chunks.get(timeout=3)
+            assert not r.pasted and not r.history.read(identifier).text()
+            session.audio.feed(block)
+        assert chunks.get(timeout=3)
+    finally:
+        r.controller.stop()
+    take = finish(r, identifier)
+    assert frames == 4 * len(block) + 2
+    assert len(r.connected) == 1 and len(commits) == 5
+    assert take.text() == " ".join(commits) and r.pasted == [(take.text(), "target")]
+
+
+@pytest.mark.parametrize("ceiling", ["request", "daily", "none"])
+def test_live_renewal_respects_time_and_both_limits(monkeypatch, ceiling):
+    now = [0]
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    request = ".005" if ceiling == "request" else None
+    daily = ".005" if ceiling == "daily" else None
+    budget = live._SessionBudget(request, daily)
+    budget.daily.reserve(live._RESERVE)
+    now[0] = 59
+    budget.check()
+    assert budget.cost == live._RESERVE
+    now[0] = 61
+    budget.check()
+    if ceiling != "none":
+        assert budget.cost == live._RESERVE
+        now[0] = 65
+        with pytest.raises(live.LiveError, match="cost-ceiling-exceeded"):
+            budget.check()
+        return
+    assert budget.cost == live.Decimal(".0066")
+    for second in range(62, 1793):
+        now[0] = second
+        budget.check()
+    assert budget.cost == live.Decimal(".11")
+    now[0] = 1793
+    interrupted = []
+    budget.watch(lambda: interrupted.append(True))
+    assert interrupted == [True]
+    with pytest.raises(live.LiveError, match="live-session-limit"):
+        budget.check()
+    ledger, = (live.usage._directory() / "dictation-exposure").iterdir()
+    assert live.Decimal(ledger.read_text()) == budget.cost

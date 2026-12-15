@@ -57,6 +57,8 @@ def _handle(conn, controller):
             if type(tick) is not int or tick < 0:
                 raise ValueError
             result = controller.key(action, tick)
+        elif action == "recover" and set(command) == {"action"}:
+            result = controller.open_recovery()
         elif action in TEACHING_ACTIONS and set(command) == {"action"}:
             result = controller.teach(action)
         elif action == "paste" and set(command) == {"action"}:
@@ -516,7 +518,7 @@ def main(argv):
         prog="depose dictation",
         description="Capture, transcribe and recover desktop dictation",
         epilog=(
-            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|stop|paste|dictionary|collect` "
+            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|stop|paste|recover|dictionary|collect` "
             "(installed beside `depose` by `make install-dictation`). "
             + CONFIG_HELP
         ),
@@ -533,6 +535,7 @@ def main(argv):
     latency = subs.add_parser("latency", help="Summarize recent key-to-paste timings from the user journal")
     latency.add_argument("--limit", type=int, default=50, help="Number of recent journal events (default 50)")
     latency.add_argument("--json", action="store_true")
+    subs.add_parser("recover", help="Open saved dictations to review, retry or paste")
     subs.add_parser("dictionary", help="Open the dictation dictionary and review edits")
     subs.add_parser("collect", help="Queue edits from freshly selected dictation for review")
     retry = subs.add_parser("retry", help="Retry a saved take in the focused window")
@@ -593,7 +596,7 @@ def main(argv):
             command = {"action": f"model-{args.model_action}"}
             if args.model_action == "preload" and args.fast:
                 command = {"action": "model-preload-fast"}
-        if args.action in ("start", "stop", "cancel", "status", *TEACHING_ACTIONS):
+        if args.action in ("start", "stop", "cancel", "status", "recover", *TEACHING_ACTIONS):
             return edge("start-fast" if args.action == "start" and args.fast else args.action)
         if args.action == "retry":
             command["id"] = args.id

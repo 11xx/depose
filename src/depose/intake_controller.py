@@ -45,6 +45,7 @@ _CAPTURE_FAILURES = {
 
 
 _LIVE_FAILURES = {
+    "live-session-limit": "Live session limit",
     "live-connect-timeout": "Live connection timed out",
     "live-connect-failed": "Live connection failed",
     "live-start-timeout": "Scribe startup timed out",
@@ -126,7 +127,7 @@ class Controller:
         self.failed_targets = {}
         self.retired_transcript = None
         self.last_paste = None
-        self.sources = self.helper = None
+        self.sources = self.helper = self.recovery = None
         self.lock = threading.RLock()
         self.last_key = (-1, "")
         self.processing = ThreadPoolExecutor(1, thread_name_prefix="dictation-delivery")
@@ -145,6 +146,42 @@ class Controller:
         except Exception:
             # A missing helper must leave dictation and reinsertion usable.
             pass
+
+    def open_recovery(self):
+        from .teaching import Helper
+
+        with self.lock:
+            if self.recovery is None:
+                self.recovery = Helper(None, recovery=self)
+                self.recovery.warm()
+            self.recovery.open()
+        return {"state": "queued"}
+
+    def retry_for_review(self, selected, route):
+        """Queue only the confirmed recording and file route. Delivery is a separate action."""
+        with self.lock:
+            if self.active or self.jobs:
+                raise IntakeError("Wait for the current dictation to finish.")
+            take = self.history.read(selected.id)
+            if take != selected or take.state not in ("failed", "interrupted") or take.text():
+                raise IntakeError("Recording changed. Refresh and select it again.")
+            actual = self.routes.retry(take, route.setup, accept_network=route.network_eligible)
+            if actual != route:
+                raise IntakeError("Setup changed. Review the new route before retrying.")
+            self._begin_delivery(take.id)
+            self.processing.submit(self._work, take, None, None, routing=route, review=True)
+
+    def paste_review(self, selected, text, target):
+        with self.lock:
+            if self.active or self.jobs or target is None or self.focus() != target:
+                raise IntakeError("Focus changed or dictation is busy.")
+            retired = self.retired_transcript
+            if retired is not None and selected == retired and retired.text == text:
+                return self._queue_paste(retired.id, target, retired=retired)
+            take = self.history.read(selected.id)
+            if take != selected or not text or take.text() != text:
+                raise IntakeError("Transcript changed. Select it again.")
+            return self._queue_paste(take.id, target)
 
     def teach(self, action):
         if action == "collect" and self.sources:
@@ -474,7 +511,8 @@ class Controller:
             except Exception:
                 pass
 
-    def _work(self, take, target, sealing, checkpoint=None, from_unlock=False, *, routing=None, prepare=None, live=None):
+    def _work(self, take, target, sealing, checkpoint=None, from_unlock=False, *, routing=None, prepare=None,
+              live=None, review=False):
         issue = "recording-incomplete"
         detail = None
         edits = None
@@ -508,6 +546,8 @@ class Controller:
                 if live:
                     take = live.wait()
             text = take.text() if sealing is None else None
+            if review and text:
+                raise IntakeError("Transcript already available")
             if not text:
                 if audio is None:
                     issue = "recording-incomplete"
@@ -515,7 +555,7 @@ class Controller:
                     if audio is None:
                         raise IntakeError("No playable Opus pages")
                 if sealing is None:
-                    take = take.update(state="processing", issue="", paste_on_text=True, routing=take.routing or routing)
+                    take = take.update(state="processing", issue="", paste_on_text=not review, routing=take.routing or routing)
                 if self.routes and sealing is not None and take.routing is None:
                     issue = "settings"
                     raise IntakeError("No route was validated for this recording")
@@ -556,9 +596,18 @@ class Controller:
                 if not text or not text.strip():
                     raise IntakeError("empty-transcript")
                 issue = "transcript-storage-failed"
-                # The durable manifest already requests paste on publication of this text.
                 take.save_text(text)
                 clock["saved"] = time.monotonic_ns()
+                if review:
+                    take.update(state="ready", issue="")
+                    issue = "transcript-ready"
+                    if self.sources and take.keep:
+                        self.sources.available(take.id)
+                    self._clear_credential_notice()
+                    with self.lock:
+                        if not self.active and self.visible_take == take.id:
+                            self._show("delivered", text="Transcript ready · review before pasting")
+                    return
                 if self.sources and not live:
                     try:
                         edits = getattr(self.engine, "last_edits", None)
@@ -630,6 +679,8 @@ class Controller:
                                        "cost-ceiling-exceeded": "Spend limit · audio saved"}.get(issue, "Check saved take")
                         self._show("failed", text=message)
                 if issue in _CREDENTIAL_ISSUES:
+                    if review:
+                        detail = {**(detail or {}), "review": True}
                     self._notify_credential(take.id, issue, detail)
                 elif from_unlock and issue == "paste-focus-changed":
                     self._notify_unlocked_saved()
@@ -738,6 +789,8 @@ class Controller:
         self.checkpoints.shutdown(wait=True)
         self.finalizing.shutdown(wait=True)
         self.processing.shutdown(wait=True)
+        if self.recovery:
+            self.recovery.close()
         if self.helper:
             try:
                 self.helper.close()

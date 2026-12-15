@@ -1,0 +1,174 @@
+"""Saved-take actions use private storage, synthetic capture and a fake engine."""
+import json
+import socket
+from types import SimpleNamespace
+
+import pytest
+
+from depose import cli, intake_client, recovery_editor, teaching
+from depose.intake_client import IntakeError
+from depose.intake_route import Routes
+from depose.recovery_editor import RecoveryEditor
+from test_native_intake import controller, drain
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    service = controller(tmp_path)
+    config = tmp_path / "config.toml"
+    config.write_text('[dictation]\nlive_zdr_workspace=true\n[setups.live.routing]\n'
+                      'model="openrouter:elevenlabs/scribe-v3-live"\n')
+    service.routes = Routes(tmp_path / "state", config=config)
+    service.routes.set("live")
+    monkeypatch.setattr(recovery_editor, "_duration", lambda _: "1:41")
+    delivered = []
+    service.paste = lambda *args: delivered.append(args)
+    calls = []
+
+    def fake(audio, expose, *, routing):
+        if routing.network_eligible:
+            expose()
+        calls.append((audio, routing.setup))
+        return "Recovered private text"
+
+    service.engine.transcribe = fake
+
+    def save(state="failed", *, text=None, local=False, exposed=True, issue="partial"):
+        route, _ = service.routes.fast() if local else service.routes.current()
+        take = service.history.new(True)
+        take.audio.write_bytes(b"fixture")
+        if text:
+            take.save_text(text)
+        return take.update(state=state, issue=issue, routing=route, exposed=exposed)
+
+    try:
+        yield SimpleNamespace(service=service, delivered=delivered, calls=calls, save=save)
+    finally:
+        service.close()
+
+
+def click(ui, key):
+    ui.view()
+    assert key in ui.buttons
+    ui.event(dict(epoch=ui.epoch, action="click", id=key))
+
+
+def test_retry_is_explicit_once_reviewed_and_never_pastes_on_completion(desk):
+    take = desk.save()
+    ui = RecoveryEditor(desk.service, 1)
+    click(ui, "row:0")
+    view = ui.view()
+    assert "may incur another charge" in str(view)
+    assert ui.route.setup == "dictation" and not desk.calls
+    event = dict(epoch=ui.epoch, action="click", id="retry")
+    ui.event(event)
+    ui.event(event)
+    drain(desk.service)
+    assert ui.poll()
+    assert desk.calls == [(take.audio, "dictation")] and not desk.delivered
+    saved = desk.service.history.read(take.id)
+    assert saved.state == "ready" and not saved.paste_on_text
+    assert desk.service.routes.current()[0].setup == "live"
+    assert "Recovered private text" in str(ui.view()) and "retry" not in ui.buttons
+    click(ui, "paste")
+    assert not desk.delivered
+    ui.after_hide()
+    drain(desk.service)
+    assert desk.delivered == [("Recovered private text", "original")] and len(desk.calls) == 1
+
+
+@pytest.mark.production_catalog
+def test_local_retry_and_stale_route_never_upload(desk, monkeypatch):
+    take = desk.save(local=True, exposed=False)
+    ui = RecoveryEditor(desk.service, 1)
+    click(ui, "row:0")
+    assert ui.options and all(not option.network_eligible for option in ui.options)
+    assert "Transcribe locally" in str(ui.view())
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.service.routes, "retry", lambda *_a, **_k: desk.service.routes.current()[0])
+        click(ui, "retry")
+        assert "changed" in ui.message and not desk.calls
+    click(ui, "retry")
+    drain(desk.service)
+    assert desk.calls == [(take.audio, "fast")] and not desk.delivered
+    assert not desk.service.history.read(take.id).exposed
+
+
+def test_history_filters_without_disclosing_text_and_guards_focus(desk):
+    saved = desk.save(state="ready", text="private words", issue="paste-focus-changed")
+    for _ in range(9):
+        desk.save(state="dispatched", text="already pasted", issue="")
+    ui = RecoveryEditor(desk.service, 1)
+    assert "already pasted" not in str(ui.view())
+    click(ui, "next")
+    assert ui.page == 1
+    click(ui, "attention")
+    assert ui.rows == [saved] and "private words" not in str(ui.view())
+    click(ui, "row:0")
+    assert "private words" in str(ui.view()) and "retry" not in ui.buttons
+    click(ui, "paste")
+    desk.service.focus = lambda: "other"
+    with pytest.raises(IntakeError):
+        desk.service.paste_review(saved, "private words", ui.target)
+    saved.save_text("changed")
+    with pytest.raises(IntakeError):
+        desk.service.paste_review(saved, "private words", "other")
+    assert not desk.calls and not desk.delivered
+
+
+def test_recovery_window_and_fast_edge_do_not_launch_a_retry(desk, monkeypatch):
+    desk.save()
+    first, second = socket.socketpair()
+    second.settimeout(3)
+
+    def start(option):
+        assert option == "--recovery"
+        return SimpleNamespace(wait=lambda timeout: None), first
+
+    monkeypatch.setattr(teaching, "_start", start)
+    events = []
+    monkeypatch.setattr(intake_client, "edge", lambda key: events.append(key) or 0)
+    assert cli.main(["dictation", "recover"]) == 0 and events == ["recover"]
+    with second, second.makefile("rb") as reader:
+        assert desk.service.open_recovery() == {"state": "queued"}
+        history = json.loads(reader.readline())
+        assert history["op"] == "show" and history["title"] == "Dictation history"
+        second.sendall(json.dumps(dict(epoch=history["epoch"], seq=1, id="cancel", action="click")).encode() + b"\n")
+        assert json.loads(reader.readline()) == {"op": "hide"}
+        assert not desk.calls and not desk.delivered
+        desk.service.recovery.close()
+        desk.service.recovery = None
+
+
+def test_failed_retry_can_be_reopened_without_another_upload(desk):
+    take = desk.save()
+    ui = RecoveryEditor(desk.service, 1)
+    click(ui, "row:0")
+
+    def failure(_audio, expose, **kwargs):
+        expose()
+        desk.calls.append(1)
+        raise IntakeError("synthetic failure")
+
+    desk.service.engine.transcribe = failure
+    click(ui, "retry")
+    drain(desk.service)
+    assert ui.poll() and len(desk.calls) == 1
+    assert take.audio.exists() and not take.text() and not desk.delivered
+    assert "may incur another charge" in str(ui.view())
+    click(ui, "cancel")
+    click(ui, "row:0")
+    assert desk.calls == [1]
+
+
+def test_retired_transcript_remains_text_only(desk):
+    take = desk.save(state="ready", text="Private", issue="").update(keep=False)
+    desk.service._record_delivery(take, "Private")
+    ui = RecoveryEditor(desk.service, 1)
+    assert "Private" not in str(ui.view())
+    click(ui, "row:0")
+    assert "Private" in str(ui.view()) and "listen" not in ui.buttons and "retry" not in ui.buttons
+    click(ui, "paste")
+    ui.after_hide()
+    drain(desk.service)
+    assert desk.delivered == [("Private", "original")] and not desk.calls

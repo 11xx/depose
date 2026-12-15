@@ -58,6 +58,7 @@ Bind push-to-talk keys to the native `depose-dictation-edge` helper installed be
 depose-dictation-edge start   # key press
 depose-dictation-edge stop    # key release
 depose-dictation-edge paste   # reinsert the latest transcript in the focused field
+depose-dictation-edge recover     # open recording history, retry and paste
 depose-dictation-edge dictionary  # open the dictation dictionary
 depose-dictation-edge collect     # collect edits from a fresh selection
 ```
@@ -148,19 +149,24 @@ upload. To retry, select a cloud file setup explicitly, for example
 `depose dictation retry TAKE_ID --setup dictation --accept-possible-charge`.
 Use that flag only when a further charge is acceptable.
 
-Live takes support up to 60 seconds of audio. A 30-second memory buffer
-preserves the opening words during setup. Depose allows up to 15 seconds
-to open the connection, 10 seconds for the Scribe acknowledgement and five
-seconds for a final response, subject to a 65-second overall session limit.
-The indicator distinguishes connection, startup, access, balance and final
-response failures. Only predefined failure categories enter the take record
-and recorder journal. Provider response bodies stay private.
+Depose accepts up to 29 minutes of audio per live take when budget permits.
+The [OpenRouter session limit](https://openrouter.ai/docs/guides/overview/multimodal/realtime#limits)
+is 30 minutes. The remaining time allows for startup and finalization.
+A 30-second buffer protects against short interruptions in sending audio.
+The connection has 15 seconds to open, Scribe has 10 seconds to acknowledge
+startup and each requested segment commit has five seconds to return.
+Only a complete final transcript is eligible for delivery. A limit or network
+failure leaves the local recording available in [history](#dictation-history).
 
-Depose reserves 72 seconds including shutdown margin
-($0.0044 at $0.22 per session hour) against both request and daily limits.
-The daily ledger retains that conservative estimate after a connection attempt.
-The provider bills connection time including silence and may temporarily
-hold $0.50 of balance. A local timeout cannot guarantee a provider's final bill.
+The initial authorization covers 72 seconds including a seven-second
+shutdown margin ($0.0044 at $0.22 per session hour). After the first minute,
+Depose reserves another 36 seconds ($0.0022) at a time for the same
+connection. Both the request ceiling and the daily ledger must allow each
+extension. A refusal leaves the current authorized window available for
+finalization. The daily ledger retains the conservative cumulative estimate
+after a connection attempt. Connection time includes silence. The provider
+may temporarily hold $0.50 of balance. A local timeout cannot guarantee a
+provider's final bill.
 
 ### Programmatic consumption
 
@@ -300,6 +306,31 @@ and reports a settings issue. Local dictation refuses network dispatch,
 including retries when the model cannot run. This selection applies to the
 desktop recorder. HTTP clients continue to select their setup in each request.
 
+## Dictation history
+
+Open `depose dictation recover` from a compositor shortcut while the desired
+destination has focus. The native window uses the installed dictionary
+helper in recovery mode. Float and center the `depose-dictation-recovery`
+window to keep the original destination in place.
+
+- **Recent** lists private takes by local time and status. **Needs attention**
+  filters out successful deliveries. Use the arrow keys or Tab to navigate,
+  Enter to choose, and Escape to go back or close. Transcript text appears
+  only after choosing a take. **Play audio** uses FFplay on the local file.
+- **Paste text** inserts the selected transcript without transcription.
+  The window closes first. Delivery requires the original window to regain
+  focus and the transcript to remain unchanged. Check for an existing paste
+  before repeating a delivery with uncertain status.
+- For audio without text, choose a compatible file setup and select
+  **Transcribe locally** or **Upload & transcribe**. The upload button
+  authorizes that cloud attempt, including a possible repeat charge. A
+  recorded local route stays local and a recorded cloud route uses a cloud
+  file setup. This selection applies only to the retry. Review the saved
+  result before choosing whether to paste. Closing the window leaves a
+  queued retry running without automatic delivery.
+- **Tools** shows the current route and opens microphone selection, indicator
+  customization or the dictation dictionary.
+
 ## Recordings, transcripts and retry
 
 Each take has a private directory under `$XDG_STATE_HOME/depose/dictation` (default `~/.local/state/depose/dictation`). `audio.opus` is mono Ogg Opus targeting 24 kb/s. Audio is encoded while the key is down. A sealed fresh take uses the captured PCM peak for silence detection. Recovered and external audio are checked after decoding. The engine can send compatible short recordings as captured, and applies the route's chunk planner to longer files. The transcript on disk contains the text offered for paste, including dictionary corrections.
@@ -343,9 +374,9 @@ passphrase in the system prompt. A locked desktop keyring has its own
 desktop notifications are unavailable.
 
 Unlocking prepares the next live recording. Audio from the failed take
-stays local. To transcribe that recording separately, use the explicit
-[file retry procedure](#delivery-cancellation-and-cost) with a cloud
-file setup. A missing key, a store timeout and provider rejection have
+stays local. To transcribe that recording separately, use
+[dictation history](#dictation-history) or the explicit
+[file retry command](#delivery-cancellation-and-cost). A missing key, a store timeout and provider rejection have
 separate messages. Only an explicit unlock action starts a prompt.
 
 For file dictation, notification servers with action support offer

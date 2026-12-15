@@ -647,6 +647,7 @@ def test_native_edge_pdeath_and_audio_helpers_build_strict_and_round_trip(tmp_pa
         {"id": "take-1", "state": "finishing"},
         {"state": "idle", "recording": None, "pending": []},
         {"id": "take-1", "state": "queued"},
+        {"state": "queued"},
         {"error": "No transcript available to reinsert"},
     ]
 
@@ -670,6 +671,7 @@ def test_native_edge_pdeath_and_audio_helpers_build_strict_and_round_trip(tmp_pa
             ("stop", replies[1]),
             ("status", replies[2]),
             ("paste", replies[3]),
+            ("recover", replies[4]),
         ):
             res = subprocess.run([edge, action], env=env, capture_output=True, text=True, check=True)
             assert json.loads(res.stdout) == expected
@@ -683,5 +685,6 @@ def test_native_edge_pdeath_and_audio_helpers_build_strict_and_round_trip(tmp_pa
     assert received[1]["action"] == "stop" and type(received[1]["edge_tick"]) is int and received[1]["edge_tick"] >= 0
     assert received[2] == {"action": "status"}
     assert received[3] == {"action": "paste"}
-    assert received[4] == {"action": "paste"}
+    assert received[4] == {"action": "recover"}
+    assert received[5] == {"action": "paste"}
 

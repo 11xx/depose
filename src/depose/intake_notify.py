@@ -45,7 +45,7 @@ def format_credential_notice(issue: str, detail: dict | None, *, retry_after_can
     reason = info.get("reason")
 
     if issue == "credential-store-locked":
-        live = info.get("live")
+        unlock_only = info.get("live") or info.get("review")
         if reason == "store-timeout":
             summary = "Key store timed out"
             cause = f"The key store for {provider}{where} did not respond in time."
@@ -65,10 +65,11 @@ def format_credential_notice(issue: str, detail: dict | None, *, retry_after_can
         if not backend:
             actions = []
             saved = "Audio saved locally. To identify the affected key, run"
-        elif live:
+        elif unlock_only:
             label = {"pass": "Unlock GPG", "secret-service": "Unlock keyring"}.get(store_kind, "Unlock store")
             actions = [("unlock", label)]
-            saved = "Audio saved locally. To unlock for your next recording, run"
+            saved = ("Audio saved locally. To unlock for your next recording, run" if info.get("live")
+                     else "Audio saved locally. Unlock before retrying in history. Run")
         else:
             actions = [("unlock-retry", "Unlock & retry"), ("unlock", "Unlock only")]
             saved = "Audio saved locally. To unlock, run"
@@ -384,7 +385,9 @@ class CredentialNotifier:
             provider = _provider_name(info.get("backend"))
             where = f" ({info['store_label']})" if info.get("store_label") else ""
             body = f"{provider} key{where} is unlocked. Dictation is ready."
-            if info.get("live"):
+            if info.get("review"):
+                body = f"{provider} key unlocked. Return to dictation history to retry."
+            elif info.get("live"):
                 body = f"{provider} is ready for your next recording. Previous audio is saved locally."
             nid = self._bus.notify(replaces_id=self._active_id, icon="dialog-information",
                                    summary="Depose: Key store unlocked", body=body,
@@ -429,7 +432,7 @@ class CredentialNotifier:
             return
         take_id, detail = context
         retry = action_key == "unlock-retry"
-        if not detail or (retry and detail.get("live")):
+        if not detail or (retry and (detail.get("live") or detail.get("review"))):
             return
         backend = credential_backend(detail)
         if not backend:

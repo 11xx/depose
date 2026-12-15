@@ -412,9 +412,10 @@ static bool snapshot(app *a, const char *path) {
 
 int main(int argc, char **argv) {
     bool capture = argc == 3 && !strcmp(argv[1], "--render");
+    bool recovery = argc == 3 && !strcmp(argv[2], "--recovery");
     int fd = -1;
     if (!capture) {
-        if (argc != 2) {
+        if (argc != 2 && !recovery) {
             return EXIT_FAILURE;
         }
         char *end = NULL;
@@ -429,7 +430,10 @@ int main(int argc, char **argv) {
     }
     app a = {0};
     if (!capture) {
-        const ush_desktop_app metadata = {.name = "Dictation dictionary", .id = "depose-dictionary-helper"};
+        const ush_desktop_app metadata = {
+            .name = recovery ? "Dictation history" : "Dictation dictionary",
+            .id = recovery ? "depose-dictation-recovery" : "depose-dictionary-helper",
+        };
         ush_desktop_prepare(&metadata);
         SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
         if (!SDL_Init(SDL_INIT_VIDEO)) {

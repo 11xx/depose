@@ -1,0 +1,332 @@
+"""Private recording review. Only a confirmed file retry may send audio."""
+from __future__ import annotations
+
+import contextlib
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import UTC, datetime
+
+from . import _durability, settings
+from .domain import ProviderFailure
+from .intake_client import IntakeError
+from .intake_store import Take
+from .private_state import check_private, private_directory
+from .teaching_editor import button, label
+
+_PAGE = 8
+_ISSUES = {
+    "partial": "Incomplete transcript",
+    "live-session-limit": "Live session limit",
+    "credential-store-locked": "Key store locked",
+    "credential-unavailable": "Key unavailable",
+    "credential-rejected": "Key rejected",
+    "cost-ceiling-exceeded": "Spend limit",
+    "cost-unverifiable": "Price unavailable",
+    "live-disconnected": "Disconnected",
+    "dispatch-indeterminate": "Reply missing",
+    "paste-focus-changed": "Focus changed",
+    "paste-unconfirmed": "Check for duplicate",
+    "service-interrupted": "Interrupted",
+    "cancelled": "Cancelled",
+}
+_TOOLS = {"mic": ("mic", "pick"), "indicator": ("indicator", "customize")}
+
+
+def _when(identifier):
+    stamp = datetime.strptime(identifier[:21], "%Y%m%dT%H%M%S%f").replace(tzinfo=UTC).astimezone()
+    date = "Today" if stamp.date() == datetime.now().date() else stamp.strftime("%d %b")
+    return f"{date}   {stamp:%H:%M:%S}"
+
+
+def _status(row):
+    if not isinstance(row, Take):
+        return "In memory", "success"
+    if row.state == "dispatched" and not row.issue:
+        return "Delivered", "quiet"
+    if row.issue:
+        return _ISSUES.get(row.issue, row.issue.replace("-", " ").capitalize()), "error"
+    return ("Ready to paste", "success") if row.state == "ready" else (row.state.capitalize(), "accent")
+
+
+def _route_name(route):
+    if not route:
+        return "Original setup unknown"
+    model = route.pinned_route or ("Cloud · automatic" if route.network_eligible else "Local · automatic")
+    return f"{route.setup}   /   {model}"
+
+
+@contextlib.contextmanager
+def _audio(take):
+    with private_directory(take.path) as fd:
+        with os.fdopen(_durability.open_regular(fd, "audio.opus"), "rb") as audio:
+            check_private(audio.fileno())
+            yield audio
+
+
+def _duration(take):
+    try:
+        with _audio(take) as audio:
+            result = subprocess.run(["ffprobe", "-v", "error", "-f", "ogg", "-protocol_whitelist", "file",
+                                     "-show_entries", "format=duration", "-of", "csv=p=0",
+                                     f"/proc/self/fd/{audio.fileno()}"], pass_fds=(audio.fileno(),),
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=True)
+        seconds = round(float(result.stdout))
+        return f"{seconds // 60}:{seconds % 60:02}"
+    except (ValueError, OverflowError, OSError, subprocess.SubprocessError):
+        return ""
+
+
+class RecoveryEditor:
+    def __init__(self, controller, epoch):
+        self.controller = controller
+        self.epoch = epoch
+        self.target = controller.focus()
+        self.page = 0
+        self.attention = False
+        self.closed = self.pasting = self.waiting = False
+        self.selected = self.player = self.route = None
+        self.options = []
+        self.text = self.message = self.duration = ""
+        self.panel = "recent"
+        self.refresh()
+
+    def refresh(self):
+        history = self.controller.history
+        with self.controller.lock:
+            retired = self.controller.retired_transcript
+        self.rows = [retired] if retired and not self.attention else []
+        for identifier in history.ids():
+            try:
+                row = history.read(identifier)
+                _when(row.id)
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
+            if row.state in ("recording", "processing", "queued") or row.state == "dispatched" and not row.keep:
+                continue
+            if not self.attention or row.state != "dispatched" or row.issue:
+                self.rows.append(row)
+        self.rows.sort(key=lambda item: item.id, reverse=True)
+        self.page = min(self.page, max(0, len(self.rows) - 1) // _PAGE)
+
+    def _select(self, row):
+        self.selected = row
+        self.route = None
+        if isinstance(row, Take):
+            self.text = row.text() or ""
+            self.duration = _duration(row)
+        else:
+            self.text, self.duration = row.text, ""
+        self.panel = "detail"
+
+    def _choices(self):
+        routes = self.controller.routes
+        original = self.selected.routing
+        names = [original.setup] if original else []
+        names.extend(("dictation", "fast", *settings.read(routes.config).setups))
+        options = []
+        for setup in dict.fromkeys(names):
+            try:
+                route = routes.retry(self.selected, setup, accept_network=True)
+            except IntakeError:
+                continue
+            options.append(route)
+        return options
+
+    def _recent(self):
+        self.body.append([button("all", "Recent", "normal" if self.attention else "active"),
+                          button("attention", "Needs attention", "active" if self.attention else "normal"),
+                          button("tools", "Tools", width=94)])
+        self.body.append([dict(label("recorded", "RECORDED", "quiet", 20), width=160),
+                          label("state", "STATUS", "quiet", 20)])
+        start = self.page * _PAGE
+        for i, row in enumerate(self.rows[start:start + _PAGE]):
+            status, style = _status(row)
+            self.body.append([dict(label("time", _when(row.id)), width=160),
+                              label("status", status, style),
+                              button(f"row:{i}", "Review" if style == "error" else "Open", width=104, height=40)])
+        if not self.rows:
+            self.body.append([label("empty", "All caught up" if self.attention else "No recordings yet", "title", 60)])
+        pages = max(1, (len(self.rows) + _PAGE - 1) // _PAGE)
+        self.footer = [button("refresh", "Refresh", "quiet"), button("prev", "Newer", disabled=self.page == 0),
+                       dict(label("page", f"  {self.page + 1} / {pages}", "quiet"), width=68),
+                       button("next", "Older", disabled=self.page + 1 >= pages), button("cancel", "Close")]
+        return "Dictation history"
+
+    def _detail(self):
+        row = self.selected
+        status, style = _status(row)
+        self.body.append([label("time", _when(row.id) + "     " + self.duration, "title", 34),
+                          dict(label("status", status, style), width=205)])
+        if isinstance(row, Take):
+            self.body.append([label("setup", "Recorded with   " + _route_name(row.routing), "quiet")])
+        if self.waiting:
+            self.body.append([label("progress", "Transcribing… You can close this window.", "accent", 60)])
+            return "Saved recording"
+        if self.text:
+            self.body.append([dict(kind="source", id="preview", text=self.text, height=264)])
+            if isinstance(row, Take) and row.state in ("pasting", "dispatched"):
+                hint = "Check the destination first. This text may already be there."
+            else:
+                hint = "Pasting uses the saved text. No new transcription."
+            self.body.append([label("help", hint, "quiet")])
+            target = getattr(self.target, "current_app", "") or getattr(self.target, "app", "")
+            self.body.append([label("target", f"Paste into {target or 'the previous window'}" if self.target
+                                    else "Open history from a text field to paste.", "accent")])
+            self.footer.append(button("paste", "Paste text", "primary", disabled=self.target is None))
+        else:
+            self.body.extend([[label("no-text", "Audio saved · no transcript", "title", 40)],
+                              [label("hint", "Choose a file setup. Your default dictation route stays the same.", "quiet")]])
+            for i, route in enumerate(self.options):
+                self.body.append([button(f"setup:{i}", _route_name(route), "active" if route == self.route else "normal")])
+            if not self.options:
+                self.body.append([label("missing", "No compatible file setup. Check your dictation settings.", "error")])
+            elif self.route.network_eligible:
+                self.body.append([label("cloud", "This uploads the recording and may incur another charge." if row.exposed
+                                        else "This uploads the recording and may incur a charge.", "error")])
+                self.footer.append(button("retry", "Upload & transcribe", "primary", 196))
+            else:
+                self.body.append([label("offline", "Runs locally without uploading audio.", "success")])
+                self.footer.append(button("retry", "Transcribe locally", "primary", 196))
+            if self.options:
+                self.body.append([label("review", "Review the result here before pasting.", "quiet")])
+        if isinstance(row, Take):
+            self.footer.insert(1, button("listen", "Stop audio" if self.player else "Play audio"))
+        return "Saved recording"
+
+    def view(self, op="update", ack=0, light=False):
+        self.body = []
+        self.footer = [button("cancel", "Back")]
+        if self.panel == "recent":
+            title = self._recent()
+        elif self.panel == "tools":
+            title = "Dictation tools"
+            route = self.controller.routes.show()
+            self.body.extend([[label("route", "Current setup", "title", 36)],
+                              [label("name", route.get("setup") or "Unavailable", "accent")],
+                              [label("model", route.get("pinned_route") or route.get("route_kind") or "Check settings", "quiet")],
+                              [button("mic", "Choose microphone", height=46)],
+                              [button("indicator", "Customize indicator & live captions", height=46)],
+                              [button("dictionary", "Open dictation dictionary", height=46)]])
+        else:
+            title = self._detail()
+        if self.message:
+            self.body.insert(0, [label("message", self.message, "error")])
+        self.buttons = [c["id"] for row in [*self.body, self.footer] for c in row
+                        if c["kind"] == "button" and not c.get("disabled")]
+        focus = "row:0" if "row:0" in self.buttons else "cancel"
+        return dict(op=op, title=title, epoch=self.epoch, ack=ack, light=light, arrow_navigation=True,
+                    body=self.body, footer=self.footer, focus=focus)
+
+    def stop_audio(self):
+        if self.player:
+            self.player.terminate()
+            try:
+                self.player.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.player.kill()
+                self.player.wait()
+            self.player = None
+
+    def _play(self):
+        with _audio(self.selected) as audio:
+            self.player = subprocess.Popen(["ffplay", "-nostats", "-nodisp", "-autoexit", "-f", "ogg",
+                                            "-protocol_whitelist", "pipe", "-i", "pipe:0"],
+                                           stdin=audio, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def poll(self):
+        if self.player and self.player.poll() is not None:
+            if self.player.returncode:
+                self.message = "Audio playback failed."
+            self.player = None
+        elif self.waiting:
+            with self.controller.lock:
+                if self.selected.id in self.controller.jobs:
+                    return False
+            self.waiting = False
+            try:
+                self._load(self.controller.history.read(self.selected.id))
+            except (OSError, TypeError, ValueError, KeyError, ProviderFailure):
+                self.panel = "recent"
+                self.refresh()
+                self.message = "The take changed. Select a recording to review."
+        else:
+            return False
+        self.epoch += 1
+        return True
+
+    def _load(self, row):
+        self.options = []
+        self._select(row)
+        if not self.text:
+            self.options = self._choices()
+        self.route = self.options[0] if self.options else None
+
+    def event(self, event):
+        key = event.get("id")
+        if (self.closed or event.get("epoch") != self.epoch or event.get("action") != "click"
+                or key not in self.buttons):
+            return
+        self.epoch += 1
+        self.message = ""
+        playing = self.player is not None
+        self.stop_audio()
+        try:
+            if key == "cancel":
+                if self.panel == "recent":
+                    self.closed = True
+                else:
+                    self.waiting = False
+                    self.panel = "recent"
+                    self.selected, self.text = None, ""
+                    self.refresh()
+            elif key in ("all", "attention", "refresh"):
+                if key != "refresh":
+                    self.attention, self.page = key == "attention", 0
+                self.refresh()
+            elif key in ("next", "prev"):
+                self.page += 1 if key == "next" else -1
+            elif key.startswith("row:"):
+                self._load(self.rows[self.page * _PAGE + int(key[4:])])
+            elif key.startswith("setup:"):
+                self.route = self.options[int(key[6:])]
+            elif key == "listen" and not playing:
+                self._play()
+            elif key == "retry":
+                self.controller.retry_for_review(self.selected, self.route)
+                self.waiting = True
+            elif key == "paste":
+                self.closed = self.pasting = True
+            elif key == "tools":
+                self.panel = "tools"
+            elif key == "dictionary":
+                self.controller.teach("dictionary")
+                self.closed = True
+            elif key in _TOOLS:
+                env = {name: value for name, value in os.environ.items() if not name.endswith("_API_KEY")}
+                if self.controller.routes.config:
+                    env["DEPOSE_CONFIG"] = str(self.controller.routes.config)
+                proc = subprocess.Popen([sys.executable, "-m", "depose", "dictation", *_TOOLS[key]], env=env,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.closed = True
+                threading.Thread(target=proc.wait, daemon=True).start()
+        except IntakeError as exc:
+            self.message = str(exc)
+        except (OSError, ValueError, KeyError, TypeError, ProviderFailure):
+            self.message = "Could not open this item. Refresh history and try again."
+
+    def after_hide(self):
+        if not self.pasting:
+            return
+        # The compositor restores focus asynchronously after unmapping the window.
+        until = time.monotonic() + .8
+        while self.controller.focus() != self.target and time.monotonic() < until:
+            time.sleep(.02)
+        with contextlib.suppress(IntakeError, ValueError, OSError, KeyError, TypeError):
+            self.controller.paste_review(self.selected, self.text, self.target)
+            return
+        with self.controller.lock:
+            if not self.controller.active and not self.controller.jobs:
+                self.controller._show("failed", text="Destination changed · text saved")

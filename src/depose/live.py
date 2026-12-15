@@ -23,10 +23,63 @@ _RATE = adapter.RATE
 _FRAME = _RATE * 2 // 20
 # Keep the first samples while endpoint checks, upgrade and session start run.
 _BUFFER_SECONDS = adapter.OPEN_TIMEOUT + adapter.START_TIMEOUT + 5
-_SESSION_SECONDS = 65
+_MAX_AUDIO_SECONDS = 29 * 60
+_MAX_SESSION_SECONDS = 30 * 60
+_INITIAL_SECONDS = 72
+_STEP_SECONDS = 36
+_SHUTDOWN_SECONDS = 7
 # Reserve connection time including an allowance for shutdown. A missing
 # provider receipt never releases a possibly billed part of the reservation.
-_RESERVE = adapter.HOURLY * 72 / 3600
+_RESERVE = adapter.HOURLY * _INITIAL_SECONDS / 3600
+
+
+class _SessionBudget:
+    """The stream renews only while making progress. A blocked socket still expires."""
+
+    def __init__(self, cap, daily):
+        self.cap = Decimal(str(cap)) if cap is not None else None
+        self.daily = DailyExposure(daily)
+        self.limit = "live-session-limit"
+        self.seconds = _INITIAL_SECONDS
+        self.finished = threading.Event()
+        self.expired = False
+        self.started = time.monotonic()
+
+    @property
+    def cost(self):
+        return adapter.HOURLY * self.seconds / 3600
+
+    def remaining(self):
+        return self.started + self.seconds - _SHUTDOWN_SECONDS - time.monotonic()
+
+    def watch(self, interrupt):
+        while not self.finished.wait(max(0, self.remaining())):
+            if self.remaining() <= 0:
+                self.expired = True
+                interrupt()
+                return
+
+    def check(self):
+        remaining = self.remaining()
+        if self.expired or remaining <= 0:
+            raise LiveError(self.limit)
+        if remaining > 5 or self.seconds >= _MAX_SESSION_SECONDS or self.limit == "cost-ceiling-exceeded":
+            return
+        extra = adapter.HOURLY * _STEP_SECONDS / 3600
+        if self.cap is not None and self.cost + extra > self.cap:
+            self.limit = "cost-ceiling-exceeded"
+            return
+        try:
+            self.daily.reserve(extra)
+        except ProviderFailure as exc:
+            if exc.problem.code.value != "cost-ceiling-exceeded":
+                raise
+            self.limit = "cost-ceiling-exceeded"
+            return
+        elapsed = self.remaining() <= 0
+        self.seconds += _STEP_SECONDS
+        if self.expired or elapsed:
+            raise LiveError(self.limit)
 
 
 def live_model(route):
@@ -64,7 +117,9 @@ class AudioBuffer:
 
     def next_frame(self):
         with self.lock:
-            if self.failed or self.samples > 60 * _RATE:
+            if self.samples > _MAX_AUDIO_SECONDS * _RATE:
+                raise LiveError("live-session-limit")
+            if self.failed:
                 raise LiveError("partial")
             # Hold back the last audio sample for an unambiguous final commit.
             if len(self.data) <= _FRAME and not self.done:
@@ -114,6 +169,9 @@ class LiveSession:
 
     def cancel(self):
         self.cancelled.set()
+        self._interrupt()
+
+    def _interrupt(self):
         ws = self.ws
         if ws is not None:
             try:
@@ -175,7 +233,8 @@ class LiveSession:
         self._check()
         # Public metadata reads and key retrieval may span a settings change.
         request, _, daily = self.routes.live_policy(self.take.routing)
-        settle = DailyExposure(daily).reserve(_RESERVE)
+        budget = _SessionBudget(cap, daily)
+        settle = budget.daily.reserve(_RESERVE)
         try:
             self._check()
             self.take = self.take.update(exposed=True)
@@ -183,16 +242,22 @@ class LiveSession:
         except Exception:
             settle(0, unsent=True)
             raise
-        started = time.monotonic()
-        timer = threading.Timer(_SESSION_SECONDS, self.cancel)
-        timer.start()
+
+        def check_stream():
+            self._check()
+            budget.check()
+            self._check()
+
+        started = budget.started = time.monotonic()
+        watchdog = threading.Thread(target=budget.watch, args=(self._interrupt,), daemon=True)
+        watchdog.start()
         outcome = "failed"
         language = next(iter(request["hints.languages"]), None)
         try:
             with adapter.connect_session(self.model, language, key) as ws:
                 self.ws = ws
-                self._check()
-                text = adapter.transcribe(ws, self.audio, self._check, self.on_revision)
+                check_stream()
+                text = adapter.transcribe(ws, self.audio, check_stream, self.on_revision)
             self._check()
             if request.dictionary_rules:
                 from .corrections import correct_text
@@ -201,15 +266,20 @@ class LiveSession:
                                     utterance_id="live")["text"]
             outcome = "succeeded"
             return text
+        except LiveError:
+            if budget.expired:
+                raise LiveError(budget.limit) from None
+            raise
         finally:
-            timer.cancel()
+            budget.finished.set()
+            watchdog.join()
             self.ws = None
             route = self.take.routing.pinned_route
             try:
                 usage._append({"time": datetime.now(UTC).isoformat(), "surface": usage.NATIVE_DICTATION,
                                "setup": self.take.routing.setup, "route": route, "route_basis": "dispatch",
                                "outcome": outcome, "timings": {"total": time.monotonic() - started},
-                               "estimated_usd": float(_RESERVE), "cloud_posts": 1, "cloud_routes": [route],
+                               "estimated_usd": float(budget.cost), "cloud_posts": 1, "cloud_routes": [route],
                                "reused": False, "other_cloud_route": False, "transport": "realtime"})
             except OSError:
                 raise LiveError("storage-failure") from None

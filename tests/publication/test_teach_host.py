@@ -175,5 +175,24 @@ def exercise(binary):
         assert b"Two words" not in process.stderr.read()
 
 
+    parent, child = socket.socketpair()
+    parent.settimeout(5)
+    with subprocess.Popen([binary, str(child.fileno()), "--recovery"], pass_fds=(child.fileno(),),
+                          stderr=subprocess.PIPE) as process, parent, parent.makefile("rb") as stream:
+        child.close()
+        assert read() == {"action": "ready"}
+        send(dict(op="show", title="Dictation history", arrow_navigation=True, epoch=4, focus="row:0",
+                  body=[[dict(kind="button", id=f"row:{i}", text="Review")] for i in range(3)],
+                  footer=[dict(kind="button", id="cancel", text="Close")]))
+        assert read() == {"action": "shown", "epoch": 4}
+        window = x("search", "--onlyvisible", "--name", "^Dictation history$")
+        x("windowfocus", "--sync", window)
+        x("key", "Down", "Return", "Up", "Return", "Escape")
+        for seq, key in enumerate(("row:1", "row:0", "cancel"), 1):
+            assert read() == dict(action="click", id=key, seq=seq, epoch=4)
+        parent.shutdown(socket.SHUT_WR)
+        assert process.wait(timeout=5) == 0
+
+
 if __name__ == "__main__":
     exercise(sys.argv[1])

@@ -712,8 +712,10 @@ json_object *teach_host_event(teach_host *host, const SDL_Event *event, bool *di
         if (host->composing) {
             return NULL;
         }
-        if (key == SDLK_TAB) {
-            tab(host, event->key.mod & SDL_KMOD_SHIFT);
+        bool arrow = (key == SDLK_UP || key == SDLK_DOWN) && (!c || c->type == BUTTON) &&
+                     json_object_get_boolean(json_object_object_get(host->screen.message, "arrow_navigation"));
+        if (key == SDLK_TAB || arrow) {
+            tab(host, arrow ? key == SDLK_UP : (event->key.mod & SDL_KMOD_SHIFT) != 0);
             *dirty = true;
         } else if (key == SDLK_ESCAPE && !event->key.repeat) {
             return action(host, "cancel", "click", NULL);
