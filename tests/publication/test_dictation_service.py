@@ -503,3 +503,51 @@ def test_dictation_connection_pool_reauthorizes_each_take(monkeypatch):
                 assert connection(request).status == 200
     assert authorizations == ["Bearer synthetic-first-key", "Bearer synthetic-second-key"]
     assert len(created) == 1 and created[0].is_closed
+
+
+def test_upload_duration_limit_reports_specific_reason_before_dispatch(service):
+    from depose.dictation_http import MAX_SECONDS
+
+    data = io.BytesIO()
+    with wave.open(data, "wb") as output:
+        output.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        output.writeframes(bytes(2 * (8000 * MAX_SECONDS + 1)))
+    upstream = Fake()
+    status, body = call(service(upstream), model=MAI, audio=data.getvalue())
+    assert status == 413 and f"{MAX_SECONDS} seconds" in body["error"]
+    assert not upstream.requests
+
+
+def test_upload_size_limit_is_distinct_from_malformed_audio(service, monkeypatch):
+    from depose import dictation_http
+
+    monkeypatch.setattr(dictation_http, "MAX_AUDIO", 1024 * 1024)
+    upstream = Fake()
+    server = service(upstream)
+    status, body = call(server, model=MAI, audio=bytes(dictation_http.MAX_AUDIO + 1))
+    assert status == 413 and "1 MiB" in body["error"]
+    assert call(server, model=MAI, audio=b"invalid")[0] == 400
+    assert not upstream.requests
+
+
+def test_request_body_deadline_reports_timeout_without_dispatch(service, monkeypatch):
+    from depose import dictation_http
+
+    monkeypatch.setattr(dictation_http, "INTAKE_SECONDS", .25)
+    upstream = Fake()
+    left, right = socket.socketpair()
+    with left, right, dictation.Server(left.dup(), TOKEN, service(upstream)) as server:
+        thread = threading.Thread(target=server.finish_request, args=(left, ("local", 0)))
+        thread.start()
+        try:
+            right.settimeout(4)
+            right.sendall((f"POST {ENDPOINT} HTTP/1.1\r\nHost: localhost\r\n"
+                           f"Authorization: Bearer {TOKEN.decode()}\r\nContent-Length: 999\r\n"
+                           "Content-Type: multipart/form-data; boundary=test\r\n\r\n--test").encode())
+            with ClientResponse(right) as reply:
+                reply.begin()
+                assert reply.status == 408 and "timed out" in json.loads(reply.read())["error"]
+        finally:
+            thread.join(4)
+            assert not thread.is_alive()
+    assert not upstream.requests

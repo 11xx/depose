@@ -29,6 +29,10 @@ _BOUNDARY = re.compile(r"[A-Za-z0-9'()+_,./:=?-]{1,70}")
 PCM_PRODUCER = Producer("depose.dictation-pcm", "1")
 
 
+class UploadLimit(ValueError):
+    """An enforced size or duration limit with a fixed public diagnostic."""
+
+
 def parse_form(content_type, body):
     parser = BytesHeaderParser(policy=policy.default)
     header = parser.parsebytes(b"Content-Type: " + content_type.encode("ascii") + b"\r\n\r\n")
@@ -66,8 +70,10 @@ def parse_form(content_type, body):
             raise ValueError("Unexpected or repeated multipart field")
     if form.get("response_format", "json") != "json" or form.get("retention", "receipt") not in ("none", "receipt"):
         raise ValueError("Unsupported response format or retention")
-    if audio is None or not 0 < len(audio) <= MAX_AUDIO:
-        raise ValueError("Missing or oversized audio")
+    if not audio:
+        raise ValueError("Missing audio")
+    if len(audio) > MAX_AUDIO:
+        raise UploadLimit(f"Audio exceeds the {MAX_AUDIO // (1024 * 1024)} MiB upload limit")
     if (audio[:4] != b"RIFF" or audio[8:16] != b"WAVEfmt "
             or int.from_bytes(audio[4:8], "little") != len(audio) - 8
             or audio[16:20] != b"\x10\x00\x00\x00" or audio[36:40] != b"data"
@@ -75,9 +81,10 @@ def parse_form(content_type, body):
         raise ValueError("Expected a PCM WAV recording")
     with wave.open(io.BytesIO(audio), "rb") as sample:
         channels, width, rate, count, *_ = sample.getparams()
-        if (channels not in (1, 2) or width != 2 or not 8000 <= rate <= 96000
-                or not 0 < count <= rate * MAX_SECONDS):
+        if channels not in (1, 2) or width != 2 or not 8000 <= rate <= 96000 or count <= 0:
             raise ValueError("Expected bounded 16-bit PCM WAV")
+        if count > rate * MAX_SECONDS:
+            raise UploadLimit(f"HTTP dictation accepts at most {MAX_SECONDS} seconds of audio")
         tag, _, _, byte_rate, block_align, bits = unpack_from("<HHIIHH", audio, 20)
         frame_bytes = channels * width
         facts = None
@@ -103,7 +110,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def handle(self):
+        self.expired = threading.Event()
+
         def expire():
+            self.expired.set()
             with suppress(OSError):
                 self.connection.shutdown(socket.SHUT_RD)
 
@@ -152,15 +162,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         length = int(lengths[0])
         if length > MAX_FORM:
-            self.reply(413, {"error": "Upload is too large"})
+            self.reply(413, {"error": f"Multipart upload exceeds {MAX_FORM} bytes"})
             return
         try:
             body = self.rfile.read(length)
             if len(body) != length:
                 raise ValueError("Incomplete request")
             form, audio, facts = parse_form(types[0], body)
-        except (OSError, ValueError, wave.Error, EOFError, RecursionError):
-            self.reply(400, {"error": "Invalid dictation upload"})
+        except UploadLimit as exc:
+            self.reply(413, {"error": str(exc)})
+            return
+        except (OSError, ValueError, wave.Error, EOFError, RecursionError) as exc:
+            if self.expired.is_set() or isinstance(exc, TimeoutError):
+                self.reply(408, {"error": f"Dictation upload timed out after {INTAKE_SECONDS} seconds"})
+            else:
+                self.reply(400, {"error": "Invalid dictation upload"})
             return
         finally:
             self.intake.cancel()

@@ -15,6 +15,7 @@ from .dictation import DictationEngine, resolve, service_options
 from .domain import ErrorCode, ProviderFailure
 from .intake_client import IntakeError
 from .intake_credentials import credential_failure
+from .intake_issues import history_label, http_failure
 from .intake_route import resolve_snapshot
 from .local.assets import LocalError, LocalPaths
 from .local.families import compute_types
@@ -51,7 +52,7 @@ class NativeTranscriptionError(Exception):
     def __init__(self, code: str, detail: dict | None = None):
         self.code = code
         self.detail = dict(detail) if detail else None
-        super().__init__(_MESSAGES.get(code, "The dictation route could not transcribe the recording"))
+        super().__init__(_MESSAGES.get(code) or history_label(code))
 
 
 @timed("audio_check_ms")
@@ -84,18 +85,23 @@ def _failure_info(result) -> tuple[str, dict | None]:
             return "silence", None
         if problem.field == "result.text":
             return "empty", None
-    if not result.text and result.problems:
-        problem = result.problems[0]
-        if problem.code is ErrorCode.CREDENTIAL_UNAVAILABLE:
-            return credential_failure(problem)
-        return problem.code.value, None
-    if result.partial or result.status == "partial":
-        return "partial", None
+    partial = result.partial or result.status == "partial"
     if result.problems:
         problem = result.problems[0]
         if problem.code is ErrorCode.CREDENTIAL_UNAVAILABLE:
             return credential_failure(problem)
-        return problem.code.value, None
+        if problem.code in (ErrorCode.CLOUD_UNAVAILABLE, ErrorCode.ROUTE_EXHAUSTED):
+            for recovery in problem.recovery:
+                if recovery.arguments.get("failure_type") == "ConnectTimeout":
+                    return "file-connect-timeout", None
+                if recovery.arguments.get("failure_type") == "ConnectError":
+                    return "file-connect-failed", None
+                if code := http_failure(recovery.arguments.get("http_status"), partial=partial):
+                    return code, None
+        if not partial or not result.text:
+            return problem.code.value, None
+    if partial:
+        return "partial", None
     return ("empty" if result.status == "succeeded" else "failed"), None
 
 

@@ -9,65 +9,9 @@ from dataclasses import dataclass, replace
 from .cloud_attempts import summary as attempt_summary
 from .intake_client import IntakeError
 from .intake_credentials import credential_backend, unlock_command
+from .intake_issues import (CAPTURE_FAILURES, CREDENTIAL_ISSUES, PASTE_FAILURES, TRANSCRIPTION_FAILURES,
+                            failure_message, history_label)
 from .native_timing import admission, stages
-
-
-_PASTE_FAILURES = {
-    "paste-settings-invalid": "Check paste settings · text saved",
-    "paste-emacs-unavailable": "Emacs server unavailable · text saved",
-    "paste-emacs-no-focus": "Focus an Emacs editing window · text saved",
-    "paste-emacs-read-only": "Emacs buffer is read-only · text saved",
-    "paste-emacs-unibyte": "Emacs buffer needs Unicode · text saved",
-    "paste-command-unavailable": "Insertion command unavailable · text saved",
-    "paste-focus-changed": "Focus changed · transcript saved",
-    "paste-clipboard-unavailable": "Clipboard unavailable · text saved",
-    "paste-dispatch-refused": "Paste refused · transcript saved",
-    "paste-unconfirmed": "Paste unconfirmed · text saved",
-}
-
-
-_CAPTURE_FAILURES = {
-    "capture-no-samples": "No microphone samples",
-    "capture-start-timeout": "Microphone did not start",
-    "capture-source-unavailable": "Configured microphone unavailable",
-    "capture-source-ended": "Microphone disconnected · audio saved",
-    "capture-source-stop-timeout": "Microphone stalled · audio saved",
-    "capture-encoder-drain-timeout": "Encoder stalled · audio saved",
-    "capture-encoder-finalize-timeout": "Encoder stalled · audio saved",
-    "capture-encoder-failed": "Encoder failed · inspect audio",
-    "capture-output-incomplete": "Incomplete capture · audio saved",
-    "capture-partial-sample": "Incomplete sample · audio saved",
-    "capture-storage-failed": "Recording storage failed",
-    "capture-worker-unavailable": "Audio tools unavailable",
-    "capture-cleanup-timeout": "Recorder stalled · inspect audio",
-    "capture-failed": "Capture interrupted · inspect audio",
-}
-
-
-_LIVE_FAILURES = {
-    "live-session-limit": "Live session limit",
-    "live-connect-timeout": "Live connection timed out",
-    "live-connect-failed": "Live connection failed",
-    "live-start-timeout": "Scribe startup timed out",
-    "live-final-timeout": "Scribe final text timed out",
-    "live-gateway-timeout": "OpenRouter timeout (504)",
-    "live-upgrade-refused": "Live connection refused",
-    "live-request-rejected": "Live request rejected (400)",
-    "live-balance": "Check OpenRouter balance (402)",
-    "live-access-denied": "Check Realtime access (403)",
-    "live-rate-limited": "Live rate limit (429)",
-    "live-unavailable": "Live provider unavailable",
-    "live-protocol": "Unexpected Scribe response",
-    "live-provider-error": "Scribe reported an error",
-    "live-disconnected": "Live connection lost",
-}
-
-
-_CREDENTIAL_ISSUES = frozenset({
-    "credential-unavailable",
-    "credential-store-locked",
-    "credential-rejected",
-})
 
 
 def _credential_pill_text(issue, detail):
@@ -213,6 +157,9 @@ class Controller:
         with self.lock:
             if (self.active and self.active[0].id == identifier
                     and getattr(self.indicator, "theme", {}).get("live_transcript")):
+                live = self.live.get(identifier)
+                if live and live.error:
+                    text = f"{history_label(live.error)} · still recording locally"
                 self._show("recording", text=text)
 
     def key(self, action, tick):
@@ -254,7 +201,7 @@ class Controller:
             self.visible_take = take.id
             if device is not None and self.source_available is not None and not self.source_available(device):
                 take.update(state="failed", issue="capture-source-unavailable")
-                self._show("failed", text=_CAPTURE_FAILURES["capture-source-unavailable"])
+                self._show("failed", text=CAPTURE_FAILURES["capture-source-unavailable"])
                 raise IntakeError("Configured microphone is unavailable; check `depose dictation mic show`")
             capture_kwargs = {"device": device} if device is not None else {}
             capture = self.capture(take.audio, on_level=lambda v: self._level(take.id, v),
@@ -269,9 +216,9 @@ class Controller:
                 capture.start()
             except Exception as exc:
                 code = getattr(exc, "code", None)
-                issue = code if code in _CAPTURE_FAILURES else "microphone-start-failed"
+                issue = code if code in CAPTURE_FAILURES else "microphone-start-failed"
                 take.update(state="failed", issue=issue)
-                self._show("failed", text=_CAPTURE_FAILURES.get(issue, "Microphone unavailable"))
+                self._show("failed", text=CAPTURE_FAILURES.get(issue, "Microphone unavailable"))
                 raise IntakeError("Microphone unavailable; inspect the saved take") from exc
             self.clocks[take.id] = {"start": received, "audio": time.monotonic_ns()}
             self._show("recording")
@@ -423,7 +370,7 @@ class Controller:
                 self.paste(text, target)
             except Exception as exc:
                 code = getattr(exc, "code", None)
-                issue = code if code in _PASTE_FAILURES else "paste-unconfirmed"
+                issue = code if code in PASTE_FAILURES else "paste-unconfirmed"
                 if retired is None:
                     state = take.state if take.state in ("pasting", "dispatched") else "ready"
                     pasting.update(state="pasting" if issue == "paste-unconfirmed" else state, issue=issue)
@@ -444,7 +391,7 @@ class Controller:
             with self.lock:
                 self.last_paste = {"id": identifier, "state": "dispatched" if dispatched else "failed", "issue": issue}
                 if issue != "paste-dispatched" and not self.active and self.visible_take == identifier:
-                    message = _PASTE_FAILURES.get(issue, {
+                    message = PASTE_FAILURES.get(issue, {
                         "transcript-storage-failed": "Transcript storage unavailable",
                         "paste-archive-failed": "Pasted · archive update failed",
                     }.get(issue, "Transcript unavailable"))
@@ -594,7 +541,8 @@ class Controller:
                         clock["attempts"] = attempt_summary(timing)
                 clock["text"] = time.monotonic_ns()
                 if not text or not text.strip():
-                    raise IntakeError("empty-transcript")
+                    issue = "empty-transcript"
+                    raise IntakeError(issue)
                 issue = "transcript-storage-failed"
                 take.save_text(text)
                 clock["saved"] = time.monotonic_ns()
@@ -635,50 +583,27 @@ class Controller:
                 self.sources.available(take.id)
             code = getattr(exc, "code", None)
             detail = getattr(exc, "detail", None)
-            allowed = {*_LIVE_FAILURES, "empty", "silence", "partial", "exposure", "cancelled", "settings",
-                       "dispatch-indeterminate", "cost-ceiling-exceeded", "cost-unverifiable",
-                       "worker-interrupted", "local-resources-unavailable", "authority-missing", "credential-unavailable",
-                       "credential-store-locked", "credential-rejected", "storage-failure", "invalid-request"}
-            if issue == "transcription-failed" and (code in allowed or str(exc) == "empty-transcript"):
-                issue = code if code in allowed else "empty-transcript"
-            if issue == "recording-incomplete" and code in _CAPTURE_FAILURES:
+            if issue == "transcription-failed" and code in TRANSCRIPTION_FAILURES:
                 issue = code
-            if issue == "text-ready-to-paste" and code in _PASTE_FAILURES:
+            if issue == "recording-incomplete" and code in CAPTURE_FAILURES:
+                issue = code
+            if issue == "text-ready-to-paste" and code in PASTE_FAILURES:
                 issue = code
             try:
                 state = "pasting" if issue in ("paste-dispatched", "paste-unconfirmed") else "ready" if take.text() else "failed"
                 take.update(state=state, issue=issue)
             finally:
                 with self.lock:
-                    if issue in _CREDENTIAL_ISSUES and target is not None and not live:
+                    if issue in CREDENTIAL_ISSUES and target is not None and not live:
                         self.failed_targets[take.id] = target
                         while len(self.failed_targets) > 16:
                             oldest = next(iter(self.failed_targets))
                             del self.failed_targets[oldest]
                     if not self.active and self.visible_take == take.id:
-                        if issue in _LIVE_FAILURES:
-                            message = _LIVE_FAILURES[issue] + " · audio saved"
-                        elif issue in _CREDENTIAL_ISSUES:
-                            message = _credential_pill_text(issue, detail)
-                        else:
-                            message = {**_PASTE_FAILURES, **_CAPTURE_FAILURES,
-                                       "recording-incomplete": "Capture interrupted · audio saved",
-                                       "capture-checkpoint-failed": "Recording storage failed · inspect audio",
-                                       "paste-dispatched": "Pasted · archive update failed",
-                                       "worker-interrupted": "Transcription interrupted · audio saved",
-                                       "transcription-failed": "Transcription failed · audio saved",
-                                       "local-resources-unavailable": "Local memory unavailable · audio saved",
-                                       "transcript-storage-failed": "Transcript save failed · inspect take",
-                                       "dispatch-indeterminate": "Provider reply missing · audio saved",
-                                       "settings": "Check dictation settings · audio saved",
-                                       "text-ready-to-paste": "Transcript saved · paste again",
-                                       "empty": "No words returned · audio saved",
-                                       "cost-unverifiable": "Cannot verify cost · audio saved",
-                                       "cancelled": "Cancelled · audio saved",
-                                       "silence": "Silent take · audio saved", "partial": "Incomplete · audio saved",
-                                       "cost-ceiling-exceeded": "Spend limit · audio saved"}.get(issue, "Check saved take")
+                        message = (_credential_pill_text(issue, detail) if issue in CREDENTIAL_ISSUES
+                                   else failure_message(issue))
                         self._show("failed", text=message)
-                if issue in _CREDENTIAL_ISSUES:
+                if issue in CREDENTIAL_ISSUES:
                     if review:
                         detail = {**(detail or {}), "review": True}
                     self._notify_credential(take.id, issue, detail)
@@ -697,7 +622,7 @@ class Controller:
             if not self.jobs and not self.active and (release := getattr(self.engine, "release", None)):
                 release()
         if self.timing:
-            pairs = (("start", "audio"), ("release", "worker"), ("release", "encoded"),
+            pairs = (("start", "audio"), ("audio", "release"), ("release", "worker"), ("release", "encoded"),
                      ("encoded", "synced"), ("release", "sealed"), ("release", "engine"),
                      ("engine", "requested"), ("requested", "authorized"), ("authorized", "admitted"),
                      ("text", "saved"), ("saved", "paste"), ("release", "admitted"),

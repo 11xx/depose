@@ -352,7 +352,7 @@ def test_long_recording_uses_real_chunks_and_requires_complete_pass(recording, t
         if incomplete:
             with pytest.raises(NativeTranscriptionError) as failure:
                 engine.transcribe(whole, mark)
-            assert failure.value.code == "partial" and CONTENT not in str(failure.value)
+            assert failure.value.code == "partial-http-400" and CONTENT not in str(failure.value)
         else:
             text = engine.transcribe(whole, mark)
             assert len(payloads) >= 5
@@ -473,3 +473,25 @@ def test_picked_file_model_survives_route_switch_and_uses_protected_upload(nativ
     finally:
         engine.close()
     assert result == CONTENT and sent == [native_take.read_bytes()] and len(marks) == 1
+
+
+@pytest.mark.parametrize("status", [413, 429, 502, 503, 504])
+def test_native_file_refusal_preserves_status_without_body_or_replay(native_take, transport, status):
+    configure()
+    marks = []
+    sent = []
+
+    def handle(request):
+        sent.append(request.method)
+        return response(status, {"error": CONTENT})
+
+    transport(handle)
+    engine = NativeEngine()
+    try:
+        with pytest.raises(NativeTranscriptionError) as failure:
+            engine.transcribe(native_take, lambda: marks.append(True))
+        assert failure.value.code == f"file-http-{status}"
+        assert CONTENT not in str(failure.value)
+        assert sent == ["POST"] and marks == [True]
+    finally:
+        engine.close()

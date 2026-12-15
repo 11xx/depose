@@ -14,7 +14,7 @@ from .adapters import openrouter_live as adapter
 from .adapters.openrouter_live import LiveError
 from .catalog.published import LIVE
 from .dictation_state import DailyExposure
-from .domain import ProviderFailure
+from .domain import ErrorCode, ProviderFailure
 from .intake_credentials import credential_failure
 from .pipeline import usage
 
@@ -23,10 +23,8 @@ _RATE = adapter.RATE
 _FRAME = _RATE * 2 // 20
 # Keep the first samples while endpoint checks, upgrade and session start run.
 _BUFFER_SECONDS = adapter.OPEN_TIMEOUT + adapter.START_TIMEOUT + 5
-_MAX_AUDIO_SECONDS = 29 * 60
-_MAX_SESSION_SECONDS = 30 * 60
-_INITIAL_SECONDS = 72
 _STEP_SECONDS = 36
+_INITIAL_SECONDS = 2 * _STEP_SECONDS
 _SHUTDOWN_SECONDS = 7
 # Reserve connection time including an allowance for shutdown. A missing
 # provider receipt never releases a possibly billed part of the reservation.
@@ -39,11 +37,19 @@ class _SessionBudget:
     def __init__(self, cap, daily):
         self.cap = Decimal(str(cap)) if cap is not None else None
         self.daily = DailyExposure(daily)
-        self.limit = "live-session-limit"
+        self.refusal = None
         self.seconds = _INITIAL_SECONDS
         self.finished = threading.Event()
         self.expired = False
         self.started = time.monotonic()
+
+    @property
+    def limit(self):
+        if self.refusal:
+            return self.refusal
+        if self.seconds == adapter.SESSION_SECONDS:
+            return "live-session-limit"
+        return "live-reservation-timeout"
 
     @property
     def cost(self):
@@ -63,21 +69,22 @@ class _SessionBudget:
         remaining = self.remaining()
         if self.expired or remaining <= 0:
             raise LiveError(self.limit)
-        if remaining > 5 or self.seconds >= _MAX_SESSION_SECONDS or self.limit == "cost-ceiling-exceeded":
+        if remaining > adapter.COMMIT_TIMEOUT or self.seconds >= adapter.SESSION_SECONDS or self.refusal:
             return
-        extra = adapter.HOURLY * _STEP_SECONDS / 3600
+        extension = min(_STEP_SECONDS, adapter.SESSION_SECONDS - self.seconds)
+        extra = adapter.HOURLY * extension / 3600
         if self.cap is not None and self.cost + extra > self.cap:
-            self.limit = "cost-ceiling-exceeded"
+            self.refusal = "live-request-budget"
             return
         try:
             self.daily.reserve(extra)
         except ProviderFailure as exc:
-            if exc.problem.code.value != "cost-ceiling-exceeded":
+            if exc.problem.code is not ErrorCode.COST_CEILING_EXCEEDED:
                 raise
-            self.limit = "cost-ceiling-exceeded"
+            self.refusal = "live-daily-budget"
             return
         elapsed = self.remaining() <= 0
-        self.seconds += _STEP_SECONDS
+        self.seconds += extension
         if self.expired or elapsed:
             raise LiveError(self.limit)
 
@@ -96,18 +103,19 @@ class AudioBuffer:
     def __init__(self):
         self.lock = threading.Lock()
         self.data = bytearray()
-        self.failed = False
+        self.failure = None
         self.done = False
-        self.samples = 0
         self.segment_bytes = 0
 
     def feed(self, pcm):
         with self.lock:
-            if self.failed:
+            if self.failure:
                 return
-            self.samples += len(pcm) // 2
-            if self.done or len(pcm) % 2 or len(self.data) + len(pcm) > _BUFFER_SECONDS * _RATE * 2:
-                self.failed = True
+            if self.done or len(pcm) % 2:
+                self.failure = "live-invalid-audio"
+                return
+            if len(self.data) + len(pcm) > _BUFFER_SECONDS * _RATE * 2:
+                self.failure = "live-buffer-full"
                 return
             self.data.extend(pcm)
 
@@ -117,10 +125,8 @@ class AudioBuffer:
 
     def next_frame(self):
         with self.lock:
-            if self.samples > _MAX_AUDIO_SECONDS * _RATE:
-                raise LiveError("live-session-limit")
-            if self.failed:
-                raise LiveError("partial")
+            if self.failure:
+                raise LiveError(self.failure)
             # Hold back the last audio sample for an unambiguous final commit.
             if len(self.data) <= _FRAME and not self.done:
                 return None
@@ -182,8 +188,8 @@ class LiveSession:
     def _check(self):
         if self.cancelled.is_set():
             raise LiveError("cancelled")
-        if self.audio.failed and not self.error:
-            raise LiveError("partial")
+        if self.audio.failure and not self.error:
+            raise LiveError(self.audio.failure)
 
     def wait(self):
         """Wait for exposure accounting even when capture or the stream failed."""
@@ -210,12 +216,12 @@ class LiveSession:
         except ProviderFailure as exc:
             self.error = exc.problem.code.value
         except Exception:
-            self.error = "dispatch-indeterminate" if self.take.exposed else "cost-unverifiable"
+            self.error = "live-processing-failed" if self.take.exposed else "live-setup-failed"
         finally:
             if self.error:
                 with self.audio.lock:
                     self.audio.data.clear()
-                    self.audio.failed = True
+                    self.audio.failure = self.error
                 self.on_revision("")
 
     def _transcribe(self):
@@ -225,19 +231,30 @@ class LiveSession:
             raise LiveError("settings")
         _, cap, _ = self.routes.live_policy(self.take.routing)
         if cap is not None and Decimal(str(cap)) < _RESERVE:
-            raise LiveError("cost-ceiling-exceeded")
+            raise LiveError("live-request-budget")
         client = self.http_pool.acquire() if self.http_pool is not None else None
-        adapter.verify(self.model, client=client, cancelled=self.cancelled)
+        try:
+            adapter.verify(self.model, client=client, cancelled=self.cancelled)
+        except adapter.openrouter.PriceUnavailable:
+            raise LiveError("live-metadata-unavailable") from None
         self._check()
         key = keys.resolve("openrouter").value
         self._check()
         # Public metadata reads and key retrieval may span a settings change.
         request, _, daily = self.routes.live_policy(self.take.routing)
         budget = _SessionBudget(cap, daily)
-        settle = budget.daily.reserve(_RESERVE)
+        try:
+            settle = budget.daily.reserve(_RESERVE)
+        except ProviderFailure as exc:
+            if exc.problem.code is ErrorCode.COST_CEILING_EXCEEDED:
+                raise LiveError("live-daily-budget") from None
+            raise
         try:
             self._check()
-            self.take = self.take.update(exposed=True)
+            try:
+                self.take = self.take.update(exposed=True)
+            except OSError:
+                raise LiveError("exposure") from None
             self._check()
         except Exception:
             settle(0, unsent=True)

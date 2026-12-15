@@ -763,7 +763,8 @@ class CloudEngine:
                                              remaining_capabilities=(route.id,)),))
                         if response.status in TRANSIENT or response.status == 404:
                             return AttemptOutcome(Status(Processing.FAILED), kept, (
-                                Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud dispatch outcome is uncertain"),))
+                                Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud dispatch outcome is uncertain",
+                                             arguments={"http_status": response.status}),))
                     request_data.update(self.adapter.refusal(candidate, response.status, request.provider_options))
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))

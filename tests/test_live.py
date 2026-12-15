@@ -170,6 +170,8 @@ def test_never_deliver_partial_or_automatically_retry(recorder, mode, monkeypatc
                 monkeypatch.setattr(Capture, "finish", lambda *_: (_ for _ in ()).throw(OSError()))
             r.controller.stop()
         take = finish(r, identifier)
+    if mode == "early":
+        assert take.issue == "live-early-commit"
     assert take.exposed and take.audio.exists() and not take.text()
     assert not r.pasted and len(r.connected) == 1 and "private failure" not in str(r.packets)
     with pytest.raises(IntakeError, match="charge"):
@@ -185,7 +187,8 @@ def test_reservation_precedes_connection(recorder, limit):
     identifier = r.controller.start()["id"]
     r.controller.stop()
     take = finish(r, identifier)
-    assert not r.connected and not take.exposed and take.issue == "cost-ceiling-exceeded"
+    expected = "live-request-budget" if limit == "request_usd" else "live-daily-budget"
+    assert not r.connected and not take.exposed and take.issue == expected
 
 
 @pytest.mark.parametrize("change", ['offline=true', 'cloud=false', 'backend="local"',
@@ -266,7 +269,7 @@ def test_storage_barrier_and_overflow_fail_closed(recorder, monkeypatch):
     assert take.issue == "capture-checkpoint-failed"
     audio = live.AudioBuffer()
     audio.feed(bytes(live._BUFFER_SECONDS * 96000 + 2))
-    with pytest.raises(live.LiveError, match="partial"):
+    with pytest.raises(live.LiveError, match="live-buffer-full"):
         audio.next_frame()
 
 
@@ -378,6 +381,7 @@ def test_delayed_open_and_backlog_preserve_every_sample(recorder, monkeypatch):
 @pytest.mark.parametrize("failure,issue", [
     ("open", "live-connect-timeout"), ("start", "live-start-timeout"),
     (401, "credential-rejected"), (403, "live-access-denied"), (402, "live-balance"), (504, "live-gateway-timeout"),
+    (502, "live-bad-gateway"), (503, "live-service-unavailable"),
     ("error", "live-provider-error"), ("close", "live-disconnected")])
 def test_failure_phase_is_actionable_and_content_free(recorder, monkeypatch, failure, issue):
     import websockets.sync.client
@@ -685,7 +689,8 @@ def test_reused_client_never_caches_stale_metadata_across_takes(tmp_path, monkey
         controller.stop()
         controller.processing.submit(lambda: None).result(timeout=5)
         take2 = history.read(id2)
-        assert take2.issue == "cost-unverifiable"
+        expected = "live-zdr-unverified" if drift in ("zdr_removed", "safety_retention") else "cost-unverifiable"
+        assert take2.issue == expected
         assert not take2.exposed and take2.text() is None
         assert len(clients) == 1 and len(requests_seen) == 6
         assert len(key_calls) == 1 and len(connected) == 1
@@ -925,7 +930,7 @@ def test_live_renewal_respects_time_and_both_limits(monkeypatch, ceiling):
     if ceiling != "none":
         assert budget.cost == live._RESERVE
         now[0] = 65
-        with pytest.raises(live.LiveError, match="cost-ceiling-exceeded"):
+        with pytest.raises(live.LiveError, match=f"live-{ceiling}-budget"):
             budget.check()
         return
     assert budget.cost == live.Decimal(".0066")
@@ -941,3 +946,112 @@ def test_live_renewal_respects_time_and_both_limits(monkeypatch, ceiling):
         budget.check()
     ledger, = (live.usage._directory() / "dictation-exposure").iterdir()
     assert live.Decimal(ledger.read_text()) == budget.cost
+
+
+@pytest.mark.parametrize("failure,issue", [
+    ("session_time_limit_exceeded", "live-provider-duration"),
+    ("queue_overflow", "live-provider-queue"),
+    ("quota_exceeded", "live-provider-quota"),
+    ("chunk_size_exceeded", "live-chunk-size"),
+    ("commit_throttled", "live-commit-throttled"),
+    ("insufficient_audio_activity", "live-insufficient-audio"),
+    ("arbitrary private server message", "live-provider-error"),
+    ((1000, "max_session_duration"), "live-provider-duration"),
+    ((1000, "idle_timeout"), "live-idle-timeout"),
+    ((1008, "budget_exhausted"), "live-provider-budget"),
+    ((1011, "buffer_overflow"), "live-relay-buffer"),
+    ((1012, "server_restart"), "live-relay-restart"),
+    ((1011, "arbitrary private server message"), "live-disconnected"),
+])
+def test_live_failure_reason_reaches_history_without_provider_text(recorder, failure, issue):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    r = recorder
+    identifier = r.controller.start()["id"]
+    assert r.revised.wait(3)
+    if isinstance(failure, tuple):
+        def closed(_payload):
+            raise ConnectionClosedError(Close(*failure), None)
+        r.peer.send = closed
+    else:
+        r.peer.final = {"message_type": failure, "error": "arbitrary private server message"}
+    r.controller.stop()
+    take = finish(r, identifier)
+    assert take.issue == issue and not take.text() and not r.pasted
+    assert "audio saved" in r.packets[-1]["text"] and "Check saved take" not in str(r.packets)
+    assert "private server" not in str(r.packets) + str(take.record())
+    assert len(r.connected) == 1
+
+
+def test_live_has_no_independent_total_sample_cutoff():
+    audio = live.AudioBuffer()
+    block = bytes(live._FRAME)
+    for _ in range(30 * 60 * 20):
+        audio.feed(block)
+        audio.next_frame()
+    audio.seal()
+    while not audio.next_frame()[2]:
+        pass
+
+
+def test_local_backlog_is_not_a_provider_outage(recorder, monkeypatch):
+    r = recorder
+    monkeypatch.setattr(live, "_BUFFER_SECONDS", 0)
+    identifier = r.controller.start()["id"]
+    r.controller.stop()
+    take = finish(r, identifier)
+    assert take.issue == "live-buffer-full" and not take.exposed and not r.connected
+    assert "buffer" in r.packets[-1]["text"] and not r.pasted
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_live_stops_during_capture_without_reporting_saved_audio_early(recorder, preview):
+    r = recorder
+    indicator = r.controller.indicator
+    indicator.set_theme(dict(indicator.theme, live_transcript=preview))
+    identifier = r.controller.start()["id"]
+    session = r.controller.live[identifier]
+    r.peer.inbound.put({"message_type": "session_time_limit_exceeded", "error": "private"})
+    session.thread.join(3)
+    assert session.error == "live-provider-duration" and r.controller.status()["state"] == "recording"
+    r.controller._level(identifier, .4)
+    assert r.packets[-1]["text"] == ("Remote session limit reached · still recording locally" if preview else "")
+    r.controller.stop()
+    take = finish(r, identifier)
+    assert take.issue == "live-provider-duration" and not r.pasted
+    assert r.packets[-1]["text"] == "Remote session limit reached · audio saved"
+
+
+def test_failure_vocabulary_is_displayable_and_content_free():
+    from depose.intake_issues import TRANSCRIPTION_FAILURES, failure_message, history_label
+
+    for code in (*live.adapter._HTTP_FAILURES.values(), *live.adapter._SCRIBE_FAILURES.values(),
+                 *live.adapter._CLOSE_FAILURES.values()):
+        assert code in TRANSCRIPTION_FAILURES
+    for code in TRANSCRIPTION_FAILURES:
+        text = failure_message(code)
+        assert len(text.split()) <= 8 and text != "Check saved take"
+        assert text.startswith(history_label(code))
+    assert history_label("untrusted text") == "Check saved take"
+
+
+@pytest.mark.parametrize("size,issue", [(1, "live-final-timeout"), (24, "live-segment-timeout")])
+def test_timeout_names_the_pending_commit(monkeypatch, size, issue):
+    audio = live.AudioBuffer()
+    audio.feed(bytes(size * 96000))
+    audio.seal()
+    now = [0]
+    monkeypatch.setattr(live.adapter, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    peer = Peer()
+    peer.send = lambda payload: None
+
+    def read(timeout):
+        if timeout == live.adapter.START_TIMEOUT:
+            return json.dumps(START)
+        now[0] += 1
+        raise TimeoutError
+
+    peer.recv = read
+    with pytest.raises(live.LiveError, match=issue):
+        live.adapter.transcribe(peer, audio, lambda: None, lambda text: None)

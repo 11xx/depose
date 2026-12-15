@@ -149,10 +149,11 @@ upload. To retry, select a cloud file setup explicitly, for example
 `depose dictation retry TAKE_ID --setup dictation --accept-possible-charge`.
 Use that flag only when a further charge is acceptable.
 
-Depose accepts up to 29 minutes of audio per live take when budget permits.
-The [OpenRouter session limit](https://openrouter.ai/docs/guides/overview/multimodal/realtime#limits)
-is 30 minutes. The remaining time allows for startup and finalization.
-A 30-second buffer protects against short interruptions in sending audio.
+Live dictation uses a single [OpenRouter session](https://openrouter.ai/docs/guides/overview/multimodal/realtime#limits).
+Its 30-minute ceiling applies to connection time. Startup, pauses, and the
+final reply share that window. Depose keeps seven seconds for shutdown.
+A 30-second buffer limits the backlog of unsent audio. As frames leave the
+queue, space becomes available for more audio.
 The connection has 15 seconds to open, Scribe has 10 seconds to acknowledge
 startup and each requested segment commit has five seconds to return.
 Only a complete final transcript is eligible for delivery. A limit or network
@@ -167,6 +168,29 @@ finalization. The daily ledger retains the conservative cumulative estimate
 after a connection attempt. Connection time includes silence. The provider
 may temporarily hold $0.50 of balance. A local timeout cannot guarantee a
 provider's final bill.
+
+### Interpreting a stopped live stream
+
+With live preview enabled, a stream failure replaces provisional words
+with the reason and **still recording locally**. Release the recording
+key to finish saving. The final status and **Needs attention** in
+[dictation history](#dictation-history) identify the failure. A recording
+or storage failure can prevent saving and takes precedence over a stream
+failure. The recorder never submits an automatic file retry.
+
+| Message | Meaning |
+| --- | --- |
+| Live session deadline reached | The local connection deadline left time for shutdown. |
+| Remote session limit reached | Scribe or OpenRouter explicitly ended the session for duration. |
+| Live request budget or daily budget too low | The next reservation would exceed the corresponding ceiling. |
+| Local audio buffer full | Audio accumulated faster than the connection could send it. |
+| Live gateway error (502) or live service unavailable (503) | The connection request failed before streaming started. |
+| Segment or final transcript timed out | A requested commit did not arrive in time. |
+| Incomplete transcript | Coverage was incomplete. This status alone cannot identify why. |
+
+Only predefined reasons and numeric timings are recorded. Raw server
+messages and provisional transcripts stay private. Older records retain
+the cause information available at capture time.
 
 ### Programmatic consumption
 
@@ -313,6 +337,11 @@ including retries when the model cannot run. This selection applies to the
 desktop recorder. HTTP clients continue to select their setup in each request.
 
 ## Dictation history
+
+Desktop file dictation, including MAI, splits long audio into processing
+chunks. A chunk duration is a per-request boundary. A failed chunk blocks
+delivery of the entire transcript. The separate [HTTP upload limits](dictation-service.md)
+apply only to the REST service.
 
 Open `depose dictation recover` from a compositor shortcut while the desired
 destination has focus. The native window uses the installed dictionary

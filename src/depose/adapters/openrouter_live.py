@@ -17,10 +17,43 @@ from ..domain import _unique_object
 RATE = 48000
 OPEN_TIMEOUT = 15
 START_TIMEOUT = 10
+COMMIT_TIMEOUT = 5
+SESSION_SECONDS = 30 * 60
+_MAX_TEXT_BYTES = 32768
+# Only protocol identifiers can become failure codes. Provider text is private.
+_SCRIBE_FAILURES = {
+    "auth_error": "live-provider-auth",
+    "quota_exceeded": "live-provider-quota",
+    "commit_throttled": "live-commit-throttled",
+    "unaccepted_terms": "live-terms",
+    "rate_limited": "live-provider-rate",
+    "queue_overflow": "live-provider-queue",
+    "resource_exhausted": "live-provider-capacity",
+    "session_time_limit_exceeded": "live-provider-duration",
+    "input_error": "live-input",
+    "invalid_request": "live-invalid-request",
+    "chunk_size_exceeded": "live-chunk-size",
+    "insufficient_audio_activity": "live-insufficient-audio",
+    "transcriber_error": "live-transcriber",
+}
+_CLOSE_FAILURES = {
+    (1000, "max_session_duration"): "live-provider-duration",
+    (1000, "idle_timeout"): "live-idle-timeout",
+    (1000, "provider_closed"): "live-provider-closed",
+    (1008, "client_frame_rejected"): "live-frame-rejected",
+    (1008, "budget_exhausted"): "live-provider-budget",
+    (1008, "access_revoked"): "live-access-revoked",
+    (1008, "rate_limited"): "live-provider-rate",
+    (1008, "reservation_expired"): "live-hold-expired",
+    (1011, "relay_error"): "live-relay-error",
+    (1011, "buffer_overflow"): "live-relay-buffer",
+    (1011, "authorization_unavailable"): "live-auth-unavailable",
+    (1012, "server_restart"): "live-relay-restart",
+}
 _HTTP_FAILURES = {
     400: "live-request-rejected", 401: "credential-rejected", 402: "live-balance",
-    403: "live-access-denied", 429: "live-rate-limited", 502: "live-unavailable",
-    503: "live-unavailable", 504: "live-gateway-timeout",
+    403: "live-access-denied", 429: "live-rate-limited", 502: "live-bad-gateway",
+    503: "live-service-unavailable", 504: "live-gateway-timeout",
 }
 HOURLY = Decimal(SESSION_USD)
 
@@ -106,10 +139,22 @@ def verify(model, *, client=None, cancelled=None):
         if first_error is not None:
             raise first_error
 
+    try:
+        _verify_offer(model, page_url, bodies)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise LiveError("live-metadata-invalid") from None
+
+
+def _verify_offer(model, page_url, bodies):
     data = json.loads(bodies["endpoints"], object_pairs_hook=_unique_object)["data"]
+    if len(data["endpoints"]) != 1:
+        raise LiveError("live-endpoint-unverified")
     endpoint, = data["endpoints"]
     zdr_rows = json.loads(bodies["zdr"], object_pairs_hook=_unique_object)["data"]
-    listed, = (row for row in zdr_rows if row["model_id"] == model)
+    matching = [row for row in zdr_rows if row["model_id"] == model]
+    if len(matching) != 1:
+        raise LiveError("live-zdr-unverified")
+    listed, = matching
     page = openrouter._StructuredPage()
     page.feed(bodies["page"].decode())
     page.close()
@@ -117,11 +162,14 @@ def verify(model, *, client=None, cancelled=None):
             and item.get("@type") == "SoftwareApplication" and item.get("url") == page_url)
     offer, = app["offers"]
     # OpenRouter includes Safety Retention rows in the ZDR inventory.
-    if (listed.get("safety_retention") is not False or endpoint.get("safety_retention", False) is not False
-            or data["id"] != model or data["architecture"]["modality"] != "audio->text"
+    if listed.get("safety_retention") is not False or endpoint.get("safety_retention", False) is not False:
+        raise LiveError("live-zdr-unverified")
+    if (data["id"] != model or data["architecture"]["modality"] != "audio->text"
             or any(row["model_id"] != model or row["tag"] != "elevenlabs" or row["status"] != 0
-                   or row["pricing"] != {"prompt": str(HOURLY), "completion": "0", "discount": 0}
-                   for row in (endpoint, listed))
+                   for row in (endpoint, listed))):
+        raise LiveError("live-endpoint-unverified")
+    if (any(row["pricing"] != {"prompt": str(HOURLY), "completion": "0", "discount": 0}
+            for row in (endpoint, listed))
             or offer["priceSpecification"] != {"@type": "UnitPriceSpecification", "name": "Session Hours",
                                               "price": HOURLY, "priceCurrency": "USD", "unitText": "per hour"}):
         raise LiveError("cost-unverifiable")
@@ -160,16 +208,25 @@ def _event(ws, timeout):
         raise LiveError("live-protocol") from None
     if not isinstance(packet, dict):
         raise LiveError("live-protocol")
-    if "error" in packet or packet.get("message_type") == "error":
+    kind = packet.get("message_type")
+    if isinstance(kind, str) and kind in _SCRIBE_FAILURES:
+        raise LiveError(_SCRIBE_FAILURES[kind])
+    if "error" in packet or kind == "error":
         raise LiveError("live-provider-error")
     return packet
 
 
 def transcribe(ws, audio, check, on_revision):
-    from websockets.exceptions import WebSocketException
+    from websockets.exceptions import ConnectionClosed, WebSocketException
 
     try:
         return _stream(ws, audio, check, on_revision)
+    except ConnectionClosed as exc:
+        if exc.rcvd is not None:
+            code = _CLOSE_FAILURES.get((exc.rcvd.code, exc.rcvd.reason))
+            if code:
+                raise LiveError(code) from None
+        raise LiveError("live-disconnected") from None
     except (OSError, WebSocketException):
         raise LiveError("live-disconnected") from None
 
@@ -203,22 +260,26 @@ def _stream(ws, audio, check, on_revision):
             ws.send(json.dumps({"message_type": "input_audio_chunk", "sample_rate": RATE,
                                 "audio_base_64": base64.b64encode(block).decode("ascii"), "commit": commit}))
             if commit:
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + COMMIT_TIMEOUT
         if deadline and time.monotonic() >= deadline:
-            raise LiveError("live-final-timeout")
+            raise LiveError("live-final-timeout" if final else "live-segment-timeout")
         try:
             event = _event(ws, 0 if frame else .02)
         except TimeoutError:
             continue
         kind, text = event.get("message_type"), event.get("text")
-        if not isinstance(text, str) or "\0" in text or len(text.encode()) > 32768:
+        if not isinstance(text, str) or "\0" in text:
             raise LiveError("live-protocol")
+        if len(text.encode()) > _MAX_TEXT_BYTES:
+            raise LiveError("live-text-too-large")
         check()
         if kind == "partial_transcript":
             on_revision(" ".join([*committed, text]).strip())
-        elif kind == "committed_transcript" and deadline:
+        elif kind == "committed_transcript":
+            if not deadline:
+                raise LiveError("live-early-commit")
             if not text.strip():
-                raise LiveError("empty")
+                raise LiveError("live-empty-segment" if committed or not final else "empty")
             committed.append(text.strip())
             joined = " ".join(committed)
             if final:
@@ -226,4 +287,4 @@ def _stream(ws, audio, check, on_revision):
             deadline = None
             on_revision(joined)
         else:
-            raise LiveError("partial")
+            raise LiveError("live-protocol")

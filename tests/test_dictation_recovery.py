@@ -229,3 +229,36 @@ def test_picker_default_retry_and_local_only_routes(desk, monkeypatch):
     click(ui, "apply")
     assert routes.current()[0].setup == "live"
     assert routes.reset()["setup"] == "dictation"
+
+
+@pytest.mark.parametrize("code,label", [
+    ("partial-http-400", "Chunk failed (400)"),
+    ("file-http-429", "Rate limited (429)"),
+    ("file-http-503", "Service unavailable (503)"),
+    ("partial", "Incomplete transcript"),
+    ("unexpected private text", "Transcription failed"),
+])
+def test_failed_retry_reports_same_safe_reason_in_history_and_indicator(desk, code, label):
+    from depose.intake_worker import WorkerError
+
+    take = desk.save()
+    ui = RecoveryEditor(desk.service, 1)
+    click(ui, "row:0")
+    displayed = []
+    desk.service.indicator.update = lambda state, **fields: displayed.append((state, fields.get("text")))
+
+    def reject(audio, mark, **kwargs):
+        mark()
+        raise WorkerError(code)
+
+    desk.service.engine.transcribe = reject
+    click(ui, "retry")
+    drain(desk.service)
+    assert ui.poll()
+    assert displayed[-1] == ("failed", label + " · audio saved")
+    assert label in str(ui.view())
+    click(ui, "cancel")
+    assert label in str(ui.view())
+    saved = desk.service.history.read(take.id)
+    assert "private text" not in str(saved.record())
+    assert not desk.delivered and not saved.text()

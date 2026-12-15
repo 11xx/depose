@@ -44,8 +44,11 @@ The endpoint accepts multipart `file` containing 16-bit PCM WAV, a `model` setup
 exact route, and optional `language`, `prompt`, `response_format=json`, and
 `retention=none|receipt`. Omit `model` for the dictation setup. Supported hints depend on
 route qualification. Uploads are limited to 16 MiB and 180 seconds of audio. The request
-headers and upload must arrive within five seconds. Every request carrying an Origin
-header is forbidden. A valid local bearer is required before processing the upload.
+headers and upload must arrive within five seconds. An oversized or overlong
+upload receives HTTP 413 with the applicable limit. A body that times out
+after request validation receives HTTP 408 when the connection allows a reply.
+Desktop capture and retry use their own local recording path, outside these
+HTTP limits. Every request carrying an Origin header is forbidden. A valid local bearer is required before processing the upload.
 For a canonical PCM WAV, the service takes the media clock from the validated header
 and checks that scratch still contains those bytes. Each route applies its own upload format,
 encoding and size rules.

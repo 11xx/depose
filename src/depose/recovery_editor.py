@@ -13,26 +13,12 @@ from datetime import UTC, datetime
 from . import _durability, settings
 from .domain import ProviderFailure
 from .intake_client import IntakeError
+from .intake_issues import history_label
 from .intake_store import Take
 from .private_state import check_private, private_directory
 from .teaching_editor import button, label
 
 _PAGE = 8
-_ISSUES = {
-    "partial": "Incomplete transcript",
-    "live-session-limit": "Live session limit",
-    "credential-store-locked": "Key store locked",
-    "credential-unavailable": "Key unavailable",
-    "credential-rejected": "Key rejected",
-    "cost-ceiling-exceeded": "Spend limit",
-    "cost-unverifiable": "Price unavailable",
-    "live-disconnected": "Disconnected",
-    "dispatch-indeterminate": "Reply missing",
-    "paste-focus-changed": "Focus changed",
-    "paste-unconfirmed": "Check for duplicate",
-    "service-interrupted": "Interrupted",
-    "cancelled": "Cancelled",
-}
 _TOOLS = {"mic": ("mic", "pick"), "indicator": ("indicator", "customize")}
 
 
@@ -48,7 +34,7 @@ def _status(row):
     if row.state == "dispatched" and not row.issue:
         return "Delivered", "quiet"
     if row.issue:
-        return _ISSUES.get(row.issue, row.issue.replace("-", " ").capitalize()), "error"
+        return history_label(row.issue), "error"
     return ("Ready to paste", "success") if row.state == "ready" else (row.state.capitalize(), "accent")
 
 
@@ -162,8 +148,8 @@ class RecoveryEditor:
     def _detail(self):
         row = self.selected
         status, style = _status(row)
-        self.body.append([label("time", _when(row.id) + "     " + self.duration, "title", 34),
-                          dict(label("status", status, style), width=205)])
+        self.body.append([label("time", _when(row.id) + "     " + self.duration, "title", 34)])
+        self.body.append([label("status", status, style)])
         if isinstance(row, Take):
             self.body.append([label("setup", "Recorded with   " + _route_name(row.routing), "quiet")])
         if self.waiting:
@@ -181,7 +167,7 @@ class RecoveryEditor:
                                     else "Open history from a text field to paste.", "accent")])
             self.footer.append(button("paste", "Paste text", "primary", disabled=self.target is None))
         else:
-            self.body.extend([[label("no-text", "Audio saved · no transcript", "title", 40)],
+            self.body.extend([[label("no-text", "No saved transcript", "title", 40)],
                               [label("hint", "Choose a file model for this recording only.", "quiet")]])
             if self.route:
                 self.body.append([label("chosen", _route_name(self.route), "accent")])
