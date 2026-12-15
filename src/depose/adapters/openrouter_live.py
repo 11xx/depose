@@ -63,10 +63,7 @@ def verify(model, *, client=None, cancelled=None):
     if cancelled is not None and cancelled.is_set():
         raise LiveError("cancelled")
 
-    use_patched_read = client is None and openrouter._read is not openrouter._DEFAULT_READ
-    client_cm = (nullcontext(None) if use_patched_read
-                 else nullcontext(client) if client is not None
-                 else openrouter.public_client())
+    client_cm = nullcontext(client) if client is not None else openrouter.public_client()
     abort = threading.Event()
 
     def is_aborted():
@@ -86,8 +83,6 @@ def verify(model, *, client=None, cancelled=None):
             if abort.is_set():
                 raise openrouter.PriceUnavailable("public metadata read was cancelled")
             try:
-                if use_patched_read:
-                    return openrouter._read(url, media_type)
                 return openrouter._stream_read(active_client, url, media_type, is_aborted=is_aborted)
             except Exception:
                 abort.set()

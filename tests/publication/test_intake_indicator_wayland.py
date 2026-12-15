@@ -327,7 +327,8 @@ def test_customizer_offscreen_with_sync_validation(customizer, vulkan, tmp_path,
 
 
 @pytest.mark.parametrize("scheme", ["dark", "light"])
-def test_customizer_offscreen_live_caption_two_and_three_lines(customizer, vulkan, tmp_path, scheme):
+@pytest.mark.parametrize(("width", "height"), [(760, 600), (640, 505)])
+def test_customizer_offscreen_live_caption_two_and_three_lines(customizer, vulkan, tmp_path, scheme, width, height):
     font, env = vulkan
     renders = {}
     for lines in (2, 3):
@@ -340,25 +341,33 @@ def test_customizer_offscreen_live_caption_two_and_three_lines(customizer, vulka
             }
         })
         result = subprocess.run(
-            [customizer, "--offscreen-ppm", output, "--scheme", scheme, "--phase", "recording", "--options", options],
+            [customizer, "--offscreen-ppm", output, "--scheme", scheme, "--phase", "recording",
+             "--size", f"{width}x{height}", "--options", options],
             env=dict(env, DEPOSE_INDICATOR_FONT=font), capture_output=True, text=True, check=True, timeout=20,
         )
         assert "Vulkan errors=0 warnings=0 texts_past_box=0" in result.stderr
         assert "Validation Error" not in result.stderr and "Sanitizer" not in result.stderr
-        header = b"P6\n760 600\n255\n"
+        header = f"P6\n{width} {height}\n255\n".encode()
         contents = output.read_bytes()
         assert contents.startswith(header)
         pixels = contents[len(header):]
-        min_y, max_y = 600, -1
-        for y in range(82, 82 + 153):
-            row = y * 760 * 3
-            for x in range(160, 600):
+        ui_scale = min(width / 760, height / 600)
+        stage_top = round(82 * ui_scale)
+        backdrop_left = round(600 * ui_scale)
+        min_y, max_y, min_x, max_x = height, -1, width, -1
+        for y in range(stage_top, round(235 * ui_scale)):
+            row = y * width * 3
+            for x in range(0, width):
                 off = row + x * 3
-                r, g, b = pixels[off], pixels[off + 1], pixels[off + 2]
+                r, g, b = pixels[off:off + 3]
                 if g > 180 and r < 80 and b < 80:
                     min_y = min(min_y, y)
                     max_y = max(max_y, y)
-        assert max_y > min_y
+                    min_x = min(min_x, x)
+                    max_x = max(max_x, x)
+        assert max_y > min_y > stage_top
+        assert max_x < backdrop_left - 4
+        assert abs(max_x - min_x + 1 - 416) <= 2
         renders[lines] = (min_y, max_y)
     # 3-line caption expands UP above 2-line caption while keeping identical bottom edge.
     assert renders[3][0] < renders[2][0] - 10

@@ -102,7 +102,7 @@ def recorder(tmp_path, monkeypatch):
 
     monkeypatch.setattr(websockets.sync.client, "connect", connect)
     monkeypatch.setattr(live.keys, "resolve", lambda *_: SimpleNamespace(value="fixture"))
-    monkeypatch.setattr(live.adapter, "verify", lambda model: None)
+    monkeypatch.setattr(live.adapter, "verify", lambda model, **kwargs: None)
     controller = Controller(history, Capture, None, SimpleNamespace(close=lambda: None, model_status=lambda: {}),
                             indicator, lambda: "target", paste, lambda: True, routes=routes)
     try:
@@ -216,7 +216,9 @@ def test_off_is_private_even_on_meter_updates_and_toggle(recorder):
 
 
 @pytest.mark.parametrize("failure", ["zdr", "unit", "price", "provider", "duplicate", "safety", "unspecified", "conflict", None])
-def test_public_admission_needs_exact_session_offer_and_zdr(monkeypatch, failure):
+def test_public_admission_needs_exact_session_offer_and_zdr(failure):
+    import httpx
+
     model = live.MODELS[0]
     endpoint = {"tag": "elevenlabs", "status": 0, "model_id": model,
                 "pricing": {"prompt": "0.22", "completion": "0", "discount": 0}}
@@ -239,12 +241,16 @@ def test_public_admission_needs_exact_session_offer_and_zdr(monkeypatch, failure
         page: f'<script type="application/ld+json">{json.dumps(app)}</script>',
         "https://openrouter.ai/api/v1/endpoints/zdr": json.dumps({"data": [] if failure == "zdr" else [listed]}),
     }
-    monkeypatch.setattr(live.adapter.openrouter, "_read", lambda url, _: responses[url].encode())
-    if failure:
-        with pytest.raises((live.LiveError, ValueError)):
-            live.adapter.verify(model)
-    else:
-        live.adapter.verify(model)
+
+    def respond(request):
+        return httpx.Response(200, stream=httpx.ByteStream(responses[str(request.url)].encode()))
+
+    with live.adapter.openrouter.public_client(transport=httpx.MockTransport(respond)) as client:
+        if failure:
+            with pytest.raises((live.LiveError, ValueError)):
+                live.adapter.verify(model, client=client)
+        else:
+            live.adapter.verify(model, client=client)
 
 
 def test_storage_barrier_and_overflow_fail_closed(recorder, monkeypatch):
@@ -267,7 +273,7 @@ def test_storage_barrier_and_overflow_fail_closed(recorder, monkeypatch):
 def test_policy_change_during_admission_blocks_upgrade(recorder, monkeypatch):
     r = recorder
 
-    def change(_):
+    def change(_, **kwargs):
         r.config.write_text(r.config.read_text().replace("workspace=true", "workspace=false"))
 
     monkeypatch.setattr(live.adapter, "verify", change)
@@ -322,7 +328,7 @@ def test_endpoint_policy_refusal_precedes_key_and_connection(recorder, monkeypat
         "live_zdr_workspace=true", 'live_zdr_endpoint="openrouter:elevenlabs/scribe-v3-live"'))
     checked = []
 
-    def reject(model):
+    def reject(model, **kwargs):
         checked.append(model)
         raise live.LiveError("cost-unverifiable")
 

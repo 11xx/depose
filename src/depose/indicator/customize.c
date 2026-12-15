@@ -1090,7 +1090,14 @@ static void pill_preview(struct studio *s, const gishur_frame *layout, umber *g,
     umber_rect stage_px = snap_ui_rect(s, stage_box.x, stage_box.y, stage_box.w, stage_box.h);
     float pill_scale = display_scale > 0.0f ? display_scale : 1.0f;
     float pill_x = roundf(stage_px.x + (stage_px.w - (float)WIDTH * pill_scale) * 0.5f);
-    float pill_y = roundf(stage_px.y + (stage_px.h - (float)HEIGHT * pill_scale) * 0.5f);
+    float pill_y = roundf(stage_px.y + (stage_px.h - (HEIGHT - 8.f) * pill_scale) * 0.5f);
+    // The preview stays at display scale while the window controls shrink.
+    struct control_box dark = s->controls[BACKDROP_DARK];
+    if (dark.w > 0) {
+        umber_rect button_px = snap_ui_rect(s, dark.x, dark.y, dark.w, dark.h);
+        float right_limit = button_px.x - 8.f * pill_scale;
+        pill_x = fminf(pill_x, floorf(right_limit - (WIDTH - 20.f) * pill_scale));
+    }
 
     if (s->status.phase == RECORDING) {
         double t = s->theme.reduced_motion ? 1.0 : now - s->motion.phase_at;
@@ -1392,7 +1399,7 @@ static int offscreen(struct studio *s, const char *path, int width, int height, 
     umber *graphics = backend ? studio_graphics(backend, why, sizeof(why)) : NULL;
     umber_target *target = graphics ? umber_offscreen_target(backend, width, height, why, sizeof(why)) : NULL;
     if (target) {
-        studio_frame(s, graphics, width, height, display_scale, display_scale, 0.30);
+        studio_frame(s, graphics, width, height, display_scale, display_scale, 0.0);
         umber_frame frame = studio_frame(s, graphics, width, height, display_scale, display_scale, 0.45);
         umber_record record;
         umber_target_capture(target);

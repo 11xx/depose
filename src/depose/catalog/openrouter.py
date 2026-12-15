@@ -144,9 +144,6 @@ def _read(url: str, media_type: str) -> bytes:
         return _stream_read(client, url, media_type)
 
 
-_DEFAULT_READ = _read
-
-
 class _StructuredPage(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
