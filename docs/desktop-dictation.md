@@ -25,13 +25,15 @@ bottom_margin = 104
 shadow_blur = 14.0
 shadow_opacity = 0.40
 reduced_motion = false
+live_transcript = false
+live_transcript_lines = 2
 
 [light]
 surface = "#f6f7f9"
 surface_alpha = 0.94
 ```
 
-Appearance accepts `system`, `dark` and `light`. Presets are `default`, `frost`, `amber`, `emerald`, `rose` and `high-contrast`. Optional `[dark]` and `[light]` tables override the preset's `surface`, `caption_surface`, `text`, `glyph`, `rim_idle`, `rim_processing`, `rim_delivered`, `rim_failed`, `delivered_glyph` and `failed_glyph` as `#RRGGBB` colors. The surface and caption alpha values span 0.2–1, and `sheen_alpha` spans 0–0.5. The bottom margin accepts 0–400 logical pixels (0–300 on the customizer slider); shadow blur accepts 0–18 pixels and shadow opacity accepts 0–0.85. Reduced motion removes transitions and looping phase animations.
+Appearance accepts `system`, `dark` and `light`. Presets are `default`, `frost`, `amber`, `emerald`, `rose` and `high-contrast`. Optional `[dark]` and `[light]` tables override the preset's `surface`, `caption_surface`, `text`, `glyph`, `rim_idle`, `rim_processing`, `rim_delivered`, `rim_failed`, `delivered_glyph` and `failed_glyph` as `#RRGGBB` colors. The surface and caption alpha values span 0.2–1, and `sheen_alpha` spans 0–0.5. The bottom margin accepts 0–400 logical pixels (0–300 on the customizer slider); shadow blur accepts 0–18 pixels and shadow opacity accepts 0–0.85. `live_transcript` defaults to `false`, and `live_transcript_lines` accepts `2` (default) or `3` for the rolling live caption above the waveform pill. Reduced motion removes transitions, caption rolls and looping phase animations.
 
 The `build [DIR]` command builds both native programs into `DIR`, which defaults to `~/.local/bin`. Depose looks beside its launcher, then on PATH, and builds the customizer in its private cache if needed. Editable installs and wheels carry the sources. Builds use a C11 compiler, `pkg-config`, `wayland-scanner`, the Wayland protocols, Vulkan headers, and development files for Wayland, json-c and Umber. For a GLib-free binary, supply HarfBuzz built with GLib disabled. Set `PKG_CONFIG_PATH` for dependencies installed outside the system and user prefixes. The overlay needs a Vulkan 1.3 driver that supports transparent Wayland surfaces, such as Mesa's software Vulkan driver. The daemon's optional portal watcher uses the system's `libsystemd.so.0` and a user session bus.
 
@@ -77,8 +79,10 @@ specific to native capture. HTTP, file transcription and replay use file models.
 ### Enable a live setup
 
 Use an OpenRouter key with Global region and Realtime alpha access.
-Depose checks the [ZDR inventory](https://openrouter.ai/api/v1/endpoints/zdr)
-before each paid connection. The selected model must have one active
+Depose checks the endpoint metadata, the [ZDR inventory](https://openrouter.ai/api/v1/endpoints/zdr)
+and the public model page in parallel before each paid connection, reusing
+unauthenticated HTTP connections across live takes without caching verification
+results or opening standby connections. The selected model must have one active
 ElevenLabs endpoint, explicit `safety_retention: false` in that inventory and
 the expected session tariff. The connection allows only ElevenLabs and
 disables provider fallback. Missing or conflicting evidence blocks the session.
@@ -109,10 +113,14 @@ two or three letter lowercase language code is supported. Live requests
 reject prompts, keywords, dictionary uploads and extra transcription features.
 Local dictionary replacements apply only to the final result.
 
-In `depose dictation indicator`, switch **Live transcript** on or off and
-select **Save**. It defaults to off. The switch controls the short, changing
-caption, independently of routing, streaming and final delivery. Sample text
-in the customizer and **Test on Overlay** needs no microphone or connection.
+In `depose dictation indicator`, switch **Live transcript** on or off, choose
+**2 lines** (default) or **3 lines**, and select **Save**. It defaults to off.
+When enabled, live speech wraps by measured width inside the compact bubble
+above the fixed waveform pill, expanding upward to the chosen line limit while
+older lines gently roll away and the newest words remain legible. The switch
+controls only the live caption, independently of routing, streaming and final
+delivery. Sample text in the customizer and **Test on Overlay** demonstrates
+the multi-line wrap and line limit without a microphone or connection.
 A visible caption can be seen by other people and screen sharing software.
 
 ### Delivery, cancellation and cost

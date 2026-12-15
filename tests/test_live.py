@@ -32,7 +32,8 @@ class Capture:
         self.on_pcm(PCM)
 
     def finish(self):
-        self.on_pcm(b"\x01\x02")
+        if self.on_pcm is not None:
+            self.on_pcm(b"\x01\x02")
         return self.path
 
 
@@ -481,3 +482,311 @@ def test_segment_boundary_does_not_force_a_short_tail():
             break
     assert sum(n for n, _ in frames) == 23 * 96000
     assert sum(commit for _, commit in frames) == 1
+
+
+def _public_metadata_payloads(model, *, price="0.22", safety_retention=False, zdr_present=True):
+    api, page = live.adapter.openrouter.sources(model)
+    zdr = f"{live.adapter.openrouter.ORIGIN}/api/v1/endpoints/zdr"
+    endpoint = {"tag": "elevenlabs", "status": 0, "model_id": model,
+                "pricing": {"prompt": price, "completion": "0", "discount": 0}}
+    listed = dict(endpoint, safety_retention=safety_retention)
+    offer = {"@type": "UnitPriceSpecification", "name": "Session Hours", "price": float(price),
+             "priceCurrency": "USD", "unitText": "per hour"}
+    app = {"url": page, "@type": "SoftwareApplication", "offers": [{"priceSpecification": offer}]}
+    return {
+        api: ("application/json", json.dumps({
+            "data": {"id": model, "architecture": {"modality": "audio->text"}, "endpoints": [endpoint]}
+        }).encode("utf-8")),
+        zdr: ("application/json", json.dumps({"data": [listed] if zdr_present else []}).encode("utf-8")),
+        page: ("text/html", f'<script type="application/ld+json">{json.dumps(app)}</script>'.encode("utf-8")),
+    }
+
+
+def test_parallel_public_metadata_overlap_cookie_isolation_and_daemon_reuse(tmp_path, monkeypatch):
+    import httpx
+    import websockets.sync.client
+
+    model = live.MODELS[1]
+    api, page = live.adapter.openrouter.sources(model)
+    zdr = f"{live.adapter.openrouter.ORIGIN}/api/v1/endpoints/zdr"
+    payloads = _public_metadata_payloads(model)
+
+    # Set proxy env vars to prove trust_env=False ignores them.
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+
+    barrier = threading.Barrier(3, timeout=3.0)
+    calls = []
+    calls_lock = threading.Lock()
+    active_now = 0
+    max_concurrent = 0
+    clients = []
+
+    class OverlapTransport(httpx.BaseTransport):
+        def handle_request(self, request):
+            nonlocal active_now, max_concurrent
+            url = str(request.url)
+            assert "authorization" not in request.headers
+            assert "cookie" not in request.headers
+            assert request.headers.get("accept-encoding") == "identity"
+            expected_accept, body = payloads[url]
+            assert request.headers.get("accept") == expected_accept
+            with calls_lock:
+                active_now += 1
+                max_concurrent = max(max_concurrent, active_now)
+                calls.append(url)
+            try:
+                # Barrier fails if the three GETs do not execute concurrently.
+                barrier.wait()
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": expected_accept, "Set-Cookie": "session=must-not-persist; Path=/"},
+                    stream=httpx.ByteStream(body),
+                )
+            finally:
+                with calls_lock:
+                    active_now -= 1
+
+    transport = OverlapTransport()
+
+    def make_client():
+        client = live.adapter.openrouter.public_client(transport=transport)
+        clients.append(client)
+        return client
+
+    pool = live.adapter.PublicClientPool(factory=make_client)
+
+    config = tmp_path / "settings.toml"
+    config.write_text('[dictation]\nkeep_history=true\nlive_zdr_workspace=true\n'
+                      f'[setups.dictation.routing]\nmodel="openrouter:{model}"\n')
+    history = History(tmp_path / "takes")
+    routes = Routes(tmp_path / "state", config=config)
+    indicator = Indicator()
+    indicator.warm = lambda: None
+    indicator._send = lambda *_, **__: True
+
+    peers = []
+    connected = []
+    pasted = []
+
+    def connect(url, **kwargs):
+        peer = Peer()
+        peers.append(peer)
+        connected.append((url, kwargs))
+        return peer
+
+    monkeypatch.setattr(websockets.sync.client, "connect", connect)
+    monkeypatch.setattr(live.keys, "resolve", lambda *_: SimpleNamespace(value="fixture-secret"))
+
+    controller = Controller(
+        history, Capture, None, SimpleNamespace(close=lambda: None, model_status=lambda: {}),
+        indicator, lambda: "target", lambda text, target: pasted.append((text, target)),
+        lambda: True, routes=routes, live_http=pool,
+    )
+    try:
+        # Lazy pool: zero HTTP clients created before a live take runs.
+        assert clients == [] and calls == []
+
+        # Take 1: all three GETs overlap concurrently on one lazily created client.
+        id1 = controller.start()["id"]
+        controller.stop()
+        controller.processing.submit(lambda: None).result(timeout=5)
+        take1 = history.read(id1)
+        assert take1.text() == "Final words" and take1.state == "dispatched"
+        assert len(clients) == 1 and not clients[0].is_closed
+        assert max_concurrent == 3 and set(calls) == {api, zdr, page} and len(calls) == 3
+
+        # Take 2: reuses the exact same HTTP client and performs three fresh parallel GETs.
+        barrier.reset()
+        id2 = controller.start()["id"]
+        controller.stop()
+        controller.processing.submit(lambda: None).result(timeout=5)
+        take2 = history.read(id2)
+        assert take2.text() == "Final words" and take2.state == "dispatched"
+        assert len(clients) == 1 and len(calls) == 6
+        assert len(connected) == 2 and len(pasted) == 2
+    finally:
+        controller.close()
+
+    assert clients[0].is_closed
+
+
+@pytest.mark.parametrize("drift", ["zdr_removed", "safety_retention", "price_changed"])
+def test_reused_client_never_caches_stale_metadata_across_takes(tmp_path, monkeypatch, drift):
+    import httpx
+    import websockets.sync.client
+
+    model = live.MODELS[1]
+    state = {"payloads": _public_metadata_payloads(model)}
+    clients = []
+    requests_seen = []
+
+    class MutatingTransport(httpx.BaseTransport):
+        def handle_request(self, request):
+            url = str(request.url)
+            requests_seen.append(url)
+            media, body = state["payloads"][url]
+            return httpx.Response(200, headers={"Content-Type": media}, stream=httpx.ByteStream(body))
+
+    transport = MutatingTransport()
+
+    def make_client():
+        client = live.adapter.openrouter.public_client(transport=transport)
+        clients.append(client)
+        return client
+
+    pool = live.adapter.PublicClientPool(factory=make_client)
+    config = tmp_path / "settings.toml"
+    config.write_text('[dictation]\nkeep_history=true\nlive_zdr_workspace=true\n'
+                      f'[setups.dictation.routing]\nmodel="openrouter:{model}"\n')
+    history = History(tmp_path / "takes")
+    routes = Routes(tmp_path / "state", config=config)
+    indicator = Indicator()
+    indicator.warm = lambda: None
+    indicator._send = lambda *_, **__: True
+
+    key_calls = []
+    connected = []
+    monkeypatch.setattr(websockets.sync.client, "connect", lambda *a, **kw: (connected.append(a), Peer())[1])
+    monkeypatch.setattr(live.keys, "resolve", lambda *a: (key_calls.append(a), SimpleNamespace(value="secret"))[1])
+
+    controller = Controller(
+        history, Capture, None, SimpleNamespace(close=lambda: None, model_status=lambda: {}),
+        indicator, lambda: "target", lambda *_: None, lambda: True, routes=routes, live_http=pool,
+    )
+    try:
+        id1 = controller.start()["id"]
+        controller.stop()
+        controller.processing.submit(lambda: None).result(timeout=5)
+        assert history.read(id1).text() == "Final words"
+        assert len(clients) == 1 and len(key_calls) == 1 and len(connected) == 1
+
+        # Mutate live metadata before take 2 while reusing the exact same client.
+        if drift == "zdr_removed":
+            state["payloads"] = _public_metadata_payloads(model, zdr_present=False)
+        elif drift == "safety_retention":
+            state["payloads"] = _public_metadata_payloads(model, safety_retention=True)
+        else:
+            state["payloads"] = _public_metadata_payloads(model, price="0.25")
+
+        id2 = controller.start()["id"]
+        controller.stop()
+        controller.processing.submit(lambda: None).result(timeout=5)
+        take2 = history.read(id2)
+        assert take2.issue == "cost-unverifiable"
+        assert not take2.exposed and take2.text() is None
+        assert len(clients) == 1 and len(requests_seen) == 6
+        assert len(key_calls) == 1 and len(connected) == 1
+    finally:
+        controller.close()
+
+
+@pytest.mark.parametrize("mode", ["redirect", "http500", "timeout", "encoding", "oversize"])
+def test_parallel_metadata_failure_controls_fail_closed(mode):
+    import httpx
+
+    model = live.MODELS[0]
+    api, page = live.adapter.openrouter.sources(model)
+    zdr = f"{live.adapter.openrouter.ORIGIN}/api/v1/endpoints/zdr"
+    payloads = _public_metadata_payloads(model)
+    seen = []
+
+    class FaultTransport(httpx.BaseTransport):
+        def handle_request(self, request):
+            url = str(request.url)
+            seen.append(url)
+            media, body = payloads[url]
+            if url == zdr:
+                if mode == "redirect":
+                    return httpx.Response(302, headers={"Location": "https://example.invalid/zdr"})
+                if mode == "http500":
+                    return httpx.Response(500, stream=httpx.ByteStream(b"server error"))
+                if mode == "timeout":
+                    raise httpx.ReadTimeout("timed out")
+                if mode == "encoding":
+                    return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=httpx.ByteStream(body))
+                if mode == "oversize":
+                    return httpx.Response(200, headers={"Content-Type": media},
+                                          stream=httpx.ByteStream(b"x" * (4 * 1024 * 1024 + 1)))
+            return httpx.Response(200, headers={"Content-Type": media}, stream=httpx.ByteStream(body))
+
+    with live.adapter.openrouter.public_client(transport=FaultTransport()) as client:
+        with pytest.raises((live.LiveError, live.adapter.openrouter.PriceUnavailable)):
+            live.adapter.verify(model, client=client)
+    assert "https://example.invalid/zdr" not in seen
+
+
+def test_parallel_metadata_verify_honors_cancellation():
+    import httpx
+
+    model = live.MODELS[0]
+    payloads = _public_metadata_payloads(model)
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    class ChunkedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            started.set()
+            # Yield chunks while waiting for cancellation to interrupt promptly.
+            for _ in range(50):
+                yield b" "
+                if cancelled.wait(0.02):
+                    yield b" "
+                    return
+
+    class SlowTransport(httpx.BaseTransport):
+        def handle_request(self, request):
+            url = str(request.url)
+            media, body = payloads[url]
+            if url.endswith("/zdr"):
+                return httpx.Response(200, headers={"Content-Type": media}, stream=ChunkedStream())
+            return httpx.Response(200, headers={"Content-Type": media}, stream=httpx.ByteStream(body))
+
+    errors = []
+
+    def run():
+        with live.adapter.openrouter.public_client(transport=SlowTransport()) as client:
+            try:
+                live.adapter.verify(model, client=client, cancelled=cancelled)
+            except Exception as exc:
+                errors.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    assert started.wait(2.0)
+    cancelled.set()
+    worker.join(timeout=3.0)
+    assert not worker.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], live.LiveError) and errors[0].code == "cancelled"
+
+
+def test_file_route_take_never_opens_live_metadata_pool(tmp_path):
+    config = tmp_path / "settings.toml"
+    config.write_text("[dictation]\nkeep_history=true\n")
+    history = History(tmp_path / "takes")
+    routes = Routes(tmp_path / "state", config=config)
+    indicator = Indicator()
+    indicator.warm = lambda: None
+    indicator._send = lambda *_, **__: True
+    pool_opened = []
+    pool = live.adapter.PublicClientPool(factory=lambda: pool_opened.append(True))
+    engine = SimpleNamespace(
+        transcribe=lambda path, expose, **_: (expose(), "Ordinary file text")[1],
+        close=lambda: None,
+        model_status=lambda: {},
+    )
+    pasted = []
+    controller = Controller(
+        history, Capture, None, engine, indicator, lambda: "target",
+        lambda text, target: pasted.append((text, target)), lambda: True,
+        routes=routes, live_http=pool,
+    )
+    try:
+        identifier = controller.start()["id"]
+        controller.stop()
+        controller.processing.submit(lambda: None).result(timeout=5)
+        assert history.read(identifier).text() == "Ordinary file text"
+        assert pasted == [("Ordinary file text", "target")]
+        assert pool_opened == []
+    finally:
+        controller.close()

@@ -1,6 +1,7 @@
 """Read a duration tariff from public OpenRouter metadata."""
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import re
 from dataclasses import dataclass, replace
@@ -92,26 +93,58 @@ class PublicPrice(Wire):
                        public_quote=evidence)
 
 
-def _read(url: str, media_type: str) -> bytes:
+class _NoCookiesPolicy(http.cookiejar.DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
+
+    def return_ok(self, cookie, request):
+        return False
+
+
+def public_client(*, transport: httpx.BaseTransport | None = None) -> httpx.Client:
+    """Create an unauthenticated, redirect-free, proxy-free HTTP client for public OpenRouter reads."""
+    options = {} if transport is None else {"transport": transport}
+    return httpx.Client(
+        trust_env=False,
+        follow_redirects=False,
+        timeout=3.0,
+        cookies=http.cookiejar.CookieJar(policy=_NoCookiesPolicy()),
+        limits=httpx.Limits(max_connections=3, max_keepalive_connections=3, keepalive_expiry=60.0),
+        **options,
+    )
+
+
+def _stream_read(client: httpx.Client, url: str, media_type: str, *, is_aborted=None) -> bytes:
     deadline = monotonic() + 6
+    if is_aborted is not None and is_aborted():
+        raise PriceUnavailable("public metadata read was cancelled")
     try:
-        with httpx.Client(trust_env=False, follow_redirects=False, timeout=3.0) as client:
-            with client.stream("GET", url, headers={"Accept": media_type, "Accept-Encoding": "identity"}) as response:
-                response.raise_for_status()
-                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                    raise PriceUnavailable("public metadata returned an unsupported encoding")
-                body = bytearray()
-                for chunk in response.iter_raw():
-                    if monotonic() > deadline or len(body) + len(chunk) > _LIMIT:
-                        raise PriceUnavailable("public metadata exceeded the time or size limit")
-                    body.extend(chunk)
-                if monotonic() > deadline:
-                    raise PriceUnavailable("public metadata exceeded the time limit")
-                return bytes(body)
+        with client.stream("GET", url, headers={"Accept": media_type, "Accept-Encoding": "identity"}) as response:
+            response.raise_for_status()
+            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                raise PriceUnavailable("public metadata returned an unsupported encoding")
+            body = bytearray()
+            for chunk in response.iter_raw():
+                if is_aborted is not None and is_aborted():
+                    raise PriceUnavailable("public metadata read was cancelled")
+                if monotonic() > deadline or len(body) + len(chunk) > _LIMIT:
+                    raise PriceUnavailable("public metadata exceeded the time or size limit")
+                body.extend(chunk)
+            if monotonic() > deadline:
+                raise PriceUnavailable("public metadata exceeded the time limit")
+            return bytes(body)
     except httpx.HTTPStatusError as exc:
         raise PriceUnavailable(f"public metadata returned HTTP {exc.response.status_code}") from None
     except httpx.HTTPError:
         raise PriceUnavailable("public metadata could not be read within the network limits") from None
+
+
+def _read(url: str, media_type: str) -> bytes:
+    with public_client() as client:
+        return _stream_read(client, url, media_type)
+
+
+_DEFAULT_READ = _read
 
 
 class _StructuredPage(HTMLParser):

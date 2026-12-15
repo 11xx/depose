@@ -92,7 +92,9 @@ class _RetiredTranscript:
 
 class Controller:
     def __init__(self, history, capture, salvage, engine, indicator, focus, paste, keep, timing=None, notifier=None,
-                 routes=None, source=None, source_available=None):
+                 routes=None, source=None, source_available=None, live_http=None):
+        from .adapters.openrouter_live import PublicClientPool
+
         self.history = history
         self.capture = capture
         self.salvage = salvage
@@ -104,6 +106,7 @@ class Controller:
         self.routes = routes
         self.source = source
         self.source_available = source_available
+        self.live_http = live_http if live_http is not None else PublicClientPool()
         self.model_pending = None
         self.model_issue = None
         self.active = None
@@ -242,7 +245,8 @@ class Controller:
                         pass
             stopped = threading.Event()
             if live_model(take.routing):
-                session = LiveSession(take, audio, self.routes, lambda text: self._revision(take.id, text))
+                session = LiveSession(take, audio, self.routes, lambda text: self._revision(take.id, text),
+                                      http_pool=self.live_http)
                 self.live[take.id] = session
                 checkpoint = self.checkpoints.submit(session.checkpoint, self.history, stopped)
                 session.start()
@@ -735,4 +739,5 @@ class Controller:
         if self.sources:
             self.sources.close()
         self.engine.close()
+        self.live_http.close()
         self.indicator.close()

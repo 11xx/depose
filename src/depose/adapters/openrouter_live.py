@@ -1,8 +1,11 @@
 """OpenRouter alpha transport for native, transcript-only Scribe sessions."""
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 import json
 import logging
 import struct
+import threading
 import time
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -28,18 +31,91 @@ class LiveError(Exception):
         super().__init__(code)
 
 
-def verify(model):
+class PublicClientPool:
+    """Lazy, unauthenticated HTTP client pool reused across live takes in one daemon."""
+
+    def __init__(self, *, factory=openrouter.public_client):
+        self._factory = factory
+        self._lock = threading.Lock()
+        self._client = None
+        self._closed = False
+
+    def acquire(self):
+        with self._lock:
+            if self._closed:
+                raise LiveError("cancelled")
+            if self._client is None:
+                self._client = self._factory()
+            return self._client
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            client, self._client = self._client, None
+        if client is not None:
+            client.close()
+
+
+def verify(model, *, client=None, cancelled=None):
     """Require a single, currently ZDR-listed endpoint and the pinned session tariff."""
     endpoint_url, page_url = openrouter.sources(model)
+    zdr_url = f"{openrouter.ORIGIN}/api/v1/endpoints/zdr"
+    if cancelled is not None and cancelled.is_set():
+        raise LiveError("cancelled")
 
-    def public(url):
-        return json.loads(openrouter._read(url, "application/json"), object_pairs_hook=_unique_object)["data"]
+    use_patched_read = client is None and openrouter._read is not openrouter._DEFAULT_READ
+    client_cm = (nullcontext(None) if use_patched_read
+                 else nullcontext(client) if client is not None
+                 else openrouter.public_client())
+    abort = threading.Event()
 
-    data = public(endpoint_url)
+    def is_aborted():
+        return abort.is_set() or (cancelled is not None and cancelled.is_set())
+
+    targets = (
+        ("endpoints", endpoint_url, "application/json"),
+        ("zdr", zdr_url, "application/json"),
+        ("page", page_url, "text/html"),
+    )
+
+    with client_cm as active_client:
+        def fetch(url, media_type):
+            if cancelled is not None and cancelled.is_set():
+                abort.set()
+                raise LiveError("cancelled")
+            if abort.is_set():
+                raise openrouter.PriceUnavailable("public metadata read was cancelled")
+            try:
+                if use_patched_read:
+                    return openrouter._read(url, media_type)
+                return openrouter._stream_read(active_client, url, media_type, is_aborted=is_aborted)
+            except Exception:
+                abort.set()
+                raise
+
+        bodies = {}
+        first_error = None
+        with ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix="depose-live-meta") as pool:
+            futures = {pool.submit(fetch, url, media_type): name for name, url, media_type in targets}
+            for future in as_completed(futures):
+                name = futures[future]
+                try:
+                    bodies[name] = future.result()
+                except Exception as exc:
+                    abort.set()
+                    if first_error is None:
+                        first_error = exc
+        if cancelled is not None and cancelled.is_set():
+            raise LiveError("cancelled")
+        if first_error is not None:
+            raise first_error
+
+    data = json.loads(bodies["endpoints"], object_pairs_hook=_unique_object)["data"]
     endpoint, = data["endpoints"]
-    listed, = (row for row in public(f"{openrouter.ORIGIN}/api/v1/endpoints/zdr") if row["model_id"] == model)
+    zdr_rows = json.loads(bodies["zdr"], object_pairs_hook=_unique_object)["data"]
+    listed, = (row for row in zdr_rows if row["model_id"] == model)
     page = openrouter._StructuredPage()
-    page.feed(openrouter._read(page_url, "text/html").decode())
+    page.feed(bodies["page"].decode())
     page.close()
     app, = (item for item in page.documents if isinstance(item, dict)
             and item.get("@type") == "SoftwareApplication" and item.get("url") == page_url)

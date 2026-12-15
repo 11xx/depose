@@ -26,6 +26,7 @@ _SESSION_SECONDS = 65
 # Reserve connection time including an allowance for shutdown. A missing
 # provider receipt never releases a possibly billed part of the reservation.
 _RESERVE = adapter.HOURLY * 72 / 3600
+_DEFAULT_VERIFY = adapter.verify
 
 
 def live_model(route):
@@ -87,10 +88,11 @@ class AudioBuffer:
 class LiveSession:
     """The callback receives replacement hypotheses. Only result() returns final text."""
 
-    def __init__(self, take, audio, routes, on_revision):
+    def __init__(self, take, audio, routes, on_revision, *, http_pool=None):
         self.take, self.audio = take, audio
         self.ready = Future()
         self.routes, self.on_revision = routes, on_revision
+        self.http_pool = http_pool
         self.model = live_model(take.routing)
         self.cancelled = threading.Event()
         self.ws = None
@@ -165,7 +167,14 @@ class LiveSession:
         _, cap, _ = self.routes.live_policy(self.take.routing)
         if cap is not None and Decimal(str(cap)) < _RESERVE:
             raise LiveError("cost-ceiling-exceeded")
-        adapter.verify(self.model)
+        if adapter.verify is _DEFAULT_VERIFY:
+            client = None
+            if (self.http_pool is not None
+                    and adapter.openrouter._read is adapter.openrouter._DEFAULT_READ):
+                client = self.http_pool.acquire()
+            adapter.verify(self.model, client=client, cancelled=self.cancelled)
+        else:
+            adapter.verify(self.model)
         self._check()
         key = keys.resolve("openrouter").value
         self._check()
