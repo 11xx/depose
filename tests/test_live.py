@@ -258,7 +258,7 @@ def test_storage_barrier_and_overflow_fail_closed(recorder, monkeypatch):
     assert not take.exposed and not r.connected and not r.pasted
     assert take.issue == "capture-checkpoint-failed"
     audio = live.AudioBuffer()
-    audio.feed(bytes(960002))
+    audio.feed(bytes(live._BUFFER_SECONDS * 96000 + 2))
     with pytest.raises(live.LiveError, match="partial"):
         audio.next_frame()
 
@@ -297,6 +297,7 @@ def test_release_cannot_promote_an_uncommitted_partial(recorder):
     take = finish(r, identifier)
     assert take.exposed and not take.text() and not r.pasted
 
+
 def test_exact_endpoint_consent_without_workspace_assertion(recorder):
     r = recorder
     model = "openrouter:elevenlabs/scribe-v3-live"
@@ -331,3 +332,152 @@ def test_endpoint_policy_refusal_precedes_key_and_connection(recorder, monkeypat
     take = finish(r, identifier)
     assert checked == ["elevenlabs/scribe-v3-live"]
     assert not take.exposed and not r.connected and not r.pasted
+
+
+def test_delayed_open_and_backlog_preserve_every_sample(recorder, monkeypatch):
+    import websockets.sync.client
+
+    r = recorder
+    connect = websockets.sync.client.connect
+    recv = r.peer.recv
+    open_timeouts = []
+    startup_timeouts = []
+    buffered = bytes(11 * 96000)
+
+    def slow_connect(url, **options):
+        open_timeouts.append(options["open_timeout"])
+        if options["open_timeout"] <= 6:
+            raise TimeoutError("fixture")
+        return connect(url, **options)
+
+    def slow_start(timeout):
+        if not startup_timeouts:
+            startup_timeouts.append(timeout)
+            if timeout <= 6:
+                raise TimeoutError("fixture")
+        return recv(timeout)
+
+    monkeypatch.setattr(websockets.sync.client, "connect", slow_connect)
+    monkeypatch.setattr(r.peer, "recv", slow_start)
+    monkeypatch.setattr("test_live.PCM", buffered)
+    identifier = r.controller.start()["id"]
+    r.controller.stop()
+    take = finish(r, identifier)
+    assert take.text() == "Final words"
+    assert len(open_timeouts) == len(startup_timeouts) == 1
+    assert b"".join(base64.b64decode(f["audio_base_64"]) for f in r.peer.frames) == buffered + b"\x01\x02"
+
+
+@pytest.mark.parametrize("failure,issue", [
+    ("open", "live-connect-timeout"), ("start", "live-start-timeout"),
+    (403, "live-access-denied"), (402, "live-balance"), (504, "live-gateway-timeout"),
+    ("error", "live-provider-error"), ("close", "live-disconnected")])
+def test_failure_phase_is_actionable_and_content_free(recorder, monkeypatch, failure, issue):
+    import websockets.sync.client
+    from websockets.exceptions import InvalidStatus
+
+    r = recorder
+    secret = "untrusted private reply"
+    if isinstance(failure, int) or failure == "open":
+        def reject(*_, **kwargs):
+            if failure == "open":
+                raise TimeoutError(secret)
+            raise InvalidStatus(SimpleNamespace(status_code=failure, body=secret))
+        monkeypatch.setattr(websockets.sync.client, "connect", reject)
+    elif failure in ("start", "close"):
+        def fail(timeout):
+            if failure == "start":
+                raise TimeoutError(secret)
+            raise OSError(secret)
+        monkeypatch.setattr(r.peer, "recv", fail)
+    else:
+        r.peer.final = {"message_type": "error", "error": secret}
+    identifier = r.controller.start()["id"]
+    r.controller.stop()
+    take = finish(r, identifier)
+    assert take.issue == issue
+    assert take.exposed and take.audio.exists() and not take.text() and not r.pasted
+    assert secret not in str(r.packets) + str(take.record()) + (live.usage._directory() / "usage.jsonl").read_text()
+    assert "audio saved" in r.packets[-1]["text"] and "reply missing" not in r.packets[-1]["text"]
+
+
+@pytest.mark.parametrize("extra", [{}, {"commit_strategy": None}])
+def test_native_start_can_omit_manual_default(recorder, extra):
+    r = recorder
+    start = r.peer.inbound.get_nowait()
+    config = {"sample_rate": 48000, "audio_format": "pcm_48000", "model_id": "scribe_v3_live",
+              "include_timestamps": False, **extra}
+    r.peer.inbound.put({**start, "config": config})
+    identifier = r.controller.start()["id"]
+    r.controller.stop()
+    take = finish(r, identifier)
+    assert take.text() == "Final words"
+    assert r.pasted == [("Final words", "target")]
+    assert parse_qs(urlsplit(r.connected[0][0]).query)["commit_strategy"] == ["manual"]
+
+
+@pytest.mark.parametrize("extra", [
+    {"commit_strategy": "vad"}, {"commit_strategy": "turn_prediction"},
+    {"commit_strategy": "unrecognized"}, {"audio_format": "pcm_16000"}, {"sample_rate": 16000},
+])
+def test_contradictory_session_settings_block_audio(recorder, extra):
+    r = recorder
+    start = r.peer.inbound.get_nowait()
+    r.peer.inbound.put({**start, "config": {**start["config"], **extra}})
+    identifier = r.controller.start()["id"]
+    r.controller.stop()
+    take = finish(r, identifier)
+    assert take.issue == "live-protocol" and take.exposed
+    assert not r.peer.frames and not take.text() and not r.pasted
+
+
+@pytest.mark.parametrize("missing_final", [True, False])
+def test_long_take_accumulates_segments_only_after_requested_commits(recorder, monkeypatch, missing_final):
+    r = recorder
+    original = r.peer.send
+    commits = []
+    expected = bytes(24 * 96000)
+    monkeypatch.setattr("test_live.PCM", expected)
+    ack = threading.Event()
+
+    def respond(payload):
+        if json.loads(payload)["commit"]:
+            commits.append(True)
+            r.peer.final = {"message_type": "committed_transcript",
+                            "text": "First segment" if len(commits) == 1 else "Final segment"}
+            if missing_final and len(commits) == 2:
+                r.peer.final = {"message_type": "error"}
+        original(payload)
+        if len(commits) == 1:
+            ack.set()
+
+    r.peer.send = respond
+    identifier = r.controller.start()["id"]
+    try:
+        assert ack.wait(2)
+        assert not r.history.read(identifier).text() and not r.pasted
+        r.peer.inbound.put({"message_type": "partial_transcript", "text": "Revised words"})
+    finally:
+        r.controller.stop()
+    take = finish(r, identifier)
+    assert len(commits) == 2
+    if missing_final:
+        assert take.text() is None and not r.pasted and take.exposed
+    else:
+        assert take.text() == "First segment Final segment"
+        assert r.pasted == [(take.text(), "target")]
+    assert b"".join(base64.b64decode(f["audio_base_64"]) for f in r.peer.frames) == expected + b"\x01\x02"
+
+
+def test_segment_boundary_does_not_force_a_short_tail():
+    audio = live.AudioBuffer()
+    audio.feed(bytes(23 * 96000))
+    audio.seal()
+    frames = []
+    while True:
+        block, commit, final = audio.next_frame()
+        frames.append((len(block), commit))
+        if final:
+            break
+    assert sum(n for n, _ in frames) == 23 * 96000
+    assert sum(commit for _, commit in frames) == 1

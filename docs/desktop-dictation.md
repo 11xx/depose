@@ -121,10 +121,16 @@ Each press uses one manually committed session. A bounded queue feeds 48 kHz
 mono signed 16-bit little-endian samples in parallel with the private Opus
 recording. The initial recording checkpoint, daily reservation and durable
 possible-charge marker precede the connection. A crash during capture can
-leave less recoverable audio than the provider received. Only the final
-provider commit after a successful seal can enter the saved transcript and
-normal focus-checked paste path. Provisional text stays out of history,
-receipts, status, teaching and clipboard delivery.
+leave less recoverable audio than the provider received.
+
+[Scribe can automatically commit long segments](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/transcripts-and-commit-strategies)
+even in manual mode. Depose requests intermediate commits at quiet frames
+after 22 seconds or at 27 seconds of continuous speech. The preview can
+pause briefly while Depose buffers two seconds of following audio to avoid a
+short final segment. Intermediate text stays in memory. Only after the
+recording seals and the provider confirms the final segment can the complete
+transcript enter storage and the normal focus-checked paste path. Provisional
+text stays out of history, receipts, status, teaching and clipboard delivery.
 
 Run `depose dictation cancel` while recording to stop the live session and
 keep the audio without pasting. Cancellation cannot recall audio already sent.
@@ -134,9 +140,15 @@ upload. To retry, select a cloud file setup explicitly, for example
 `depose dictation retry TAKE_ID --setup dictation --accept-possible-charge`.
 Use that flag only when a further charge is acceptable.
 
-Live takes support up to 60 seconds of audio. Depose allows a 10-second
-buffer, five seconds for a final response and 65 seconds total from connection
-attempt through processing. It reserves 72 seconds including shutdown margin
+Live takes support up to 60 seconds of audio. A 30-second memory buffer
+preserves the opening words during setup. Depose allows up to 15 seconds
+to open the connection, 10 seconds for the Scribe acknowledgement and five
+seconds for a final response, subject to a 65-second overall session limit.
+The indicator distinguishes connection, startup, access, balance and final
+response failures. Only predefined failure categories enter the take record
+and recorder journal. Provider response bodies stay private.
+
+Depose reserves 72 seconds including shutdown margin
 ($0.0044 at $0.22 per session hour) against both request and daily limits.
 The daily ledger retains that conservative estimate after a connection attempt.
 The provider bills connection time including silence and may temporarily

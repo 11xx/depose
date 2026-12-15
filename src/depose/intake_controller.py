@@ -43,6 +43,24 @@ _CAPTURE_FAILURES = {
 }
 
 
+_LIVE_FAILURES = {
+    "live-connect-timeout": "Live connection timed out",
+    "live-connect-failed": "Live connection failed",
+    "live-start-timeout": "Scribe startup timed out",
+    "live-final-timeout": "Scribe final text timed out",
+    "live-gateway-timeout": "OpenRouter timeout (504)",
+    "live-upgrade-refused": "Live connection refused",
+    "live-request-rejected": "Live request rejected (400)",
+    "live-balance": "Check OpenRouter balance (402)",
+    "live-access-denied": "Check Realtime access (403)",
+    "live-rate-limited": "Live rate limit (429)",
+    "live-unavailable": "Live provider unavailable",
+    "live-protocol": "Unexpected Scribe response",
+    "live-provider-error": "Scribe reported an error",
+    "live-disconnected": "Live connection lost",
+}
+
+
 _CREDENTIAL_ISSUES = frozenset({
     "credential-unavailable",
     "credential-store-locked",
@@ -557,7 +575,7 @@ class Controller:
                 self.sources.available(take.id)
             code = getattr(exc, "code", None)
             detail = getattr(exc, "detail", None)
-            allowed = {"empty", "silence", "partial", "exposure", "cancelled", "settings",
+            allowed = {*_LIVE_FAILURES, "empty", "silence", "partial", "exposure", "cancelled", "settings",
                        "dispatch-indeterminate", "cost-ceiling-exceeded", "cost-unverifiable",
                        "worker-interrupted", "local-resources-unavailable", "authority-missing", "credential-unavailable",
                        "credential-store-locked", "credential-rejected", "storage-failure", "invalid-request"}
@@ -578,7 +596,9 @@ class Controller:
                             oldest = next(iter(self.failed_targets))
                             del self.failed_targets[oldest]
                     if not self.active and self.visible_take == take.id:
-                        if issue in _CREDENTIAL_ISSUES:
+                        if issue in _LIVE_FAILURES:
+                            message = _LIVE_FAILURES[issue] + " · audio saved"
+                        elif issue in _CREDENTIAL_ISSUES:
                             message = _credential_pill_text(issue, detail)
                         else:
                             message = {**_PASTE_FAILURES, **_CAPTURE_FAILURES,

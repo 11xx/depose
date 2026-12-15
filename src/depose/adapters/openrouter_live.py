@@ -2,6 +2,7 @@
 import base64
 import json
 import logging
+import struct
 import time
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -11,6 +12,13 @@ from ..catalog.published import SESSION_USD
 from ..domain import _unique_object
 
 RATE = 48000
+OPEN_TIMEOUT = 15
+START_TIMEOUT = 10
+_HTTP_FAILURES = {
+    400: "live-request-rejected", 401: "credential-rejected", 402: "live-balance",
+    403: "live-access-denied", 429: "live-rate-limited", 502: "live-unavailable",
+    503: "live-unavailable", 504: "live-gateway-timeout",
+}
 HOURLY = Decimal(SESSION_USD)
 
 
@@ -48,6 +56,7 @@ def verify(model):
 
 
 def connect_session(model, language, key):
+    from websockets.exceptions import InvalidStatus, WebSocketException
     from websockets.sync.client import connect
 
     query = {"model": model, "audio_format": "pcm_48000", "commit_strategy": "manual",
@@ -57,49 +66,89 @@ def connect_session(model, language, key):
     # Frames and upgrade headers must stay out of application debug logging.
     logger = logging.Logger("depose.scribe")
     logger.disabled = True
-    return connect("wss://openrouter.ai/api/alpha/realtime?" + urlencode(query),
-                   additional_headers={"Authorization": "Bearer " + key}, proxy=None, logger=logger,
-                   compression=None, open_timeout=5, close_timeout=1, max_size=65536, max_queue=16)
+    try:
+        return connect("wss://openrouter.ai/api/alpha/realtime?" + urlencode(query),
+                       additional_headers={"Authorization": "Bearer " + key}, proxy=None, logger=logger,
+                       compression=None, open_timeout=OPEN_TIMEOUT, close_timeout=1, max_size=65536, max_queue=16)
+    except InvalidStatus as exc:
+        raise LiveError(_HTTP_FAILURES.get(exc.response.status_code, "live-upgrade-refused")) from None
+    except TimeoutError:
+        raise LiveError("live-connect-timeout") from None
+    except (OSError, WebSocketException):
+        raise LiveError("live-connect-failed") from None
 
 
 def _event(ws, timeout):
-    packet = json.loads(ws.recv(timeout=timeout), object_pairs_hook=_unique_object)
-    if not isinstance(packet, dict) or "error" in packet:
-        raise LiveError()
+    try:
+        packet = json.loads(ws.recv(timeout=timeout), object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        raise LiveError("live-protocol") from None
+    if not isinstance(packet, dict):
+        raise LiveError("live-protocol")
+    if "error" in packet or packet.get("message_type") == "error":
+        raise LiveError("live-provider-error")
     return packet
 
 
 def transcribe(ws, audio, check, on_revision):
-    started = _event(ws, 5)
-    config = started.get("config", {})
-    if (started.get("message_type") != "session_started" or config.get("commit_strategy") != "manual"
-            or config.get("sample_rate") != RATE or config.get("audio_format") != "pcm_48000"):
-        raise LiveError()
+    from websockets.exceptions import WebSocketException
+
+    try:
+        return _stream(ws, audio, check, on_revision)
+    except (OSError, WebSocketException):
+        raise LiveError("live-disconnected") from None
+
+
+def segment_boundary(size, block):
+    # Scribe may commit automatically after about 36 seconds, even in manual mode.
+    # Prefer a quiet frame before reaching the hard cut.
+    return size >= 27 * RATE * 2 or (
+        size >= 22 * RATE * 2 and all(abs(v) < 300 for v, in struct.iter_unpack("<h", block)))
+
+
+def _stream(ws, audio, check, on_revision):
+    try:
+        started = _event(ws, START_TIMEOUT)
+    except TimeoutError:
+        raise LiveError("live-start-timeout") from None
+    config = started.get("config")
+    # Manual commits are requested explicitly. The server may omit that default in its acknowledgement.
+    if (started.get("message_type") != "session_started" or not isinstance(config, dict)
+            or config.get("commit_strategy") not in (None, "manual") or config.get("sample_rate") != RATE
+            or config.get("audio_format") != "pcm_48000"):
+        raise LiveError("live-protocol")
     deadline = None
+    final = False
+    committed = []
     while True:
         check()
         frame = None if deadline else audio.next_frame()
         if frame:
-            block, final = frame
+            block, commit, final = frame
             ws.send(json.dumps({"message_type": "input_audio_chunk", "sample_rate": RATE,
-                                "audio_base_64": base64.b64encode(block).decode("ascii"), "commit": final}))
-            if final:
+                                "audio_base_64": base64.b64encode(block).decode("ascii"), "commit": commit}))
+            if commit:
                 deadline = time.monotonic() + 5
         if deadline and time.monotonic() >= deadline:
-            raise LiveError("partial")
+            raise LiveError("live-final-timeout")
         try:
             event = _event(ws, 0 if frame else .02)
         except TimeoutError:
             continue
         kind, text = event.get("message_type"), event.get("text")
         if not isinstance(text, str) or "\0" in text or len(text.encode()) > 32768:
-            raise LiveError()
+            raise LiveError("live-protocol")
         check()
         if kind == "partial_transcript":
-            on_revision(text)
+            on_revision(" ".join([*committed, text]).strip())
         elif kind == "committed_transcript" and deadline:
             if not text.strip():
                 raise LiveError("empty")
-            return text.strip()
+            committed.append(text.strip())
+            joined = " ".join(committed)
+            if final:
+                return joined
+            deadline = None
+            on_revision(joined)
         else:
             raise LiveError("partial")

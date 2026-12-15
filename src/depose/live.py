@@ -20,6 +20,8 @@ from .pipeline import usage
 MODELS = tuple(LIVE)
 _RATE = adapter.RATE
 _FRAME = _RATE * 2 // 20
+# Keep the first samples while endpoint checks, upgrade and session start run.
+_BUFFER_SECONDS = adapter.OPEN_TIMEOUT + adapter.START_TIMEOUT + 5
 _SESSION_SECONDS = 65
 # Reserve connection time including an allowance for shutdown. A missing
 # provider receipt never releases a possibly billed part of the reservation.
@@ -43,13 +45,14 @@ class AudioBuffer:
         self.failed = False
         self.done = False
         self.samples = 0
+        self.segment_bytes = 0
 
     def feed(self, pcm):
         with self.lock:
             if self.failed:
                 return
             self.samples += len(pcm) // 2
-            if self.done or len(pcm) % 2 or len(self.data) + len(pcm) > 10 * _RATE * 2:
+            if self.done or len(pcm) % 2 or len(self.data) + len(pcm) > _BUFFER_SECONDS * _RATE * 2:
                 self.failed = True
                 return
             self.data.extend(pcm)
@@ -68,8 +71,17 @@ class AudioBuffer:
             if not self.data:
                 raise LiveError("empty")
             block = bytes(self.data[:_FRAME])
-            del self.data[:_FRAME]
-            return block, self.done and not self.data
+            size = self.segment_bytes + len(block)
+            boundary = adapter.segment_boundary(size, block)
+            # Avoid a second, very short commit when the user releases near a cut.
+            if boundary and len(self.data) - len(block) < 2 * _RATE * 2:
+                if not self.done:
+                    return None
+                boundary = False
+            del self.data[:len(block)]
+            final = self.done and not self.data
+            self.segment_bytes = 0 if boundary else size
+            return block, boundary or final, final
 
 
 class LiveSession:
