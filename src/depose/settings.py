@@ -176,6 +176,7 @@ class Settings:
     yt_dlp: object = None
     voice_setups: tuple[str, ...] = ()
     live_zdr_workspace: bool = False
+    live_zdr_endpoint: str | None = None
 
 
 def read(path: Path | None = None) -> Settings:
@@ -211,11 +212,17 @@ def read(path: Path | None = None) -> Settings:
                               "`depose key set BACKEND`, or `depose key use BACKEND STORE` "
                               "for a key a store already holds")
     intake = document.pop("dictation", {})
-    if (not isinstance(intake, dict) or intake.keys() - {"keep_history", "paste", "source", "voice_setups", "live_zdr_workspace"}
+    fields = {"keep_history", "paste", "source", "voice_setups", "live_zdr_workspace", "live_zdr_endpoint"}
+    if (not isinstance(intake, dict) or intake.keys() - fields
             or type(intake.get("live_zdr_workspace", False)) is not bool
             or type(intake.get("keep_history", False)) is not bool):
         raise refusal("dictation",
-                      "Native dictation accepts keep_history, source, voice_setups, live_zdr_workspace and an application paste table")
+                      "Native dictation accepts keep_history, source, voice_setups, live_zdr_workspace, "
+                      "live_zdr_endpoint and an application paste table")
+    if "live_zdr_endpoint" in intake:
+        from .catalog.published import LIVE
+        if intake["live_zdr_endpoint"] not in tuple(f"openrouter:{model}" for model in LIVE):
+            raise refusal("dictation.live_zdr_endpoint", "Choose an exact live OpenRouter route ID")
     dictation_source = None
     if "source" in intake:
         from .intake_source import validate_source
@@ -297,4 +304,5 @@ def read(path: Path | None = None) -> Settings:
                     service_limits=limits,
                     keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste,
                     dictation_source=dictation_source, yt_dlp=yt_dlp_policy, voice_setups=tuple(voice),
-                    live_zdr_workspace=intake.get("live_zdr_workspace", False))
+                    live_zdr_workspace=intake.get("live_zdr_workspace", False),
+                    live_zdr_endpoint=intake.get("live_zdr_endpoint"))

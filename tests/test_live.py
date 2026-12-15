@@ -214,7 +214,7 @@ def test_off_is_private_even_on_meter_updates_and_toggle(recorder):
     assert recorder.packets[-1]["text"] == ""
 
 
-@pytest.mark.parametrize("failure", ["zdr", "unit", "price", "provider", "duplicate", None])
+@pytest.mark.parametrize("failure", ["zdr", "unit", "price", "provider", "duplicate", "safety", "unspecified", "conflict", None])
 def test_public_admission_needs_exact_session_offer_and_zdr(monkeypatch, failure):
     model = live.MODELS[0]
     endpoint = {"tag": "elevenlabs", "status": 0, "model_id": model,
@@ -227,11 +227,16 @@ def test_public_admission_needs_exact_session_offer_and_zdr(monkeypatch, failure
     offer = {"@type": "UnitPriceSpecification", "name": "Session Hours", "price": .22,
              "priceCurrency": "USD", "unitText": "per second" if failure == "unit" else "per hour"}
     app = {"url": page, "@type": "SoftwareApplication", "offers": [{"priceSpecification": offer}]}
+    listed = dict(endpoint, safety_retention=failure == "safety")
+    if failure == "unspecified":
+        del listed["safety_retention"]
+    if failure == "conflict":
+        endpoint["safety_retention"] = True
     responses = {
         api: json.dumps({"data": {"id": model, "architecture": {"modality": "audio->text"},
                                   "endpoints": [endpoint] * (2 if failure == "duplicate" else 1)}}),
         page: f'<script type="application/ld+json">{json.dumps(app)}</script>',
-        "https://openrouter.ai/api/v1/endpoints/zdr": json.dumps({"data": [] if failure == "zdr" else [endpoint]}),
+        "https://openrouter.ai/api/v1/endpoints/zdr": json.dumps({"data": [] if failure == "zdr" else [listed]}),
     }
     monkeypatch.setattr(live.adapter.openrouter, "_read", lambda url, _: responses[url].encode())
     if failure:
@@ -291,3 +296,38 @@ def test_release_cannot_promote_an_uncommitted_partial(recorder):
     r.peer.inbound.put({"message_type": "error"})
     take = finish(r, identifier)
     assert take.exposed and not take.text() and not r.pasted
+
+def test_exact_endpoint_consent_without_workspace_assertion(recorder):
+    r = recorder
+    model = "openrouter:elevenlabs/scribe-v3-live"
+    config = r.config.read_text().replace("live_zdr_workspace=true", f'live_zdr_endpoint="{model}"')
+    r.config.write_text(config.replace(model, "openrouter:elevenlabs/scribe-v2-realtime", 1))
+    with pytest.raises(IntakeError):
+        r.controller.routes.current()
+    r.config.write_text(config)
+    route, _ = r.controller.routes.current()
+    assert route.zdr and route.pinned_route == model
+    identifier = r.controller.start()["id"]
+    assert r.revised.wait(3)
+    r.controller.stop()
+    assert finish(r, identifier).text() == "Final words"
+    assert len(r.connected) == 1
+
+
+def test_endpoint_policy_refusal_precedes_key_and_connection(recorder, monkeypatch):
+    r = recorder
+    r.config.write_text(r.config.read_text().replace(
+        "live_zdr_workspace=true", 'live_zdr_endpoint="openrouter:elevenlabs/scribe-v3-live"'))
+    checked = []
+
+    def reject(model):
+        checked.append(model)
+        raise live.LiveError("cost-unverifiable")
+
+    monkeypatch.setattr(live.adapter, "verify", reject)
+    monkeypatch.setattr(live.keys, "resolve", lambda *_: pytest.fail("read credential after failed preflight"))
+    identifier = r.controller.start()["id"]
+    r.controller.stop()
+    take = finish(r, identifier)
+    assert checked == ["elevenlabs/scribe-v3-live"]
+    assert not take.exposed and not r.connected and not r.pasted

@@ -76,25 +76,31 @@ specific to native capture. HTTP, file transcription and replay use file models.
 
 ### Enable a live setup
 
-Use an OpenRouter key with Global region access, Realtime alpha access and a
-workspace guardrail enforcing zero data retention (ZDR). Confirm the guardrail
-in OpenRouter before setting `live_zdr_workspace`. This setting records your assertion.
-It leaves account settings untouched. The alpha accepts provider restrictions
-but lacks a per-request ZDR switch. Depose checks the public ZDR listing and
-the exact single ElevenLabs endpoint and price before each paid connection.
-The public listing cannot verify your account policy. A workspace with
-unsupported guardrails or an account without access can receive HTTP 403.
+Use an OpenRouter key with Global region and Realtime alpha access.
+Depose checks the [ZDR inventory](https://openrouter.ai/api/v1/endpoints/zdr)
+before each paid connection. The selected model must have one active
+ElevenLabs endpoint, explicit `safety_retention: false` in that inventory and
+the expected session tariff. The connection allows only ElevenLabs and
+disables provider fallback. Missing or conflicting evidence blocks the session.
 
-Add the following fields to the [settings file](../README.md#the-request), merging
-any existing tables. Replace the example model with the chosen live ID.
+For endpoint-level verification, put the same exact route ID in both fields
+in the [settings file](../README.md#the-request), merging any existing tables.
 
 ```toml
 [dictation]
-live_zdr_workspace = true
+live_zdr_endpoint = "openrouter:elevenlabs/scribe-v3-live"
 
 [setups.live.routing]
-model = "openrouter:elevenlabs/scribe-v2-realtime"
+model = "openrouter:elevenlabs/scribe-v3-live"
 ```
+
+The [Realtime alpha API](https://openrouter.ai/docs/guides/overview/multimodal/realtime)
+has no per-connection ZDR switch. Public checks describe the published
+endpoint at connection time. They cannot enforce a workspace policy or
+detect a change between verification and routing. For server-side enforcement,
+use an OpenRouter ZDR-only guardrail. If the workspace enforces ZDR, the
+alternative setting `live_zdr_workspace = true` confirms that policy for
+all supported live setups. Both modes require the same endpoint checks.
 
 Choose it with `depose dictation route set live`. Restore the configured
 dictation setup with `depose dictation route reset`. The existing OpenRouter

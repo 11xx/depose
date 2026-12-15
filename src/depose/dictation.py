@@ -41,9 +41,10 @@ def resolve(form, ceiling, *, source="-", configured=None, resolve_dictionary=Tr
     if live:
         from .live import MODELS
 
-        if (not configured.live_zdr_workspace or pinned not in {f"openrouter:{m}" for m in MODELS}
-                or setup_fields.get("routing.model") != pinned):
-            raise refusal("model", "Live dictation needs an explicit setup and a ZDR-enforced workspace")
+        if pinned not in {f"openrouter:{m}" for m in MODELS} or setup_fields.get("routing.model") != pinned:
+            raise refusal("model", "Live dictation needs an explicit live setup")
+        if not configured.live_zdr_workspace and configured.live_zdr_endpoint != pinned:
+            raise refusal("model", "Live dictation requires a matching ZDR endpoint or workspace policy")
     elif pinned:
         backend, name, _ = route_selector(pinned)
         if backend in CLOUD:

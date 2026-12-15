@@ -36,7 +36,9 @@ def verify(model):
     app, = (item for item in page.documents if isinstance(item, dict)
             and item.get("@type") == "SoftwareApplication" and item.get("url") == page_url)
     offer, = app["offers"]
-    if (data["id"] != model or data["architecture"]["modality"] != "audio->text"
+    # OpenRouter includes Safety Retention rows in the ZDR inventory.
+    if (listed.get("safety_retention") is not False or endpoint.get("safety_retention", False) is not False
+            or data["id"] != model or data["architecture"]["modality"] != "audio->text"
             or any(row["model_id"] != model or row["tag"] != "elevenlabs" or row["status"] != 0
                    or row["pricing"] != {"prompt": str(HOURLY), "completion": "0", "discount": 0}
                    for row in (endpoint, listed))
