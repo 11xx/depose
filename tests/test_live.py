@@ -101,7 +101,7 @@ def recorder(tmp_path, monkeypatch):
 
     monkeypatch.setattr(websockets.sync.client, "connect", connect)
     monkeypatch.setattr(live.keys, "resolve", lambda *_: SimpleNamespace(value="fixture"))
-    monkeypatch.setattr(live, "_verify", lambda model: None)
+    monkeypatch.setattr(live.adapter, "verify", lambda model: None)
     controller = Controller(history, Capture, None, SimpleNamespace(close=lambda: None, model_status=lambda: {}),
                             indicator, lambda: "target", paste, lambda: True, routes=routes)
     try:
@@ -223,7 +223,7 @@ def test_public_admission_needs_exact_session_offer_and_zdr(monkeypatch, failure
         endpoint["tag"] = "other"
     if failure == "price":
         endpoint["pricing"]["prompt"] = "0.23"
-    api, page = live.openrouter.sources(model)
+    api, page = live.adapter.openrouter.sources(model)
     offer = {"@type": "UnitPriceSpecification", "name": "Session Hours", "price": .22,
              "priceCurrency": "USD", "unitText": "per second" if failure == "unit" else "per hour"}
     app = {"url": page, "@type": "SoftwareApplication", "offers": [{"priceSpecification": offer}]}
@@ -233,12 +233,12 @@ def test_public_admission_needs_exact_session_offer_and_zdr(monkeypatch, failure
         page: f'<script type="application/ld+json">{json.dumps(app)}</script>',
         "https://openrouter.ai/api/v1/endpoints/zdr": json.dumps({"data": [] if failure == "zdr" else [endpoint]}),
     }
-    monkeypatch.setattr(live.openrouter, "_read", lambda url, _: responses[url].encode())
+    monkeypatch.setattr(live.adapter.openrouter, "_read", lambda url, _: responses[url].encode())
     if failure:
         with pytest.raises((live.LiveError, ValueError)):
-            live._verify(model)
+            live.adapter.verify(model)
     else:
-        live._verify(model)
+        live.adapter.verify(model)
 
 
 def test_storage_barrier_and_overflow_fail_closed(recorder, monkeypatch):
@@ -264,7 +264,7 @@ def test_policy_change_during_admission_blocks_upgrade(recorder, monkeypatch):
     def change(_):
         r.config.write_text(r.config.read_text().replace("workspace=true", "workspace=false"))
 
-    monkeypatch.setattr(live, "_verify", change)
+    monkeypatch.setattr(live.adapter, "verify", change)
     identifier = r.controller.start()["id"]
     r.controller.stop()
     take = finish(r, identifier)

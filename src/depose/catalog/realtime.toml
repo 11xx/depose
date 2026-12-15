@@ -1,0 +1,15 @@
+session_usd = "0.22"
+
+[models."elevenlabs/scribe-v2-realtime"]
+id = "scribe_v2_realtime"
+wer_percent = 3.5946
+partial_wer_percent = 3.5928
+partial_ms_after_speech = 134.1
+final_ms_after_speech = 141.2
+
+[models."elevenlabs/scribe-v3-live"]
+id = "scribe_v3_live"
+wer_percent = 2.8619
+partial_wer_percent = 2.8777
+partial_ms_after_speech = 72.4
+final_ms_after_speech = 81.2

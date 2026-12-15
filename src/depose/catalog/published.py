@@ -1,19 +1,15 @@
 """Published observations are separate from route selection and qualification."""
 import json
+import tomllib
 from pathlib import Path
 
 OBSERVED = "2026-12-14"
 ORIGIN = "https://openrouter.ai"
 AA = "https://artificialanalysis.ai/speech-to-text"
-LIVE = {
-    "elevenlabs/scribe-v2-realtime": {
-        "id": "scribe_v2_realtime", "wer_percent": 3.5946, "partial_wer_percent": 3.5928,
-        "partial_ms_after_speech": 134.1, "final_ms_after_speech": 141.2},
-    "elevenlabs/scribe-v3-live": {
-        "id": "scribe_v3_live", "wer_percent": 2.8619, "partial_wer_percent": 2.8777,
-        "partial_ms_after_speech": 72.4, "final_ms_after_speech": 81.2},
-}
-SESSION_USD = "0.22"
+with Path(__file__).with_name("realtime.toml").open("rb") as stream:
+    _realtime = tomllib.load(stream)
+LIVE = _realtime["models"]
+SESSION_USD = _realtime["session_usd"]
 
 
 def inventory():

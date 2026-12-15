@@ -1,39 +1,29 @@
 """One bounded, manually committed OpenRouter Scribe session per recording."""
 from __future__ import annotations
 
-import base64
 import hashlib
-import json
-import logging
 import socket
 import threading
 import time
 from concurrent.futures import Future
 from datetime import UTC, datetime
 from decimal import Decimal
-from urllib.parse import urlencode
 
 from . import keys
-from .catalog import openrouter
-from .catalog.published import LIVE, SESSION_USD
+from .adapters import openrouter_live as adapter
+from .adapters.openrouter_live import LiveError
+from .catalog.published import LIVE
 from .dictation_state import DailyExposure
-from .domain import ProviderFailure, _unique_object
+from .domain import ProviderFailure
 from .pipeline import usage
 
 MODELS = tuple(LIVE)
-_RATE = 48000
+_RATE = adapter.RATE
 _FRAME = _RATE * 2 // 20
 _SESSION_SECONDS = 65
 # Reserve connection time including an allowance for shutdown. A missing
 # provider receipt never releases a possibly billed part of the reservation.
-_HOURLY = Decimal(SESSION_USD)
-_RESERVE = _HOURLY * 72 / 3600
-
-
-class LiveError(Exception):
-    def __init__(self, code="dispatch-indeterminate"):
-        self.code = code
-        super().__init__(code)
+_RESERVE = adapter.HOURLY * 72 / 3600
 
 
 def live_model(route):
@@ -42,53 +32,6 @@ def live_model(route):
             if route.pinned_route == f"openrouter:{model}":
                 return model
     return None
-
-
-def _verify(model):
-    """Require a single, currently ZDR-listed endpoint and the pinned session tariff."""
-    endpoint_url, page_url = openrouter.sources(model)
-
-    def public(url):
-        return json.loads(openrouter._read(url, "application/json"), object_pairs_hook=_unique_object)["data"]
-
-    data = public(endpoint_url)
-    endpoint, = data["endpoints"]
-    listed, = (row for row in public(f"{openrouter.ORIGIN}/api/v1/endpoints/zdr") if row["model_id"] == model)
-    page = openrouter._StructuredPage()
-    page.feed(openrouter._read(page_url, "text/html").decode())
-    page.close()
-    app, = (item for item in page.documents if isinstance(item, dict)
-            and item.get("@type") == "SoftwareApplication" and item.get("url") == page_url)
-    offer, = app["offers"]
-    if (data["id"] != model or data["architecture"]["modality"] != "audio->text"
-            or any(row["model_id"] != model or row["tag"] != "elevenlabs" or row["status"] != 0
-                   or row["pricing"] != {"prompt": str(_HOURLY), "completion": "0", "discount": 0}
-                   for row in (endpoint, listed))
-            or offer["priceSpecification"] != {"@type": "UnitPriceSpecification", "name": "Session Hours",
-                                              "price": _HOURLY, "priceCurrency": "USD", "unitText": "per hour"}):
-        raise LiveError("cost-unverifiable")
-
-
-def _connect(model, language, key):
-    from websockets.sync.client import connect
-
-    query = {"model": model, "audio_format": "pcm_48000", "commit_strategy": "manual",
-             "provider": json.dumps({"only": ["elevenlabs"], "allow_fallbacks": False})}
-    if language:
-        query["language_code"] = language
-    # Frames and upgrade headers must stay out of application debug logging.
-    logger = logging.Logger("depose.scribe")
-    logger.disabled = True
-    return connect("wss://openrouter.ai/api/alpha/realtime?" + urlencode(query),
-                   additional_headers={"Authorization": "Bearer " + key}, proxy=None, logger=logger,
-                   compression=None, open_timeout=5, close_timeout=1, max_size=65536, max_queue=16)
-
-
-def _event(ws, timeout):
-    packet = json.loads(ws.recv(timeout=timeout), object_pairs_hook=_unique_object)
-    if not isinstance(packet, dict) or "error" in packet:
-        raise LiveError()
-    return packet
 
 
 class AudioBuffer:
@@ -210,7 +153,7 @@ class LiveSession:
         _, cap, _ = self.routes.live_policy(self.take.routing)
         if cap is not None and Decimal(str(cap)) < _RESERVE:
             raise LiveError("cost-ceiling-exceeded")
-        _verify(self.model)
+        adapter.verify(self.model)
         self._check()
         key = keys.resolve("openrouter").value
         self._check()
@@ -230,10 +173,10 @@ class LiveSession:
         outcome = "failed"
         language = next(iter(request["hints.languages"]), None)
         try:
-            with _connect(self.model, language, key) as ws:
+            with adapter.connect_session(self.model, language, key) as ws:
                 self.ws = ws
                 self._check()
-                text = self._stream(ws)
+                text = adapter.transcribe(ws, self.audio, self._check, self.on_revision)
             self._check()
             if request.dictionary_rules:
                 from .corrections import correct_text
@@ -254,38 +197,3 @@ class LiveSession:
                                "reused": False, "other_cloud_route": False, "transport": "realtime"})
             except OSError:
                 raise LiveError("storage-failure") from None
-
-    def _stream(self, ws):
-        started = _event(ws, 5)
-        config = started.get("config", {})
-        if (started.get("message_type") != "session_started" or config.get("commit_strategy") != "manual"
-                or config.get("sample_rate") != _RATE or config.get("audio_format") != "pcm_48000"):
-            raise LiveError()
-        deadline = None
-        while True:
-            self._check()
-            frame = None if deadline else self.audio.next_frame()
-            if frame:
-                block, final = frame
-                ws.send(json.dumps({"message_type": "input_audio_chunk", "sample_rate": _RATE,
-                                    "audio_base_64": base64.b64encode(block).decode("ascii"), "commit": final}))
-                if final:
-                    deadline = time.monotonic() + 5
-            if deadline and time.monotonic() >= deadline:
-                raise LiveError("partial")
-            try:
-                event = _event(ws, 0 if frame else .02)
-            except TimeoutError:
-                continue
-            kind, text = event.get("message_type"), event.get("text")
-            if not isinstance(text, str) or "\0" in text or len(text.encode()) > 32768:
-                raise LiveError()
-            self._check()
-            if kind == "partial_transcript":
-                self.on_revision(text)
-            elif kind == "committed_transcript" and deadline:
-                if not text.strip():
-                    raise LiveError("empty")
-                return text.strip()
-            else:
-                raise LiveError("partial")
