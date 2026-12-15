@@ -26,6 +26,14 @@ def add_listing_flags(parser):
 
 
 def listing(args):
+    if getattr(args, "published", False):
+        from .catalog.published import format_inventory, inventory
+
+        if args.cursor or args.duration_seconds or args.limit != 20 or flag_values(args):
+            raise invalid("published", "The complete published inventory takes no eligibility filters or pagination")
+        rows = inventory()
+        print(json.dumps(rows, ensure_ascii=False) if args.json else "\n".join(format_inventory(rows)))
+        return 0
     policy = ProviderPolicy(resolve(setup="cli", call=flag_values(args)))
     return provider_list(policy, args.duration_seconds, bounds=ProviderBounds(args.limit, args.cursor))
 
@@ -38,6 +46,7 @@ def render_listing(result):
         lines.append(f"{route['id']}  {status}")
     if data["next_cursor"]:
         lines.append(f"Next page: --cursor {data['next_cursor']}")
+    lines.append("OpenRouter file and live models: depose model list --published")
     lines.append("Local setup and downloads: depose model local")
     return "\n".join(lines)
 
@@ -56,6 +65,11 @@ def show(args):
         identity = ":".join((parts[0], parts[1], parts[3]))
         if parts[2] not in profiles(parts[1]):
             raise invalid("model", f"{parts[1]} requires CUDA")
+    from .catalog.published import format_inventory, inventory
+    published = next((row for row in inventory() if row["id"] == identity), None)
+    if published and identity not in matrix:
+        print(json.dumps(published, ensure_ascii=False) if args.json else "\n".join(format_inventory([published])))
+        return 0
     if identity not in matrix:
         raise invalid("model", "Use an exact catalog model ID shown by model list or model compare")
     features = matrix[identity]
@@ -71,10 +85,14 @@ def show(args):
     candidate = next((row for row in read_view().rows if f"{row.backend}:{row.model}" == args.id), None)
     if candidate is not None:
         document["price"] = {"usd_per_1000min": candidate.usd_per_1000min, "observed_on": candidate.price_observed_on}
+    if published:
+        document["published"] = published
     if args.json:
         print(json.dumps(document, ensure_ascii=False, allow_nan=False))
     else:
         print(next(iter(document["routes"])))
+        if published:
+            print("\n".join(format_inventory([published])))
         if release := document.get("local"):
             print(f"  {local.label} ({', '.join(release['profiles'])}), no provider fee")
             print(f"  {release['repo']} @ {release['revision']}")
@@ -108,7 +126,9 @@ def main(argv):
         parser = Parser(prog="depose model", description="Transcription models and public prices.")
         commands = parser.add_subparsers(dest="command")
         add_commands(commands)
-        add_listing_flags(commands.add_parser("list", help="List routes and their local eligibility"))
+        routes = commands.add_parser("list", help="List routes and their local eligibility")
+        add_listing_flags(routes)
+        routes.add_argument("--published", action="store_true", help="Show the published OpenRouter file and live rankings")
         details = commands.add_parser("show", help="Show a local name or exact catalog route and its capabilities")
         details.add_argument("id")
         details.add_argument("--json", action="store_true", help="Print the model's capabilities as JSON")

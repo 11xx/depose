@@ -148,6 +148,8 @@ def comparison() -> dict:
     from .install import BENCHMARKS
     from .features import support_matrix
 
+    from .published import inventory
+
     candidates = _listed_candidates(public_prices=True)
     roles = _model_preset_roles()
     headers = ["MODEL", "BACKEND", "WER", "SPEED", "PRICE", "ZDR", "FEATURES", "SUITS", "PRESETS"]
@@ -177,6 +179,7 @@ def comparison() -> dict:
                         for name, preset in PRESETS.items()},
             "local_benchmarks": [b for b in BENCHMARKS if any(
                 (r.engine, r.model) == (b["engine"], b["model"]) for r in LOCAL_CANDIDATES)],
+            "published": inventory(),
             "columns": headers, "rows": rows, "notes": TABLE_NOTES, "features": support_matrix(),
             "use_cases": use_case_routes(), "aliases": USE_CASE_ALIASES,
             "leanings": {row.model: row.use_case_note for row in candidates if row.use_case_note}}
@@ -189,7 +192,10 @@ def format_presets(document=None) -> str:
     for name, preset in document["presets"].items():
         lines.append(f"  {name:<9} {preset['summary']}")
     lines.append("")
-    lines.append("MODELS (preset models by WER, then catalog models by standard price; WER=word error rate, speed=xRT, "
+    from .published import format_inventory
+    lines.extend(format_inventory(document.get("published", [])))
+    lines.append("")
+    lines.append("ROUTING MODELS (historical selection evidence, preset models by WER, then catalog models by standard price; WER=word error rate, speed=xRT, "
                  "price=USD/1000min unless stated, a promotion beside it with its last day)")
     lines.extend(_render_table(document["columns"], document["rows"]))
     lines.extend(f"  {note}" for note in document["notes"])

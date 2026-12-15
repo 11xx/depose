@@ -58,3 +58,29 @@ def test_snapshot_changes_for_route_metadata_and_preset_order(monkeypatch):
     monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
                        "balanced": replace(balanced, candidates=balanced.candidates[::-1])})
     assert catalog.catalog_digest() != before
+
+
+def test_published_routes_separate_live_file_and_supplier_evidence(capsys):
+    import json
+    from depose import cli
+
+    assert cli.main(["model", "list", "--published", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert len(rows) == len({r["id"] for r in rows}) == 38
+    live = [row for row in rows if row["transport"] == "realtime"]
+    assert [row["rank"] for row in live] == [1, 2]
+    assert live[0]["id"] == "openrouter:elevenlabs/scribe-v3-live"
+    for row in live:
+        assert row["price"] == {"unit": "session hour", "usd": "0.22"}
+        assert row["independent"]["provider"] == "ElevenLabs"
+        assert row["routed_latency_ms"] is None and row["routed_wer_percent"] is None
+        assert not row["parameters"]["audio_output"] and not row["parameters"]["keyterms"]
+        assert catalog.read_view().candidate(*row["id"].split(":", 1)) is None
+        assert cli.main(["model", "show", row["id"], "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == row
+    files = {row["id"]: row for row in rows if row["transport"] == "file"}
+    assert files["openrouter:microsoft/mai-transcribe-2.5"]["rank"] == 1
+    assert files["openrouter:cohere/transcribe-2"]["rank"] is None
+    assert files["openrouter:openai/whisper-1"]["independent"]["id"] == "whisper-1"
+    assert files["openrouter:qwen/qwen-audio-3.1-asr-flash"]["price"]["unit"] == "million tokens"
+    assert presets.DICTATION_ROUTES == ("openrouter:microsoft/mai-transcribe-2", "openrouter:elevenlabs/scribe-v2")

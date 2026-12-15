@@ -42,6 +42,55 @@ requires retained observations of the actual transport and response.
 - [November price observation](stt-prices-2026-11-15.md)
 - [November measured qualification and placement](stt-roster-2026-11-19.md)
 
+## Published OpenRouter inventory
+
+`depose model list --published` lists a 2026-12-14 snapshot of the 36
+[public file models](https://openrouter.ai/api/v1/audio/transcriptions/models)
+and the two transcript-only [Realtime alpha models](https://openrouter.ai/docs/guides/overview/multimodal/realtime).
+Use `--json` for exact endpoint tags, [ZDR eligibility](https://openrouter.ai/api/v1/endpoints/zdr),
+billing units, advertised parameters, supplier identities and source URLs.
+`depose model compare` includes this inventory alongside the historical
+selection observations. `depose model show ID` shows one entry.
+`depose model list` evaluates file-route eligibility with local policy.
+Discovery alone confers no eligibility. The snapshot excludes private and
+BYOK-only routes absent from the public list. Account access is untested.
+
+Rank is the order among matched models within each transport by the
+[Artificial Analysis file index](https://artificialanalysis.ai/speech-to-text)
+or [streaming final index](https://artificialanalysis.ai/speech-to-text/streaming).
+Both weight AgentTalk at 50% and VoxPopuli and Earnings22 at 25% each.
+File speed is the trailing seven-day median of audio seconds per processing
+second. Streaming latency measures time **after speech ends**, including for
+the first partial. It cannot predict the first visible word during a take.
+Artificial Analysis can substitute partials under its endpointing rules.
+Depose requires a committed transcript for delivery.
+
+| Model on ElevenLabs | Final WER | First partial WER | Partial after speech | Final after speech | OpenRouter session hour |
+|---|---:|---:|---:|---:|---:|
+| [Scribe v3 Live](https://openrouter.ai/elevenlabs/scribe-v3-live) | 2.8619% | 2.8777% | 72.4 ms | 81.2 ms | $0.22 |
+| [Scribe v2 Realtime](https://openrouter.ai/elevenlabs/scribe-v2-realtime) | 3.5946% | 3.5928% | 134.1 ms | 141.2 ms | $0.22 |
+
+Each independent comparison identifies one supplier and model ID. Other
+suppliers may differ. The MAI 2.5 comparison uses Microsoft's AA release
+candidate. Routed WER and latency remain unknown. Unmatched measurements
+stay unranked. [Cohere's seven-dataset English results](https://docs.cohere.com/v2/docs/transcribe)
+are vendor observations on a separate corpus. Prices use the highest base
+endpoint rate and the unit on the model page. Add-ons and promotions are
+separate. Input and output token rates have no assumed duration conversion.
+
+MAI-Transcribe 2.5, Azure LLM Speech, Cohere Transcribe 2 and Nano, and
+Nemotron 3.5 ASR Streaming Multilingual 0.6B have explicit plain file routes
+with conservative WAV chunking. Their listed feature controls and media
+acceptance remain unprobed. The two Qwen Audio 3.1 ASR Flash entries have
+token tariffs and remain discovery entries. A streaming model name in the
+[file API](https://openrouter.ai/docs/guides/overview/multimodal/speech-to-text)
+does not imply WebSocket availability.
+
+[Live dictation setup](desktop-dictation.md#live-transcription) uses the
+[native Scribe frames](https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime).
+OpenRouter refuses keyterms, transcript editing, token and logging options.
+Updating keyterms during a session terminates it.
+
 ## Direct ElevenLabs Scribe v3
 
 Select `--model elevenlabs:scribe_v3` or add it with `--also elevenlabs:scribe_v3`.

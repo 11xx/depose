@@ -21,7 +21,7 @@
 # `documented` by a statement read on a date; `unsupported`; or `unknown`.
 # `[cloud.advertised]` lists features a model page advertises that no retained request qualifies.
 
-snapshot_date = "2026-11-19"
+snapshot_date = "2026-12-14"
 dynamic_media = "openrouter-wav-small"
 dictation_routes = ["openrouter:microsoft/mai-transcribe-2", "openrouter:elevenlabs/scribe-v2"]
 evidence_routes = [
@@ -215,7 +215,7 @@ model = "microsoft/mai-transcribe-2"
 label = "Microsoft MAI-Transcribe 2"
 aa_wer = "2.04%"
 speed_factor = 373.9
-note = "Lowest AA-WER and fastest MAI route, at the MAI-Transcribe 1.5 price once its introductory rate ends; ZDR-eligible (Azure)."
+note = "MAI-Transcribe 2 uses the MAI-Transcribe 1.5 standard rate after its introductory period. ZDR-eligible (Azure)."
 media = "openrouter-compressed-wav"
 zdr = true
 capabilities = { language_hints = 1, diarization = true }
@@ -875,6 +875,128 @@ sources = [
     "https://elevenlabs.io/pricing/api",
     "https://elevenlabs.io/docs/api-reference/speech-to-text/convert",
 ]
+
+[[cloud]]
+backend = "openrouter"
+model = "cohere/transcribe-2"
+label = "Cohere: Transcribe 2"
+explicit_only = true
+note = "Explicit plain file transcription. Media and advertised controls unprobed. See the published comparison for supplier evidence."
+media = "openrouter-wav-small"
+zdr = true
+
+[cloud.price]
+description = "Highest listed OpenRouter base rate per audio second"
+usd = 0.000025
+per = "second"
+observed_on = "2026-12-14"
+sources = [
+    "https://openrouter.ai/api/v1/models/cohere/transcribe-2/endpoints",
+    "https://openrouter.ai/cohere/transcribe-2",
+]
+
+[cloud.advertised]
+observed_on = "2026-12-14"
+features = ["timing"]
+source = "https://openrouter.ai/api/v1/audio/transcriptions/models"
+
+[[cloud]]
+backend = "openrouter"
+model = "cohere/transcribe-2-nano"
+label = "Cohere: Transcribe 2 Nano"
+explicit_only = true
+note = "Explicit plain file transcription. Media and advertised controls unprobed. See the published comparison for supplier evidence."
+media = "openrouter-wav-small"
+zdr = true
+
+[cloud.price]
+description = "Highest listed OpenRouter base rate per audio second"
+usd = 0.00000833
+per = "second"
+observed_on = "2026-12-14"
+sources = [
+    "https://openrouter.ai/api/v1/models/cohere/transcribe-2-nano/endpoints",
+    "https://openrouter.ai/cohere/transcribe-2-nano",
+]
+
+[cloud.advertised]
+observed_on = "2026-12-14"
+features = ["timing"]
+source = "https://openrouter.ai/api/v1/audio/transcriptions/models"
+
+[[cloud]]
+backend = "openrouter"
+model = "microsoft/mai-transcribe-2.5"
+label = "Microsoft AI: MAI-Transcribe 2.5"
+explicit_only = true
+aa_wer = "1.9481%"
+speed_factor = 339.9
+note = "Explicit plain file transcription. Media and advertised controls unprobed. See the published comparison for supplier evidence."
+media = "openrouter-wav-small"
+zdr = true
+
+[cloud.price]
+description = "Highest listed OpenRouter base rate per audio hour"
+usd = 0.1
+per = "hour"
+observed_on = "2026-12-14"
+sources = [
+    "https://openrouter.ai/api/v1/models/microsoft/mai-transcribe-2.5/endpoints",
+    "https://openrouter.ai/microsoft/mai-transcribe-2.5",
+]
+
+[cloud.advertised]
+observed_on = "2026-12-14"
+features = ["timing", "vocabulary", "speakers"]
+source = "https://openrouter.ai/api/v1/audio/transcriptions/models"
+
+[[cloud]]
+backend = "openrouter"
+model = "microsoft/azure-llm-speech"
+label = "Microsoft: Azure LLM Speech"
+explicit_only = true
+note = "Explicit plain file transcription. Media and advertised controls unprobed. See the published comparison for supplier evidence."
+media = "openrouter-wav-small"
+zdr = false
+
+[cloud.price]
+description = "Highest listed OpenRouter base rate per audio hour"
+usd = 0.36
+per = "hour"
+observed_on = "2026-12-14"
+sources = [
+    "https://openrouter.ai/api/v1/models/microsoft/azure-llm-speech/endpoints",
+    "https://openrouter.ai/microsoft/azure-llm-speech",
+]
+
+[cloud.advertised]
+observed_on = "2026-12-14"
+features = ["timing", "vocabulary", "speakers"]
+source = "https://openrouter.ai/api/v1/audio/transcriptions/models"
+
+[[cloud]]
+backend = "openrouter"
+model = "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"
+label = "NVIDIA: Nemotron 3.5 ASR Streaming Multilingual 0.6B"
+explicit_only = true
+note = "Explicit plain file transcription. Media and advertised controls unprobed. See the published comparison for supplier evidence."
+media = "openrouter-wav-small"
+zdr = true
+
+[cloud.price]
+description = "Highest listed OpenRouter base rate per audio second"
+usd = 0.00000333
+per = "second"
+observed_on = "2026-12-14"
+sources = [
+    "https://openrouter.ai/api/v1/models/nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b/endpoints",
+    "https://openrouter.ai/nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
+]
+
+[cloud.advertised]
+observed_on = "2026-12-14"
+features = ["timing"]
+source = "https://openrouter.ai/api/v1/audio/transcriptions/models"
 
 [presets.balanced]
 summary = "Cost/quality balance for agent-readable transcripts."
