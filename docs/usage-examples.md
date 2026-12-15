@@ -171,6 +171,7 @@ depose key
 depose key list
 depose key list --json
 depose key list --check
+depose key unlock openrouter
 depose key set openrouter
 depose key set openai --store pass:example/openai-key
 printf '%s\n' "$EXAMPLE_KEY" | depose key set elevenlabs --store file
@@ -213,7 +214,13 @@ at most 60; the default is 5.
 and discards the secret without printing it. Without `BACKEND`, it unlocks any
 configured backend whose store is currently locked.
 
-### Stores never prompt
+A `pass` entry holds the provider key encrypted with GPG. After a restart
+or passphrase cache expiry, `depose key list` can show both the entry
+and **GPG locked**. Run `depose key unlock openrouter` for OpenRouter
+and enter the GPG passphrase in the system prompt. The saved API key
+stays in place.
+
+### Non-interactive lookup
 
 During normal lookup, `pass`, `secret-tool` and a store command run with no
 terminal and with the display variables removed, under the timeout. Non-interactive

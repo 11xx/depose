@@ -26,8 +26,9 @@ HOURLY = Decimal(SESSION_USD)
 
 
 class LiveError(Exception):
-    def __init__(self, code="dispatch-indeterminate"):
+    def __init__(self, code="dispatch-indeterminate", *, detail=None):
         self.code = code
+        self.detail = detail
         super().__init__(code)
 
 
@@ -142,7 +143,10 @@ def connect_session(model, language, key):
                        additional_headers={"Authorization": "Bearer " + key}, proxy=None, logger=logger,
                        compression=None, open_timeout=OPEN_TIMEOUT, close_timeout=1, max_size=65536, max_queue=16)
     except InvalidStatus as exc:
-        raise LiveError(_HTTP_FAILURES.get(exc.response.status_code, "live-upgrade-refused")) from None
+        status = exc.response.status_code
+        code = _HTTP_FAILURES.get(status, "live-upgrade-refused")
+        detail = {"backend": "openrouter", "http_status": status} if code == "credential-rejected" else None
+        raise LiveError(code, detail=detail) from None
     except TimeoutError:
         raise LiveError("live-connect-timeout") from None
     except (OSError, WebSocketException):

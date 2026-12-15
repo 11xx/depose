@@ -332,7 +332,26 @@ depose dictation paste TAKE_ID
 evidence of a cloud attempt, pass `--accept-network-upload` to authorize a
 network retry. A saved transcript can be pasted again without transcribing. Restarting the service never automatically repeats an upload or paste.
 
-When a cloud key store is locked, the indicator distinguishes it (`GPG key locked · audio saved`, `Keyring locked · audio saved`, or `Key store locked · audio saved`) from a provider HTTP 401/403 rejection (`Provider rejected key · audio saved`) or missing key (`Provider key missing · audio saved`). When a Freedesktop notification server is available on the user session bus, the daemon also posts a secret-free desktop notification explaining the cause and the matching CLI command. For a locked store on notification servers that support actions, the notification offers **Unlock & retry** and **Unlock only**, which run the store's interactive prompt only when clicked. After **Unlock & retry**, the saved take transcribes and pastes automatically if focus returned to its original window; if focus changed, the transcript is saved as `ready` for `depose dictation paste`. A subsequent successful delivery closes any lingering credential notification.
+### Unlock a saved key
+
+If live dictation shows **GPG locked**, `pass` needs your GPG passphrase
+to read the saved OpenRouter key. This can happen after a restart or when
+the passphrase cache expires. Choose **Unlock GPG** in the desktop
+notification or run `depose key unlock openrouter`. Enter the GPG
+passphrase in the system prompt. A locked desktop keyring has its own
+**Unlock keyring** action. The indicator shows the command even when
+desktop notifications are unavailable.
+
+Unlocking prepares the next live recording. Audio from the failed take
+stays local. To transcribe that recording separately, use the explicit
+[file retry procedure](#delivery-cancellation-and-cost) with a cloud
+file setup. A missing key, a store timeout and provider rejection have
+separate messages. Only an explicit unlock action starts a prompt.
+
+For file dictation, notification servers with action support offer
+**Unlock & retry** and **Unlock only**. A retry pastes into the original
+window if it still has focus. Otherwise the transcript remains ready for
+`depose dictation paste`. Successful delivery clears the notification.
 
 Paste is addressed to the original window after a fresh focus check. Running `paste` or `retry` explicitly chooses the currently focused window. The shortcut is sent as soon as the transcript is durable. Clipboard restoration runs after dispatch. For shortcut delivery, the compositor acknowledges the key dispatch. The application controls whether the focused field consumes it. Depose preserves up to 8 MiB of clipboard data, including the separate text, HTML and private formats a browser can offer together. Offers that exceed the limit are left untouched. A second dictation waits through the first paste’s 300 ms hold and restoration before borrowing the clipboard. Depose restores the original selection only while it still owns the temporary offer. Copying something else during that interval takes precedence, even when the new text is identical to the dictation. The indicator identifies a focus change, an unavailable clipboard or a refused shortcut. A saved take can be opened from its listed directory or pasted into the intended window without another upload.
 

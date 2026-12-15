@@ -614,9 +614,12 @@ def configured(backend: str, *, registry: Registry | None = None) -> bool:
 
 
 def _locked(backend: Backend, where: Source) -> KeyUnavailable:
-    return KeyUnavailable(backend.name, "store-locked",
-        f"The key store for {backend.name} is locked ({where}); run `depose key unlock {backend.name}` and retry",
-        where)
+    if where.kind == "pass":
+        message = (f"pass uses GPG to decrypt your saved {backend.name} key. "
+                   f"Run `depose key unlock {backend.name}` and enter your GPG passphrase when prompted.")
+    else:
+        message = f"The key store for {backend.name} is locked ({where}). Run `depose key unlock {backend.name}`."
+    return KeyUnavailable(backend.name, "store-locked", message, where)
 
 
 def _classify_refusal(backend: Backend, where: Source, store_kind: str | None, status: int, stderr: str,
@@ -812,7 +815,12 @@ def _table_text(document: dict) -> str:
     header = ["BACKEND", "STORE", "RESOLVES"] + (["ACCEPTED", "CREDIT"] if document["checked"] else [])
     lines = [header]
     for row in document["backends"]:
-        cells = [row["backend"], row["shown"], "yes" if row["resolves"] else "no"]
+        status = "yes" if row["resolves"] else "no"
+        if row["reason"] == "store-locked":
+            status = "GPG locked" if row["source"]["kind"] == "pass" else "locked"
+        elif row["reason"] == "store-timeout":
+            status = "timed out"
+        cells = [row["backend"], row["shown"], status]
         if document["checked"]:
             result = row["live"]
             accepted = "-" if result is None else {True: "yes", False: "no", None: "unknown"}[result["accepted"]]

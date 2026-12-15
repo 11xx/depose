@@ -1352,7 +1352,7 @@ def test_a_withheld_generation_answer_keeps_fixed_fields_only(tmp_path):
         assert part not in json.dumps(found) and holding(tmp_path, part) == []
 
 
-def test_pass_lookup_sets_pinentry_cancel_and_classifies_locked_and_missing(stores):
+def test_pass_lookup_sets_pinentry_cancel_and_classifies_locked_and_missing(stores, capsys):
     # Claim: non-interactive pass lookups prevent pinentry crashes and distinguish locked keys from missing entries.
     assert keys.main(["use", "openai", f"pass:{ENTRY}"]) == 0
     secret_noise = "sk-noise-NEVER-ECHO-0123456789abcdefgh"
@@ -1369,6 +1369,11 @@ exit 2
     assert locked.value.reason == "store-locked"
     assert "depose key unlock openai" in locked.value.problem.message
     assert secret_noise not in locked.value.problem.message
+    capsys.readouterr()
+    assert keys.main(["list"]) == 0
+    table = capsys.readouterr().out
+    assert "GPG locked" in table and "pass uses GPG" in table and "depose key unlock openai" in table
+    assert secret_noise not in table
 
     # Missing private key is not classified as a locked passphrase cache.
     stores.script("pass", stores.prelude + 'echo "gpg: decryption failed: No secret key" >&2\nexit 2\n')

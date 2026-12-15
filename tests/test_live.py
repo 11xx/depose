@@ -377,13 +377,15 @@ def test_delayed_open_and_backlog_preserve_every_sample(recorder, monkeypatch):
 
 @pytest.mark.parametrize("failure,issue", [
     ("open", "live-connect-timeout"), ("start", "live-start-timeout"),
-    (403, "live-access-denied"), (402, "live-balance"), (504, "live-gateway-timeout"),
+    (401, "credential-rejected"), (403, "live-access-denied"), (402, "live-balance"), (504, "live-gateway-timeout"),
     ("error", "live-provider-error"), ("close", "live-disconnected")])
 def test_failure_phase_is_actionable_and_content_free(recorder, monkeypatch, failure, issue):
     import websockets.sync.client
     from websockets.exceptions import InvalidStatus
 
     r = recorder
+    notices = []
+    r.controller.notifier = SimpleNamespace(credential_failed=lambda *parts: notices.append(parts))
     secret = "untrusted private reply"
     if isinstance(failure, int) or failure == "open":
         def reject(*_, **kwargs):
@@ -403,6 +405,10 @@ def test_failure_phase_is_actionable_and_content_free(recorder, monkeypatch, fai
     r.controller.stop()
     take = finish(r, identifier)
     assert take.issue == issue
+    if failure == 401:
+        assert notices == [(identifier, issue, {"backend": "openrouter", "http_status": 401})]
+    else:
+        assert not notices
     assert take.exposed and take.audio.exists() and not take.text() and not r.pasted
     assert secret not in str(r.packets) + str(take.record()) + (live.usage._directory() / "usage.jsonl").read_text()
     assert "audio saved" in r.packets[-1]["text"] and "reply missing" not in r.packets[-1]["text"]
@@ -796,3 +802,71 @@ def test_file_route_take_never_opens_live_metadata_pool(tmp_path):
         assert pool_opened == []
     finally:
         controller.close()
+
+
+@pytest.mark.parametrize("kind,reason,issue,hint", [
+    ("pass", "store-locked", "credential-store-locked", "GPG locked"),
+    ("secret-service", "store-locked", "credential-store-locked", "Keyring locked"),
+    ("pass", "store-timeout", "credential-store-locked", "timed out"),
+    ("pass", "store-empty", "credential-unavailable", "key missing"),
+    (None, "absent", "credential-unavailable", "key missing"),
+])
+def test_live_key_failure_guides_recovery_without_replay(recorder, monkeypatch, kind, reason, issue, hint):
+    import select
+
+    from depose.intake_notify import CredentialNotifier
+
+    r = recorder
+    notices, unlocks, retries = [], [], []
+
+    def resolve(backend):
+        source = live.keys.Source(kind, "private-entry", "registry") if kind else None
+        raise live.keys.KeyUnavailable(backend, reason, "private diagnostic", source)
+
+    def notify(**notice):
+        notices.append(notice)
+        return 42
+
+    def unlock(backend):
+        unlocks.append(backend)
+        if len(unlocks) == 1:
+            raise live.keys.KeyUnavailable(backend, reason, "cancelled")
+
+    monkeypatch.setattr(live.keys, "resolve", resolve)
+    bus = SimpleNamespace(fileno=lambda: 0, process=lambda: None, close=lambda: None, notify=notify)
+    notifier = CredentialNotifier(bus_factory=lambda *_: bus, unlock_backend=unlock, on_unlock_retry=retries.append)
+    r.controller.notifier = notifier
+    try:
+        identifier = r.controller.start()["id"]
+        r.controller.stop()
+        take = finish(r, identifier)
+        assert (take.state, take.issue, take.exposed) == ("failed", issue, False)
+        assert take.audio.exists() and not take.text() and not r.connected and not r.pasted
+        assert not (live.usage._directory() / "usage.jsonl").exists()
+        notifier.process()
+        notice, = notices
+        assert "OpenRouter" in notice["body"] and hint in r.packets[-1]["text"]
+        assert "private" not in str([notices, r.packets, take.record(), notifier._contexts])
+        assert not unlocks
+        if issue == "credential-unavailable":
+            assert not notice["actions"] and "depose key set openrouter" in notice["body"]
+            return
+        assert "depose key unlock openrouter" in notice["body"]
+        assert "depose key unlock openrouter" in r.packets[-1]["text"]
+        if kind == "pass" and reason == "store-locked":
+            assert "pass" in notice["body"] and "GPG" in notice["body"]
+            assert notice["actions"] == [("unlock", "Unlock GPG")]
+        for attempt in (1, 2):
+            current = notices[-1]
+            assert [key for key, _ in current["actions"]] == ["unlock"]
+            assert "retry" not in current["body"].lower()
+            notifier._handle_action(42, "unlock-retry")
+            assert not notifier._unlocking and len(unlocks) == attempt - 1
+            notifier._handle_action(42, "unlock")
+            assert select.select([notifier.wake_fileno()], [], [], 3)[0]
+            notifier.process()
+            assert unlocks == ["openrouter"] * attempt
+        assert "next" in notices[-1]["body"] and "saved" in notices[-1]["body"]
+        assert not retries and not r.connected and not r.pasted
+    finally:
+        notifier.close()

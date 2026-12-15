@@ -72,6 +72,11 @@ def _credential_pill_text(issue, detail):
     info = detail if isinstance(detail, dict) else {}
     if issue == "credential-store-locked":
         kind = info.get("store_kind")
+        if info.get("live"):
+            label = {"pass": "GPG locked", "secret-service": "Keyring locked"}.get(kind, "Store locked")
+            if info.get("reason") == "store-timeout":
+                return "Store timed out. Saved. depose key unlock openrouter"
+            return f"{label}. Audio saved. depose key unlock openrouter"
         if kind == "pass":
             return "GPG key locked · audio saved"
         if kind == "secret-service":
@@ -594,7 +599,7 @@ class Controller:
                 take.update(state=state, issue=issue)
             finally:
                 with self.lock:
-                    if issue in _CREDENTIAL_ISSUES and target is not None:
+                    if issue in _CREDENTIAL_ISSUES and target is not None and not live:
                         self.failed_targets[take.id] = target
                         while len(self.failed_targets) > 16:
                             oldest = next(iter(self.failed_targets))

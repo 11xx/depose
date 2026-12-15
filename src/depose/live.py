@@ -15,6 +15,7 @@ from .adapters.openrouter_live import LiveError
 from .catalog.published import LIVE
 from .dictation_state import DailyExposure
 from .domain import ProviderFailure
+from .intake_credentials import credential_failure
 from .pipeline import usage
 
 MODELS = tuple(LIVE)
@@ -95,7 +96,7 @@ class LiveSession:
         self.model = live_model(take.routing)
         self.cancelled = threading.Event()
         self.ws = None
-        self.error = self.text = None
+        self.error = self.detail = self.text = None
         self.thread = threading.Thread(target=self._run, name="depose-scribe", daemon=True)
 
     def checkpoint(self, history, stopped):
@@ -135,7 +136,7 @@ class LiveSession:
         self.wait()
         self._check()
         if self.error:
-            raise LiveError(self.error)
+            raise LiveError(self.error, detail=self.detail)
         if not self.text:
             raise LiveError("empty")
         return self.text
@@ -144,9 +145,10 @@ class LiveSession:
         try:
             self.text = self._transcribe()
         except LiveError as exc:
-            self.error = exc.code
-        except keys.KeyUnavailable:
-            self.error = "credential-unavailable"
+            self.error, self.detail = exc.code, exc.detail
+        except keys.KeyUnavailable as exc:
+            self.error, detail = credential_failure(exc.problem, include_label=False)
+            self.detail = {**(detail or {}), "live": True}
         except ProviderFailure as exc:
             self.error = exc.problem.code.value
         except Exception:

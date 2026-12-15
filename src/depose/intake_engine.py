@@ -9,11 +9,12 @@ from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
-from . import keys, settings
+from . import settings
 from .adapters.local import supports_model_residency
 from .dictation import DictationEngine, resolve, service_options
 from .domain import ErrorCode, ProviderFailure
 from .intake_client import IntakeError
+from .intake_credentials import credential_failure
 from .intake_route import resolve_snapshot
 from .local.assets import LocalError, LocalPaths
 from .local.families import compute_types
@@ -24,16 +25,6 @@ from .pipeline.usage import NATIVE_DICTATION
 from .stage_tools import invalid, run
 
 _PEAK = re.compile(rb"max_volume: (-?[0-9.]+) dB")
-_STORE_KINDS = frozenset({"pass", "secret-service", "file", "command", "environment"})
-_KEY_REASONS = frozenset({
-    "store-locked",
-    "store-timeout",
-    "absent",
-    "store-missing",
-    "store-empty",
-    "store-refused",
-    "store-mismatch",
-})
 _MESSAGES = {
     "settings": "Check the dictation setup and service limits",
     "closed": "The dictation engine is closed",
@@ -61,56 +52,6 @@ class NativeTranscriptionError(Exception):
         self.code = code
         self.detail = dict(detail) if detail else None
         super().__init__(_MESSAGES.get(code, "The dictation route could not transcribe the recording"))
-
-
-def _store_label(source: dict) -> str | None:
-    kind = source.get("kind")
-    detail = source.get("detail")
-    if kind not in _STORE_KINDS or not isinstance(detail, str) or not detail or keys.looks_like_key(detail):
-        return None
-    if kind == "pass":
-        return f"pass:{detail}"
-    if kind == "command":
-        return f"command: {detail}"
-    if kind == "environment":
-        return f"environment: {detail}"
-    if kind == "file":
-        return "file"
-    return "secret-service"
-
-
-def _credential_failure(problem) -> tuple[str, dict | None]:
-    args = problem.recovery[0].arguments if problem.recovery else {}
-    if not isinstance(args, dict):
-        return ErrorCode.CREDENTIAL_UNAVAILABLE.value, None
-    detail = {}
-    backend = args.get("backend")
-    if backend not in keys.BACKENDS:
-        route = args.get("route")
-        if isinstance(route, str) and ":" in route:
-            prefix = route.split(":", 1)[0]
-            backend = prefix if prefix in keys.BACKENDS else None
-        else:
-            backend = None
-    if backend:
-        detail["backend"] = backend
-    source = args.get("source")
-    if isinstance(source, dict):
-        if source.get("kind") in _STORE_KINDS:
-            detail["store_kind"] = source["kind"]
-        if label := _store_label(source):
-            detail["store_label"] = label
-    reason = args.get("reason")
-    http_status = args.get("http_status")
-    if reason in _KEY_REASONS:
-        detail["reason"] = reason
-    if reason in ("store-locked", "store-timeout"):
-        return "credential-store-locked", detail or None
-    if http_status in (401, 403):
-        detail["reason"] = f"http-{http_status}"
-        detail["http_status"] = http_status
-        return "credential-rejected", detail
-    return ErrorCode.CREDENTIAL_UNAVAILABLE.value, detail or None
 
 
 @timed("audio_check_ms")
@@ -146,14 +87,14 @@ def _failure_info(result) -> tuple[str, dict | None]:
     if not result.text and result.problems:
         problem = result.problems[0]
         if problem.code is ErrorCode.CREDENTIAL_UNAVAILABLE:
-            return _credential_failure(problem)
+            return credential_failure(problem)
         return problem.code.value, None
     if result.partial or result.status == "partial":
         return "partial", None
     if result.problems:
         problem = result.problems[0]
         if problem.code is ErrorCode.CREDENTIAL_UNAVAILABLE:
-            return _credential_failure(problem)
+            return credential_failure(problem)
         return problem.code.value, None
     return ("empty" if result.status == "succeeded" else "failed"), None
 

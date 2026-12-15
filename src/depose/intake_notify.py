@@ -48,40 +48,31 @@ def format_credential_notice(issue: str, detail: dict | None, *, retry_after_can
     reason = info.get("reason")
     cmd = _unlock_command(backend)
 
-    if retry_after_cancel:
-        return (
-            "dialog-password",
-            "Depose: Key store still locked",
-            f"Unlock did not complete for {provider}{where}. Audio is still saved. "
-            f"Click Unlock & retry, or run: {cmd}",
-            [("unlock-retry", "Unlock & retry"), ("unlock", "Unlock only")],
-        )
-
     if issue == "credential-store-locked":
-        actions = [("unlock-retry", "Unlock & retry"), ("unlock", "Unlock only")]
-        if store_kind == "pass":
-            return (
-                "dialog-password",
-                "Depose: GPG key locked",
-                f"{provider} key{where} is locked because your GPG passphrase expired or is not cached. "
-                f"Audio was saved and nothing was sent. Click Unlock & retry, or run: {cmd}",
-                actions,
-            )
-        if store_kind == "secret-service":
-            return (
-                "dialog-password",
-                "Depose: Keyring locked",
-                f"{provider} key{where} is locked because your desktop keyring is locked. "
-                f"Audio was saved and nothing was sent. Click Unlock & retry, or run: {cmd}",
-                actions,
-            )
-        return (
-            "dialog-password",
-            "Depose: Key store locked",
-            f"{provider} key{where} did not unlock in time. "
-            f"Audio was saved and nothing was sent. Click Unlock & retry, or run: {cmd}",
-            actions,
-        )
+        live = info.get("live")
+        if reason == "store-timeout":
+            summary = "Key store timed out"
+            cause = f"The key store for {provider}{where} did not respond in time."
+        elif store_kind == "pass":
+            summary = "GPG key locked"
+            cause = f"pass needs your GPG passphrase to read the saved {provider} key{where}."
+        elif store_kind == "secret-service":
+            summary = "Keyring locked"
+            cause = f"Your desktop keyring is locked. Unlock it to read the {provider} key{where}."
+        else:
+            summary = "Key store locked"
+            cause = f"Unlock the key store for {provider}{where}."
+        if retry_after_cancel:
+            summary = "Key store still locked" if reason == "store-locked" else "Unlock incomplete"
+            cause = f"Unlock did not complete for {provider}{where}."
+        if live:
+            label = {"pass": "Unlock GPG", "secret-service": "Unlock keyring"}.get(store_kind, "Unlock store")
+            actions = [("unlock", label)]
+            saved = "Audio saved locally. To unlock for your next recording, run"
+        else:
+            actions = [("unlock-retry", "Unlock & retry"), ("unlock", "Unlock only")]
+            saved = "Audio saved locally. To unlock, run"
+        return "dialog-password", f"Depose: {summary}", f"{cause} {saved} {cmd}", actions
 
     if issue == "credential-rejected":
         status = info.get("http_status")
@@ -392,9 +383,11 @@ class CredentialNotifier:
             info = detail if isinstance(detail, dict) else {}
             provider = _provider_name(info.get("backend"))
             where = f" ({info['store_label']})" if info.get("store_label") else ""
+            body = f"{provider} key{where} is unlocked. Dictation is ready."
+            if info.get("live"):
+                body = f"{provider} is ready for your next recording. Previous audio is saved locally."
             nid = self._bus.notify(replaces_id=self._active_id, icon="dialog-information",
-                                   summary="Depose: Key store unlocked",
-                                   body=f"{provider} key{where} is unlocked. Dictation is ready.",
+                                   summary="Depose: Key store unlocked", body=body,
                                    actions=[], urgency=1, expire_ms=4000)
             self._active_id = nid
             return
@@ -435,6 +428,8 @@ class CredentialNotifier:
         if context is None:
             return
         take_id, detail = context
+        if action_key == "unlock-retry" and detail and detail.get("live"):
+            return
         with self._lock:
             if self._unlocking or self._closed:
                 return
@@ -455,7 +450,7 @@ class CredentialNotifier:
             for name in targets:
                 self._unlock_backend(name)
         except (keys.KeyUnavailable, ValueError, OSError):
-            self._enqueue(("unlock-failed", take_id, detail))
+            result = ("unlock-failed", take_id, detail)
         else:
             retrying = False
             if retry and callable(self.on_unlock_retry):
@@ -463,13 +458,11 @@ class CredentialNotifier:
                     retrying = bool(self.on_unlock_retry(take_id))
                 except Exception:
                     retrying = False
-            if retrying:
-                self._enqueue(("clear-id", nid))
-            else:
-                self._enqueue(("unlocked", detail))
+            result = ("clear-id", nid) if retrying else ("unlocked", detail)
         finally:
             with self._lock:
                 self._unlocking = False
+        self._enqueue(result)
 
     def close(self) -> None:
         with self._lock:
