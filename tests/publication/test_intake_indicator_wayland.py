@@ -326,6 +326,45 @@ def test_customizer_offscreen_with_sync_validation(customizer, vulkan, tmp_path,
     assert len(set(pixels)) > 100
 
 
+@pytest.mark.parametrize("scheme", ["dark", "light"])
+def test_customizer_offscreen_live_caption_two_and_three_lines(customizer, vulkan, tmp_path, scheme):
+    font, env = vulkan
+    renders = {}
+    for lines in (2, 3):
+        output = tmp_path / f"customizer-live-{scheme}-{lines}.ppm"
+        options = json.dumps({
+            "config": {
+                "live_transcript": True,
+                "live_transcript_lines": lines,
+                scheme: {"caption_surface": "#00ff00", "caption_alpha": 1.0},
+            }
+        })
+        result = subprocess.run(
+            [customizer, "--offscreen-ppm", output, "--scheme", scheme, "--phase", "recording", "--options", options],
+            env=dict(env, DEPOSE_INDICATOR_FONT=font), capture_output=True, text=True, check=True, timeout=20,
+        )
+        assert "Vulkan errors=0 warnings=0 texts_past_box=0" in result.stderr
+        assert "Validation Error" not in result.stderr and "Sanitizer" not in result.stderr
+        header = b"P6\n760 600\n255\n"
+        contents = output.read_bytes()
+        assert contents.startswith(header)
+        pixels = contents[len(header):]
+        min_y, max_y = 600, -1
+        for y in range(82, 82 + 153):
+            row = y * 760 * 3
+            for x in range(160, 600):
+                off = row + x * 3
+                r, g, b = pixels[off], pixels[off + 1], pixels[off + 2]
+                if g > 180 and r < 80 and b < 80:
+                    min_y = min(min_y, y)
+                    max_y = max(max_y, y)
+        assert max_y > min_y
+        renders[lines] = (min_y, max_y)
+    # 3-line caption expands UP above 2-line caption while keeping identical bottom edge.
+    assert renders[3][0] < renders[2][0] - 10
+    assert abs(renders[3][1] - renders[2][1]) <= 1
+
+
 @pytest.mark.parametrize(("width", "height", "scale", "expected_w", "expected_h"), [
     (760, 600, 1.0, 132, 44),
     (1520, 1200, 1.0, 132, 44),
@@ -567,23 +606,25 @@ def test_customizer_wayland_scale_pointer_preview_and_keyboard(customizer, binar
                             session.control("s")
                             session.control("f")
                             assert session.event() == "studio 1140 900 1 1"
-                            for command in "LPDJT":
+                            for command in "LPDJMT":
                                 session.control(command)
                                 session.control("f")
                                 assert session.event() == "studio 1140 900 1 1"
                             assert select.select([window.stdout], [], [], 3)[0]
                             preview = json.loads(window.stdout.readline())
                             assert preview["action"] == "preview" and preview["phase"] == "recording"
-                            assert preview["text"] == "A sample dictation caption"
+                            assert len(preview["text"].split()) > 16
                             theme = preview["theme"]
                             assert theme["live_transcript"] is True
+                            assert theme["live_transcript_lines"] == 3
                             assert theme["scheme"] == "light"
                             assert theme["surface"] != resolve_theme({"preset": "frost"}, "light")["surface"]
                             session.control("S")
                             stdout, stderr = window.communicate(timeout=5)
                             save = json.loads(stdout)
                             assert save == {"action": "save", "config": {
-                                "preset": "frost", "live_transcript": True, "light": {"surface": theme["surface"]}}}
+                                "preset": "frost", "live_transcript": True, "live_transcript_lines": 3,
+                                "light": {"surface": theme["surface"]}}}
                         assert window.returncode == 0
                         assert not any(marker in stderr for marker in (
                             b"Validation Error", b"Validation Warning", b"runtime error:", b"Sanitizer")), stderr
@@ -730,7 +771,7 @@ def test_wayland_pacing_resize_auto_hide_and_warm_reuse(binaries, vulkan, tmp_pa
         client.send("starting")
         assert client.event() == "show"
         frame = client.present()
-        assert frame[:4] == (456, 140, 1, 1)
+        assert frame[:4] == (456, 188, 1, 1)
         renderer = client.children()
         assert len(renderer) == 1
         client.quiet()
@@ -740,22 +781,22 @@ def test_wayland_pacing_resize_auto_hide_and_warm_reuse(binaries, vulkan, tmp_pa
         client.quiet()
         client.control("f")
         frame = client.present()
-        assert frame[:4] == (684, 210, 1, 1)
+        assert frame[:4] == (684, 282, 1, 1)
         client.send("processing")
         client.quiet()
         client.control("f")
-        assert client.present()[:4] == (684, 210, 1, 1)
+        assert client.present()[:4] == (684, 282, 1, 1)
 
         delivered_at = time.monotonic()
         client.send("delivered", text="texto café Ω")
         client.control("f")
         frame = client.settle(client.present())
-        assert frame[:4] == (684, 210, 1, 0)
+        assert frame[:4] == (684, 282, 1, 0)
         assert frame[4] > 200 and frame[5] > 200
         client.quiet()
 
         first_hide_frame = client.present()
-        assert first_hide_frame[:4] == (684, 210, 1, 1)
+        assert first_hide_frame[:4] == (684, 282, 1, 1)
         assert time.monotonic() - delivered_at >= 3.45
         assert client.event() == "hide"
         # Default warm mode keeps the same renderer resident for instant re-show.
@@ -763,7 +804,7 @@ def test_wayland_pacing_resize_auto_hide_and_warm_reuse(binaries, vulkan, tmp_pa
         started = time.monotonic()
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (456, 140, 1, 1)
+        assert client.present()[:4] == (456, 188, 1, 1)
         warm_ms = (time.monotonic() - started) * 1000
         print(f"warm re-show time to first present: {warm_ms:.1f} ms")
         assert client.children() == renderer
@@ -776,7 +817,7 @@ def test_wayland_release_on_hide_reclaims_idle_rss(binaries, vulkan, tmp_path):
     with compositor_session(binaries, vulkan, tmp_path, "fractional", env) as client:
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (456, 140, 1, 1)
+        assert client.present()[:4] == (456, 188, 1, 1)
         client.send("idle")
         assert client.event() == "hide"
         client.renderer_gone()
@@ -851,15 +892,15 @@ def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):
     with compositor_session(binaries, vulkan, tmp_path, "integer") as client:
         client.send("failed", text="Microphone unavailable")
         assert client.event() == "show"
-        assert client.present()[:4] == (912, 280, 2, 1)
+        assert client.present()[:4] == (912, 376, 2, 1)
         renderer = client.children()
         assert len(renderer) == 1
         client.control("i")
         client.control("f")
-        assert client.settle(client.present())[:4] == (456, 140, 1, 0)
+        assert client.settle(client.present())[:4] == (456, 188, 1, 0)
 
         client.send("failed", text="Try again")
-        assert client.settle(client.present())[:4] == (456, 140, 1, 0)
+        assert client.settle(client.present())[:4] == (456, 188, 1, 0)
         client.socket.send(b'{"state":"failed","level":null,"text":"\xed\xa0\x80"}')
         assert client.settle(client.present())[5] == 0
         client.control("c")
@@ -868,7 +909,7 @@ def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):
 
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (912, 280, 2, 1)
+        assert client.present()[:4] == (912, 376, 2, 1)
         assert client.children() == renderer
         client.send("idle")
         assert client.event() == "hide"
@@ -879,12 +920,12 @@ def test_wayland_output_enter_leave_and_hot_unplug_on_v4(binaries, vulkan, tmp_p
     with compositor_session(binaries, vulkan, tmp_path, "outputs") as client:
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (912, 280, 2, 1)
+        assert client.present()[:4] == (912, 376, 2, 1)
         renderer = client.children()
         for command, scale in (("e", 3), ("l", 2), ("e", 3), ("u", 2), ("o", 1)):
             client.control(command)
             client.control("f")
-            assert client.present()[:4] == (456 * scale, 140 * scale, scale, 1)
+            assert client.present()[:4] == (456 * scale, 188 * scale, scale, 1)
         client.send("idle")
         assert client.event() == "hide"
         assert client.children() == renderer
@@ -894,7 +935,7 @@ def test_wayland_closed_leaves_simultaneous_delivery_for_next_renderer(binaries,
     with compositor_session(binaries, vulkan, tmp_path, "fractional") as client:
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (456, 140, 1, 1)
+        assert client.present()[:4] == (456, 188, 1, 1)
         with client.pause_renderer():
             client.control("c")
             assert client.event() == "closed"
@@ -931,12 +972,12 @@ def test_wayland_skipped_present_retries_without_callback(binaries, skipping_hel
         client.send("starting")
         assert client.event() == "show"
         assert client.event(timeout=2) == "retried"
-        assert client.present()[:4] == (456, 140, 1, 0)
-        assert client.present()[:4] == (456, 140, 1, 1)
+        assert client.present()[:4] == (456, 188, 1, 0)
+        assert client.present()[:4] == (456, 188, 1, 1)
         renderer = client.children()
         assert len(renderer) == 1
         client.control("f")
-        assert client.present()[:4] == (456, 140, 1, 1)
+        assert client.present()[:4] == (456, 188, 1, 1)
         client.send("idle")
         assert client.event() == "hide"
         assert client.children() == renderer
@@ -967,7 +1008,7 @@ def test_control_socket_is_closed_on_fontconfig_exec(binaries, vulkan, tmp_path)
     with compositor_session(binaries, vulkan, tmp_path, "integer", env) as client:
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (912, 280, 2, 1)
+        assert client.present()[:4] == (912, 376, 2, 1)
         assert report.read_text() == "sealed\n"
 
 
@@ -1067,7 +1108,7 @@ def test_wayland_caption_uses_deduplicated_cjk_fallback(binaries, vulkan, tmp_pa
     with compositor_session(binaries, vulkan, tmp_path, "fractional", env) as client:
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (456, 140, 1, 1)
+        assert client.present()[:4] == (456, 188, 1, 1)
         client.send("delivered", text="漢")
         client.control("f")
         first = client.settle(client.present())
@@ -1075,6 +1116,41 @@ def test_wayland_caption_uses_deduplicated_cjk_fallback(binaries, vulkan, tmp_pa
         second = client.settle(client.present())
         assert first[5] > 200 and second[5] > 200
         assert first[6] != second[6], "both CJK captions rendered the same missing glyph"
+
+
+def test_wayland_live_rolling_captions_two_and_three_lines_across_scales(binaries, vulkan, tmp_path):
+    sample = (
+        "Live captions wrap cleanly above the meter as you speak so the newest words stay easy to read "
+        "while earlier lines gently roll out of view across two or three compact lines."
+    )
+    with compositor_session(binaries, vulkan, tmp_path, "fractional") as client:
+        two_line = theme_packet(resolve_theme({
+            "live_transcript": True, "live_transcript_lines": 2, "reduced_motion": True,
+        }, "dark"))
+        three_line = theme_packet(resolve_theme({
+            "live_transcript": True, "live_transcript_lines": 3, "reduced_motion": True,
+        }, "dark"))
+        client.socket.send(json.dumps(two_line).encode())
+        client.send("recording", .4, text=sample)
+        assert client.event() == "show"
+        frame_2 = client.present()
+        assert frame_2[:4] == (456, 188, 1, 0)
+        assert frame_2[4] > 200 and frame_2[5] > 200
+
+        client.socket.send(json.dumps(three_line).encode())
+        frame_3 = client.present()
+        assert frame_3[:4] == (456, 188, 1, 0)
+        assert frame_3[4] > 200 and frame_3[5] > 200
+        assert frame_3[6] != frame_2[6], "3-line caption must render distinctly from 2-line caption"
+
+        # Fractional scale change preserves exact anchored rendering without border clipping.
+        client.control("s")
+        frame_scaled = client.present()
+        assert frame_scaled[:4] == (684, 282, 1, 0)
+        assert frame_scaled[4] > 200 and frame_scaled[5] > 200
+
+        client.send("idle")
+        assert client.event() == "hide"
 
 
 def test_wayland_churn(binaries, vulkan, tmp_path):
@@ -1086,7 +1162,7 @@ def test_wayland_churn(binaries, vulkan, tmp_path):
         for i in range(runs):
             client.send("starting")
             assert client.event() == "show"
-            assert client.present()[:4] == (456, 140, 1, 1)
+            assert client.present()[:4] == (456, 188, 1, 1)
             if renderer is None:
                 renderer = client.children()
                 assert len(renderer) == 1

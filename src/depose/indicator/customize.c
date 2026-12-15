@@ -39,7 +39,8 @@ enum control {
     SLOT_FIRST, SLOT_LAST = SLOT_FIRST + 7,
     ACCENT_RIM, ACCENT_GLYPH,
     BLUR, OPACITY, MARGIN, SHEEN, REDUCED,
-    PICK_SV, PICK_HUE, PICK_ALPHA, OVERLAY, LIVE_TRANSCRIPT, RESET, CANCEL, SAVE, CONTROL_COUNT
+    PICK_SV, PICK_HUE, PICK_ALPHA, OVERLAY, LIVE_TRANSCRIPT, LIVE_LINES_2, LIVE_LINES_3,
+    RESET, CANCEL, SAVE, CONTROL_COUNT
 };
 
 enum layout_id {
@@ -129,8 +130,13 @@ static const char *const preset_ids[] = {"default", "frost", "amber", "emerald",
 static const char *const preset_names[] = {"Default", "Frost", "Amber", "Emerald", "Rose", "High Contrast"};
 static const char *const phase_ids[] = {"starting", "recording", "processing", "delivered", "failed"};
 static const char *const phase_names[] = {"Starting", "Recording", "Processing", "Delivered", "Failed"};
-static const char *const phase_captions[] = {"", "A sample dictation caption", "Preparing transcript",
-                                             "Transcript delivered", "Delivery failed"};
+static const char *const phase_captions[] = {
+    "",
+    "Live captions wrap cleanly above the meter as you speak so the newest words stay easy to read while earlier lines gently roll out of view across two or three compact lines.",
+    "Preparing transcript",
+    "Transcript delivered",
+    "Delivery failed",
+};
 static const char *const slot_names[] = {"Surface", "Caption", "Text", "Glyph", "Rim", "Processing",
                                          "Delivered", "Failed"};
 static const char *const color_ids[] = {"surface", "caption_surface", "text", "glyph", "rim_idle",
@@ -290,9 +296,13 @@ static void activate(struct studio *s, enum control id) {
         json_object_object_add(s->config, "reduced_motion", json_object_new_boolean(!s->theme.reduced_motion));
     } else if (id == LIVE_TRANSCRIPT) {
         json_object_object_add(s->config, "live_transcript", json_object_new_boolean(!s->theme.live_transcript));
+    } else if (id == LIVE_LINES_2 || id == LIVE_LINES_3) {
+        json_object_object_add(s->config, "live_transcript_lines",
+                               json_object_new_int(id == LIVE_LINES_3 ? 3 : 2));
     } else if (id == RESET) {
         json_object_object_del(s->config, scheme_ids[s->light]);
-        const char *const keys[] = {"shadow_blur", "shadow_opacity", "bottom_margin", "reduced_motion", "live_transcript"};
+        const char *const keys[] = {"shadow_blur", "shadow_opacity", "bottom_margin", "reduced_motion",
+                                    "live_transcript", "live_transcript_lines"};
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             json_object_object_del(s->config, keys[i]);
         }
@@ -303,7 +313,8 @@ static void activate(struct studio *s, enum control id) {
         s->running = false;
     }
     refresh_theme(s);
-    if (id == LIVE_TRANSCRIPT || (id == RESET && s->status.phase == RECORDING)) {
+    if (id == LIVE_TRANSCRIPT || id == LIVE_LINES_2 || id == LIVE_LINES_3 ||
+        (id == RESET && s->status.phase == RECORDING)) {
         choose_phase(s, RECORDING, studio_now());
     }
 }
@@ -943,6 +954,10 @@ static gishur_status solve_studio_layout(struct studio *s, umber *graphics, floa
     push_button_node(&b, footer, OVERLAY, "Test on Overlay", gishur_size_fixed(136.0f), 28.0f, false);
     (void)push_spacer(&b, footer, gishur_size_fixed(9.0f), gishur_size_fixed(1.0f));
     push_button_node(&b, footer, LIVE_TRANSCRIPT, "Live transcript", gishur_size_fixed(140.0f), 28.0f, false);
+    (void)push_spacer(&b, footer, gishur_size_fixed(9.0f), gishur_size_fixed(1.0f));
+    push_button_node(&b, footer, LIVE_LINES_2, "2 lines", gishur_size_fixed(64.0f), 28.0f, false);
+    (void)push_spacer(&b, footer, gishur_size_fixed(4.0f), gishur_size_fixed(1.0f));
+    push_button_node(&b, footer, LIVE_LINES_3, "3 lines", gishur_size_fixed(64.0f), 28.0f, false);
     (void)push_spacer(&b, footer, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(1.0f));
     gishur_node_idx actions = push_box(&b, next_anon_id(&b), footer, GISHUR_AXIS_HORIZONTAL,
                                        gishur_size_fit(0.0f, 0.0f), gishur_size_fixed(28.0f),
@@ -1284,6 +1299,8 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int pixel_w, int pix
     }
     button(s, &layout, c, OVERLAY, "Test on Overlay", false, 0);
     button(s, &layout, c, LIVE_TRANSCRIPT, "Live transcript", s->theme.live_transcript, 0);
+    button(s, &layout, c, LIVE_LINES_2, "2 lines", s->theme.live_transcript_lines != 3, 0);
+    button(s, &layout, c, LIVE_LINES_3, "3 lines", s->theme.live_transcript_lines == 3, 0);
     button(s, &layout, c, RESET, "Reset", false, 0);
     button(s, &layout, c, CANCEL, "Cancel", false, 0);
     button(s, &layout, c, SAVE, "Save", false, 0);

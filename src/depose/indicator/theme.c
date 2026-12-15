@@ -15,7 +15,7 @@ struct theme theme_default_dark(void) {
         .rim_processing = RGB(0xcae1ff), .rim_delivered = RGB(0x5ce0a0), .rim_failed = RGB(0xff6b6b),
         .delivered_glyph = RGB(0x6ce8ac), .failed_glyph = RGB(0xff7a7a),
         .surface_alpha = .94f, .caption_alpha = .92f, .sheen_alpha = .07f,
-        .bottom_margin = 104, .shadow_blur = 14, .shadow_opacity = .40f,
+        .bottom_margin = 104, .live_transcript_lines = 2, .shadow_blur = 14, .shadow_opacity = .40f,
     };
 }
 
@@ -26,7 +26,7 @@ struct theme theme_default_light(void) {
         .rim_processing = RGB(0x205b9c), .rim_delivered = RGB(0x18724a), .rim_failed = RGB(0xaa2942),
         .delivered_glyph = RGB(0x14643d), .failed_glyph = RGB(0xa52438),
         .surface_alpha = .94f, .caption_alpha = .94f, .sheen_alpha = .16f,
-        .bottom_margin = 104, .shadow_blur = 14, .shadow_opacity = .40f, .light = true,
+        .bottom_margin = 104, .live_transcript_lines = 2, .shadow_blur = 14, .shadow_opacity = .40f, .light = true,
     };
 }
 
@@ -111,6 +111,13 @@ bool theme_from_json(struct theme *theme, struct json_object *object) {
         }
         candidate.live_transcript = json_object_get_boolean(value);
     }
+    if (json_object_object_get_ex(object, "live_transcript_lines", &value)) {
+        int64_t lines = json_object_get_int64(value);
+        if (!json_object_is_type(value, json_type_int) || (lines != 2 && lines != 3)) {
+            return false;
+        }
+        candidate.live_transcript_lines = (int)lines;
+    }
     if (json_object_object_get_ex(object, "scheme", &value)) {
         if (!json_object_is_type(value, json_type_string))
             return false;
@@ -143,5 +150,7 @@ struct json_object *theme_to_json(const struct theme *theme) {
     json_object_object_add(object, "bottom_margin", json_object_new_int(theme->bottom_margin));
     json_object_object_add(object, "reduced_motion", json_object_new_boolean(theme->reduced_motion));
     json_object_object_add(object, "live_transcript", json_object_new_boolean(theme->live_transcript));
+    json_object_object_add(object, "live_transcript_lines",
+                           json_object_new_int(theme->live_transcript_lines == 3 ? 3 : 2));
     return object;
 }

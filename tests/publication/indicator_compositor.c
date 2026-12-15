@@ -14,7 +14,7 @@
 #include "viewporter.h"
 #include "xdg-shell.h"
 
-enum { WIDTH = 456, HEIGHT = 140, BOTTOM_MARGIN = 104, SERIAL = 41, STUDIO_W = 760, STUDIO_H = 600 };
+enum { WIDTH = 456, HEIGHT = 188, BOTTOM_MARGIN = 104, SERIAL = 41, STUDIO_W = 760, STUDIO_H = 600 };
 
 struct output {
     struct wl_global *global;
@@ -140,11 +140,11 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
     }
     wl_shm_buffer_begin_access(buffer);
     const unsigned char *pixels = wl_shm_buffer_get_data(buffer);
-    unsigned pill = pixels[(h * 80 / HEIGHT) * stride + (w / 2) * 4 + 3];
-    unsigned sample = pixels[(h * 80 / HEIGHT) * stride + (w * 185 / WIDTH) * 4 + 2];
-    unsigned caption = pixels[(h * 32 / HEIGHT) * stride + (w / 2) * 4 + 3];
+    unsigned pill = pixels[(h * (HEIGHT - 60) / HEIGHT) * stride + (w / 2) * 4 + 3];
+    unsigned sample = pixels[(h * (HEIGHT - 60) / HEIGHT) * stride + (w * 185 / WIDTH) * 4 + 2];
+    unsigned caption = pixels[(h * (HEIGHT - 108) / HEIGHT) * stride + (w / 2) * 4 + 3];
     uint32_t caption_hash = 2166136261u;
-    for (int y = 0; y < h * 50 / HEIGHT; y++)
+    for (int y = 0; y < h * (HEIGHT - 90) / HEIGHT; y++)
         for (int x = 0; x < w * 4; x++)
             caption_hash = (caption_hash ^ pixels[y * stride + x]) * 16777619u;
     for (int x = 0; x < w; x++) {
@@ -567,7 +567,7 @@ static void keys(struct compositor *server, bool save) {
     wl_array_init(&empty);
     wl_keyboard_send_enter(server->keyboard, SERIAL, server->surface, &empty);
     if (save) {
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 6; i++)
             key(server, KEY_TAB);
         key(server, KEY_ENTER);
     } else {
@@ -590,6 +590,8 @@ static int control(int fd, uint32_t mask, void *data) {
     case 'P': drag(server, 111, 320, 111, 320); break;
     case 'D': drag(server, 550, 350, 644, 409); break;
     case 'J': drag(server, 236, 577, 236, 577); break;
+    case 'M': drag(server, 418, 577, 418, 577); break;
+    case 'N': drag(server, 350, 577, 350, 577); break;
     case 'T': drag(server, 90, 577, 90, 577); break;
     case '0':
         assert(server->pointer && server->surface);

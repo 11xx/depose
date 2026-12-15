@@ -13,6 +13,7 @@ struct theme {
     float surface_alpha, caption_alpha, sheen_alpha;
     float shadow_blur, shadow_opacity;
     int bottom_margin;
+    int live_transcript_lines;
     bool reduced_motion, live_transcript, light;
 };
 

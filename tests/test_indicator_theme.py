@@ -54,7 +54,10 @@ def test_preferences_round_trip_through_atomic_replace(tmp_path, monkeypatch):
 @pytest.mark.parametrize("body", [
     'appearance = "auto"', 'preset = "imaginary"', 'portal_scheme = "dark"',
     'bottom_margin = 1.5', 'bottom_margin = 401', 'shadow_blur = 18.001',
-    'shadow_opacity = nan', 'reduced_motion = 1', '[dark]\nsurface = "#1234"',
+    'shadow_opacity = nan', 'reduced_motion = 1', 'live_transcript = 1',
+    'live_transcript_lines = 1', 'live_transcript_lines = 4',
+    'live_transcript_lines = 2.0', 'live_transcript_lines = true',
+    'live_transcript_lines = "3"', '[dark]\nsurface = "#1234"',
     '[light]\ncaption_alpha = 0.19', '[dark]\nsheen_alpha = 0.51', '[light]\nextraneous = true',
 ])
 def test_malformed_or_out_of_range_preferences_are_rejected(tmp_path, body):
@@ -79,6 +82,28 @@ def test_system_explicit_and_preset_resolution():
             assert palette["scheme"] == scheme and palette["glyph"] == "#214365"
             surfaces.add(palette["surface"])
     assert len(surfaces) == 12
+
+
+def test_live_transcript_lines_defaults_persists_and_validates(tmp_path):
+    from depose.indicator_theme import validate_packet
+
+    path = tmp_path / "indicator.toml"
+    assert load_config(path)["live_transcript_lines"] == 2
+    save_config({"live_transcript": True, "live_transcript_lines": 2}, path)
+    assert "live_transcript_lines" not in path.read_text()
+
+    save_config({"live_transcript": True, "live_transcript_lines": 3}, path)
+    assert "live_transcript_lines = 3" in path.read_text()
+    loaded = load_config(path)
+    assert loaded["live_transcript"] is True and loaded["live_transcript_lines"] == 3
+
+    packet = theme_packet(resolve_theme(loaded, "dark"))
+    assert packet["live_transcript_lines"] == 3
+    assert validate_packet(packet) == packet
+
+    for bad in (1, 4, True, "3", 2.0):
+        with pytest.raises(ValueError):
+            validate_packet({**packet, "live_transcript_lines": bad})
 
 
 def test_file_watcher_tracks_creation_replace_and_delete(tmp_path):

@@ -162,6 +162,45 @@ def _dispatch(target, chord):
         raise PasteError("paste-dispatch-refused", "Compositor did not accept paste")
 
 
+_INDICATOR_PACKET_LIMIT = 4096
+_LIVE_CAPTION_MAX_BYTES = 2400
+
+
+def _utf8_tail(text, max_bytes):
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(text[mid:].encode("utf-8")) <= max_bytes:
+            hi = mid
+        else:
+            lo = mid + 1
+    return text[lo:]
+
+
+def _live_tail(text, max_bytes=_LIVE_CAPTION_MAX_BYTES):
+    words = (text or "").split()
+    if not words:
+        return ""
+    joined = " ".join(words)
+    if len(joined.encode("utf-8")) <= max_bytes:
+        return joined
+    kept = []
+    used = 0
+    for word in reversed(words):
+        word_bytes = len(word.encode("utf-8"))
+        sep = 1 if kept else 0
+        if used + sep + word_bytes > max_bytes:
+            break
+        kept.append(word)
+        used += sep + word_bytes
+    if kept:
+        kept.reverse()
+        return " ".join(kept)
+    return _utf8_tail(words[-1], max_bytes)
+
+
 class Indicator:
     def __init__(self):
         self.process = None
@@ -215,7 +254,15 @@ class Indicator:
         return False
 
     def _status(self, state, level, text):
-        tail = " ".join((text or "").split()[-8:])[-220:]
+        if state == "recording":
+            tail = _live_tail(text)
+            budget = _LIVE_CAPTION_MAX_BYTES
+            while len(json.dumps({"state": state, "level": level, "text": tail},
+                                 ensure_ascii=False).encode("utf-8")) >= _INDICATOR_PACKET_LIMIT and budget > 32:
+                budget //= 2
+                tail = _live_tail(tail, budget)
+        else:
+            tail = " ".join((text or "").split()[-8:])[-220:]
         return self._send({"state": state, "level": level, "text": tail}, droppable=level is not None)
 
     def update(self, state, *, level=None, text=None):
@@ -223,7 +270,7 @@ class Indicator:
         self.warm()
         if state == "recording":
             if text is not None and self.theme.get("live_transcript"):
-                self.live_caption = " ".join(text.split()[-8:])[-100:]
+                self.live_caption = _live_tail(text)
             text = self.live_caption
         else:
             self.live_caption = ""

@@ -76,6 +76,8 @@ static void expected_controls(int slot, struct control_box out[CONTROL_COUNT]) {
     }
     out[OVERLAY] = (struct control_box){24.0f, 562.0f, 136.0f, 28.0f};
     out[LIVE_TRANSCRIPT] = (struct control_box){169.0f, 562.0f, 140.0f, 28.0f};
+    out[LIVE_LINES_2] = (struct control_box){318.0f, 562.0f, 64.0f, 28.0f};
+    out[LIVE_LINES_3] = (struct control_box){386.0f, 562.0f, 64.0f, 28.0f};
     out[RESET] = (struct control_box){472.0f, 562.0f, 82.0f, 28.0f};
     out[CANCEL] = (struct control_box){563.0f, 562.0f, 82.0f, 28.0f};
     out[SAVE] = (struct control_box){654.0f, 562.0f, 82.0f, 28.0f};
@@ -128,6 +130,8 @@ static void verify_run(struct studio *s, umber *graphics, float *max_delta) {
         assert(hit(s, 133.0f, 443.0f) == BLUR);
         assert(hit(s, 131.0f, 443.0f) == NO_CONTROL);
         assert(hit(s, 90.0f, 577.0f) == OVERLAY);
+        assert(hit(s, 350.0f, 577.0f) == LIVE_LINES_2);
+        assert(hit(s, 418.0f, 577.0f) == LIVE_LINES_3);
     }
 
     /* Atomic retain-last-frame on solve failure: leave a frame open so begin fails with GISHUR_ERR_STATE. */

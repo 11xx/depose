@@ -117,9 +117,11 @@ static void phases(umber_backend *backend, umber *g, float scale, const struct t
         assert(frame.clear == 0 && frame.count == command_counts[phase]);
         if (phase != IDLE) {
             const umber_command *shadow = find(frame, UMBER_SHADOW);
-            assert(shadow && shadow->w == 132 * scale && shadow->y == 61 * scale && shadow->p[0] == (theme ? theme->shadow_blur : 14) * scale);
+            assert(shadow && shadow->w == 132 * scale && shadow->y == (HEIGHT - 79) * scale &&
+                   shadow->p[0] == (theme ? theme->shadow_blur : 14) * scale);
             const umber_command *body = find(frame, UMBER_FILL);
-            assert(body && body->x == 162 * scale && body->y == 58 * scale && body->radii[0] == 22 * scale);
+            assert(body && body->x == 162 * scale && body->y == (HEIGHT - 82) * scale && body->radii[0] == 22 * scale);
+            assert(fabsf(((float)HEIGHT * scale - (body->y + body->h * .5f)) - 60.f * scale) < .01f);
             assert(find(frame, UMBER_GRADIENT) && find(frame, UMBER_BORDER));
             assert((body->colour & 0xffffff) == (theme ? theme->surface : 0x161211));
         }
@@ -186,16 +188,16 @@ static void phases(umber_backend *backend, umber *g, float scale, const struct t
             collapse.caption_width = collapse.caption_target_width;
             struct status cleared = {.phase = DELIVERED};
             motion_step(&collapse, &cleared, .30, theme);
-            // Near end of collapse (u=0.75 -> appear=0.156): pure 28px circle, no text, fixed y=18.
+            // Near end of collapse (u=0.75 -> appear=0.156): pure 28px circle, no text, fixed y=HEIGHT-122.
             umber_frame ball = draw(&drawing, g, &cleared, &collapse, scale, .30 + .135, theme);
             assert(find(ball, UMBER_TEXT) == NULL);
             const umber_command *cap_fill = NULL;
             for (uint32_t i = 0; i < ball.count; i++)
-                if (ball.commands[i].kind == UMBER_FILL && ball.commands[i].y == 18 * scale)
+                if (ball.commands[i].kind == UMBER_FILL && fabsf(ball.commands[i].y - (HEIGHT - 122) * scale) < .01f)
                     cap_fill = &ball.commands[i];
             assert(cap_fill && fabsf(cap_fill->w - 28 * scale) < .01f &&
                    fabsf(cap_fill->x - (WIDTH / 2.f - 14) * scale) < .01f);
-            // Mid-collapse (u=0.50 -> appear=0.50): narrower than target, clipped cleanly at fixed y=18.
+            // Mid-collapse (u=0.50 -> appear=0.50): narrower than target, clipped cleanly at fixed y=HEIGHT-122.
             umber_frame mid = draw(&drawing, g, &cleared, &collapse, scale, .30 + .09, theme);
             assert(find(mid, UMBER_TEXT) != NULL && mid.clip_count == 1);
             umber_target_capture(target);
@@ -237,6 +239,166 @@ static void picker(void) {
     assert(strcmp(p.label, "#00FFFF  50%") == 0);
     umber_picker_layout(&p, 10, 10, 140, 220, false);
     assert(!umber_picker_pointer_down(&p, 80, p.alpha_bar.y + 3));
+}
+
+static const umber_command *find_caption_fill(umber_frame frame, float scale) {
+    const umber_command *last = NULL;
+    for (uint32_t i = 0; i < frame.count; i++) {
+        const umber_command *c = &frame.commands[i];
+        if (c->kind == UMBER_FILL && c->y + c->h <= (HEIGHT - 93) * scale) {
+            last = c;
+        }
+    }
+    return last;
+}
+
+static uint32_t count_texts(umber_frame frame, const umber_command *out[4]) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < frame.count; i++) {
+        if (frame.commands[i].kind == UMBER_TEXT && n < 4) {
+            out[n++] = &frame.commands[i];
+        }
+    }
+    return n;
+}
+
+static void render_and_check(umber *g, umber_target *target, unsigned char *pixels, size_t bytes,
+                             int width, int height, umber_frame frame) {
+    umber_record record;
+    umber_target_capture(target);
+    assert(umber_draw(g, target, &frame, &record));
+    assert(umber_target_read(target, pixels, bytes));
+    assert(record.texts_past_box == 0);
+    assert(record.glyphs_drawn > 0);
+    assert_unclipped_border(pixels, width, height);
+}
+
+static void rolling_live(umber_backend *backend, umber *g, float scale, const struct theme *base) {
+    char why[512];
+    int width = (int)(WIDTH * scale), height = (int)(HEIGHT * scale);
+    umber_target *target = umber_offscreen_target(backend, width, height, why, sizeof(why));
+    assert(target);
+    size_t bytes = (size_t)width * height * 4;
+    unsigned char *pixels = malloc(bytes);
+    assert(pixels);
+
+    struct theme theme = base ? *base : theme_default_dark();
+    theme.live_transcript = true;
+    theme.live_transcript_lines = 2;
+    theme.reduced_motion = false;
+
+    const float cap_bottom = (HEIGHT - 94.f) * scale;
+    const float pill_top = (HEIGHT - 82.f) * scale;
+    struct drawing drawing = {0};
+    struct motion motion;
+    struct status status = {.phase = RECORDING, .levels = {[6] = .7f}};
+    motion_show(&motion, RECORDING, 0);
+
+    // 1) Short phrase starts as a single-line compact bubble above the fixed waveform pill.
+    snprintf(status.caption, sizeof(status.caption), "Hello world");
+    motion_step(&motion, &status, 0, &theme);
+    motion_step(&motion, &status, .30, &theme);
+    umber_frame f1 = draw(&drawing, g, &status, &motion, scale, .30, &theme);
+    const umber_command *pill1 = find(f1, UMBER_FILL);
+    const umber_command *cap1 = find_caption_fill(f1, scale);
+    const umber_command *texts[4] = {0};
+    assert(pill1 && fabsf(pill1->y - pill_top) < .01f);
+    assert(cap1 && fabsf(cap1->h - 28.f * scale) < .01f);
+    assert(fabsf((cap1->y + cap1->h) - cap_bottom) < .01f);
+    float cap1_y = cap1->y;
+    assert(count_texts(f1, texts) == 1);
+    render_and_check(g, target, pixels, bytes, width, height, f1);
+
+    // 2) Wrapping onto 2 lines expands UP only while bottom stays anchored at cap_bottom.
+    snprintf(status.caption, sizeof(status.caption),
+             "Live captions wrap naturally across compact lines as you speak right now");
+    motion_step(&motion, &status, .35, &theme);
+    umber_frame f2 = draw(&drawing, g, &status, &motion, scale, .35, &theme);
+    for (int i = 1; i <= 30; i++) {
+        motion_step(&motion, &status, .35 + i * .02, &theme);
+        f2 = draw(&drawing, g, &status, &motion, scale, .35 + i * .02, &theme);
+    }
+    const umber_command *cap2 = find_caption_fill(f2, scale);
+    assert(cap2 && cap2->h > 28.f * scale && cap2->y < cap1_y);
+    assert(fabsf((cap2->y + cap2->h) - cap_bottom) < .01f);
+    float cap2_y = cap2->y, cap2_h = cap2->h;
+    assert(count_texts(f2, texts) == 2);
+    assert(fabsf(texts[0]->x - texts[1]->x) < .01f); // Left-aligned multiline.
+    assert(texts[1]->y > texts[0]->y);
+    float stable_x = texts[0]->x;
+    float stable_w = motion.caption_target_width;
+    render_and_check(g, target, pixels, bytes, width, height, f2);
+
+    // 3) In-place revision on line 2 does not trigger a roll or horizontal jump.
+    snprintf(status.caption, sizeof(status.caption),
+             "Live captions wrap naturally across compact lines as you speak today");
+    motion_step(&motion, &status, 1.00, &theme);
+    umber_frame f2_rev = draw(&drawing, g, &status, &motion, scale, 1.00, &theme);
+    assert(motion.caption_roll_offset == 0.f && motion.caption_roll_line[0] == '\0');
+    assert(fabsf(motion.caption_target_width - stable_w) < .01f);
+    assert(count_texts(f2_rev, texts) == 2 && fabsf(texts[0]->x - stable_x) < .01f);
+    render_and_check(g, target, pixels, bytes, width, height, f2_rev);
+
+    // 4) Growing past 2 lines rolls out the oldest whole line smoothly and converges cleanly.
+    snprintf(status.caption, sizeof(status.caption),
+             "Live captions wrap naturally across compact lines as you speak today keeping the newest phrase clear above the waveform");
+    motion_step(&motion, &status, 1.05, &theme);
+    umber_frame f_roll = draw(&drawing, g, &status, &motion, scale, 1.05, &theme);
+    assert(motion.caption_roll_offset > 0.f && motion.caption_roll_line[0] != '\0');
+    assert(f_roll.clip_count == 1 && count_texts(f_roll, texts) == 3); // 1 outgoing + 2 visible.
+    assert(motion_animated(&motion, &status, 1.05, &theme));
+    render_and_check(g, target, pixels, bytes, width, height, f_roll);
+    for (int i = 1; i <= 30; i++) {
+        motion_step(&motion, &status, 1.05 + i * .02, &theme);
+        f_roll = draw(&drawing, g, &status, &motion, scale, 1.05 + i * .02, &theme);
+    }
+    assert(motion.caption_roll_offset == 0.f && motion.caption_roll_line[0] == '\0');
+    assert(count_texts(f_roll, texts) == 2);
+    assert(strstr(texts[1]->text, "waveform") != NULL);
+    render_and_check(g, target, pixels, bytes, width, height, f_roll);
+
+    // 5) Switching to 3-line cap expands UP further while waveform pill and caption bottom stay fixed.
+    theme.live_transcript_lines = 3;
+    snprintf(status.caption, sizeof(status.caption),
+             "Live captions wrap cleanly above the meter as you speak so the newest words stay easy to read while earlier lines gently roll out of view across two or three compact lines.");
+    for (int i = 0; i <= 30; i++) {
+        motion_step(&motion, &status, 1.70 + i * .02, &theme);
+        f_roll = draw(&drawing, g, &status, &motion, scale, 1.70 + i * .02, &theme);
+    }
+    const umber_command *cap3 = find_caption_fill(f_roll, scale);
+    const umber_command *pill3 = find(f_roll, UMBER_FILL);
+    assert(pill3 && fabsf(pill3->y - pill_top) < .01f);
+    assert(cap3 && cap3->h > cap2_h && cap3->y < cap2_y);
+    assert(fabsf((cap3->y + cap3->h) - cap_bottom) < .01f);
+    assert(count_texts(f_roll, texts) == 3);
+    assert(fabsf(texts[0]->x - texts[1]->x) < .01f && fabsf(texts[1]->x - texts[2]->x) < .01f);
+    render_and_check(g, target, pixels, bytes, width, height, f_roll);
+
+    // 6) Long unbroken UTF-8 token wraps safely across lines without overflowing boxes or borders.
+    status.caption[0] = '\0';
+    for (int i = 0; i < 20; i++) {
+        size_t cur = strlen(status.caption);
+        snprintf(status.caption + cur, sizeof(status.caption) - cur, "caféΩαβγ");
+    }
+    motion_step(&motion, &status, 2.40, &theme);
+    umber_frame f_utf8 = draw(&drawing, g, &status, &motion, scale, 2.40, &theme);
+    assert(count_texts(f_utf8, texts) >= 2);
+    render_and_check(g, target, pixels, bytes, width, height, f_utf8);
+
+    // 7) Reduced motion snaps immediately with zero roll animation.
+    theme.reduced_motion = true;
+    theme.live_transcript_lines = 2;
+    snprintf(status.caption, sizeof(status.caption),
+             "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one");
+    motion_step(&motion, &status, 2.50, &theme);
+    umber_frame f_rm = draw(&drawing, g, &status, &motion, scale, 2.50, &theme);
+    assert(motion.caption_roll_offset == 0.f && motion.caption_roll_line[0] == '\0');
+    assert(!motion_animated(&motion, &status, 2.50, &theme));
+    assert(count_texts(f_rm, texts) == 2);
+    render_and_check(g, target, pixels, bytes, width, height, f_rm);
+
+    free(pixels);
+    umber_target_close(target);
 }
 
 static void reduced_motion(void) {
@@ -290,6 +452,8 @@ int main(int argc, char **argv) {
     for (int scale = 2; scale <= 4; scale++) {
         phases(backend, g, scale / 2.f, NULL);
         phases(backend, g, scale / 2.f, &light);
+        rolling_live(backend, g, scale / 2.f, NULL);
+        rolling_live(backend, g, scale / 2.f, &light);
     }
     umber_close(g);
     uint32_t errors, warnings;
