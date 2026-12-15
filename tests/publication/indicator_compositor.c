@@ -567,7 +567,7 @@ static void keys(struct compositor *server, bool save) {
     wl_array_init(&empty);
     wl_keyboard_send_enter(server->keyboard, SERIAL, server->surface, &empty);
     if (save) {
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 4; i++)
             key(server, KEY_TAB);
         key(server, KEY_ENTER);
     } else {
@@ -589,6 +589,7 @@ static int control(int fd, uint32_t mask, void *data) {
     case 'L': drag(server, 650, 46, 650, 46); break;
     case 'P': drag(server, 111, 320, 111, 320); break;
     case 'D': drag(server, 550, 350, 644, 409); break;
+    case 'J': drag(server, 236, 577, 236, 577); break;
     case 'T': drag(server, 90, 577, 90, 577); break;
     case '0':
         assert(server->pointer && server->surface);

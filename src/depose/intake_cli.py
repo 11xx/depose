@@ -50,7 +50,7 @@ def _handle(conn, controller):
             result = handler()
         elif command.keys() - {"action", "id", "accept_charge", "edge_tick", "setup", "accept_network"}:
             raise ValueError
-        elif action in ("start", "stop", "status") and len(command) == 1:
+        elif action in ("start", "stop", "cancel", "status") and len(command) == 1:
             result = getattr(controller, action)()
         elif action in ("start", "start-fast", "stop") and set(command) == {"action", "edge_tick"}:
             tick = command["edge_tick"]
@@ -523,6 +523,7 @@ def main(argv):
     )
     subs = parser.add_subparsers(dest="action", required=True)
     for name, help_text in (("start", "Begin a microphone take"), ("stop", "Seal and transcribe the current take"),
+                            ("cancel", "Cancel live transcription and keep the audio"),
                             ("status", "Show recorder and queue state"), ("list", "List private takes and their paths"),
                             ("daemon", "Serve the systemd-activated control socket"), ("units", "Print the user unit directory")):
         sub = subs.add_parser(name, help=help_text, epilog=CONFIG_HELP if name == "daemon" else None)
@@ -592,7 +593,7 @@ def main(argv):
             command = {"action": f"model-{args.model_action}"}
             if args.model_action == "preload" and args.fast:
                 command = {"action": "model-preload-fast"}
-        if args.action in ("start", "stop", "status", *TEACHING_ACTIONS):
+        if args.action in ("start", "stop", "cancel", "status", *TEACHING_ACTIONS):
             return edge("start-fast" if args.action == "start" and args.fast else args.action)
         if args.action == "retry":
             command["id"] = args.id

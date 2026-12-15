@@ -60,6 +60,7 @@ def install(installer):
 
     intake_pill.build(launcher.with_name("depose-intake-pill"))
     for attr, helper_name in (
+        ("build_customizer", "depose-indicator-customize"),
         ("build_dictionary_helper", "depose-dictionary-helper"),
         ("build_edge", "depose-dictation-edge"),
         ("build_pdeath_exec", "depose-pdeath-exec"),

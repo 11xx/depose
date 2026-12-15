@@ -75,6 +75,7 @@ static void expected_controls(int slot, struct control_box out[CONTROL_COUNT]) {
         out[PICK_ALPHA] = (struct control_box){509.0f, 314.0f + field_h + 34.0f, 218.0f, 14.0f};
     }
     out[OVERLAY] = (struct control_box){24.0f, 562.0f, 136.0f, 28.0f};
+    out[LIVE_TRANSCRIPT] = (struct control_box){169.0f, 562.0f, 140.0f, 28.0f};
     out[RESET] = (struct control_box){472.0f, 562.0f, 82.0f, 28.0f};
     out[CANCEL] = (struct control_box){563.0f, 562.0f, 82.0f, 28.0f};
     out[SAVE] = (struct control_box){654.0f, 562.0f, 82.0f, 28.0f};

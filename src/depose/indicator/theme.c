@@ -105,6 +105,12 @@ bool theme_from_json(struct theme *theme, struct json_object *object) {
             return false;
         candidate.reduced_motion = json_object_get_boolean(value);
     }
+    if (json_object_object_get_ex(object, "live_transcript", &value)) {
+        if (!json_object_is_type(value, json_type_boolean)) {
+            return false;
+        }
+        candidate.live_transcript = json_object_get_boolean(value);
+    }
     if (json_object_object_get_ex(object, "scheme", &value)) {
         if (!json_object_is_type(value, json_type_string))
             return false;
@@ -136,5 +142,6 @@ struct json_object *theme_to_json(const struct theme *theme) {
     }
     json_object_object_add(object, "bottom_margin", json_object_new_int(theme->bottom_margin));
     json_object_object_add(object, "reduced_motion", json_object_new_boolean(theme->reduced_motion));
+    json_object_object_add(object, "live_transcript", json_object_new_boolean(theme->live_transcript));
     return object;
 }

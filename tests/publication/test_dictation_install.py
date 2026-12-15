@@ -20,6 +20,7 @@ def test_make_installs_desktop_only_on_request(tmp_path):
     shutil.copytree(root / "src/depose/systemd", package / "systemd")
     (package / "intake_pill.py").write_text(
         "def build(dest): dest.write_text('pill')\n"
+        "def build_customizer(dest): dest.write_text('customizer')\n"
         "def build_edge(dest): dest.write_text('edge')\n"
         "def build_dictionary_helper(dest): dest.write_text('dictionary')\n"
         "def build_pdeath_exec(dest): dest.write_text('pdeath')\n"
@@ -50,6 +51,7 @@ def test_make_installs_desktop_only_on_request(tmp_path):
     assert log.read_text().splitlines() == ["tool install -e ."]
     assert not (data / "systemd").exists()
     installed = make("install-dictation")
+    assert (bin_dir / "depose-indicator-customize").read_text() == "customizer"
     assert (bin_dir / "depose-dictionary-helper").read_text() == "dictionary"
     assert "paste | dictionary | collect" in installed.stdout
     for name in ("depose-intake-pill", "depose-dictation-edge", "depose-pdeath-exec", "depose-intake-audio"):

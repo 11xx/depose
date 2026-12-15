@@ -44,7 +44,7 @@ make install-dictation
 depose dictation status
 ```
 
-The target installs the CLI, builds the indicator, dictionary window and native capture/edge helpers (`depose-intake-pill`, `depose-dictionary-helper`, `depose-dictation-edge`, `depose-pdeath-exec`, and `depose-intake-audio`) beside the launcher, prepares the clipboard owner and enables both `depose-intake.socket` and `depose-intake.service` for the current user. The dictionary window requires the development packages for Umber Shell including its host, Umber, Gishur, SDL3, Fontconfig, Wayland client and json-c. Run the target again after updating the checkout. In a Hyprland session it warms an idle recorder immediately. Outside a graphical session it enables the units for login. The control socket accepts only the same user's commands. Bare `make install` installs the evidence CLI.
+The target installs the CLI, builds the indicator, customizer, dictionary window and native capture/edge helpers (`depose-intake-pill`, `depose-indicator-customize`, `depose-dictionary-helper`, `depose-dictation-edge`, `depose-pdeath-exec`, and `depose-intake-audio`) beside the launcher, prepares the clipboard owner and enables both `depose-intake.socket` and `depose-intake.service` for the current user. The dictionary window requires the development packages for Umber Shell including its host, Umber, Gishur, SDL3, Fontconfig, Wayland client and json-c. Run the target again after updating the checkout. In a Hyprland session it warms an idle recorder immediately. Outside a graphical session it enables the units for login. The control socket accepts only the same user's commands. Bare `make install` installs the evidence CLI.
 
 The compositor session must export `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` to the user systemd manager **before** starting its graphical session target. A launcher that starts the target before launching Hyprland gives the recorder an incomplete environment. For a shell-managed session, import the two variables from Hyprland's startup hook and start the session target after the import succeeds. If the daemon is already running with the old environment, rerun `make install-dictation` from the graphical session while the recorder is idle.
 
@@ -60,7 +60,96 @@ depose-dictation-edge dictionary  # open the dictation dictionary
 depose-dictation-edge collect     # collect edits from a fresh selection
 ```
 
-`depose dictation start`, `depose dictation stop`, and `depose dictation paste` speak the same socket protocol as portable CLI fallbacks when native helpers are not installed. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
+`depose dictation start`, `depose dictation stop`, and `depose dictation paste` speak the same socket protocol as portable CLI fallbacks when native helpers are not installed. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends file-based takes directly to the transcription engine; the HTTP service is for separate REST clients.
+
+## Live transcription
+
+The native desktop recorder can stream speech to OpenRouter as you hold the
+key. A live take sends audio **during recording**. The ordinary dictation setup
+uses recorded files, with MAI-Transcribe 2 first and Scribe v2 as its protected
+fallback. The fast key selects local Parakeet independently.
+
+Run `depose model list --published` for the [published comparison](transcription-catalog.md#published-openrouter-inventory).
+The two live model IDs are `openrouter:elevenlabs/scribe-v2-realtime` and
+`openrouter:elevenlabs/scribe-v3-live`. Both return text only. A live setup is
+specific to native capture. HTTP, file transcription and replay use file models.
+
+### Enable a live setup
+
+Use an OpenRouter key with Global region access, Realtime alpha access and a
+workspace guardrail enforcing zero data retention (ZDR). Confirm the guardrail
+in OpenRouter before setting `live_zdr_workspace`. This setting records your assertion.
+It leaves account settings untouched. The alpha accepts provider restrictions
+but lacks a per-request ZDR switch. Depose checks the public ZDR listing and
+the exact single ElevenLabs endpoint and price before each paid connection.
+The public listing cannot verify your account policy. A workspace with
+unsupported guardrails or an account without access can receive HTTP 403.
+
+Add the following fields to the [settings file](../README.md#the-request), merging
+any existing tables. Replace the example model with the chosen live ID.
+
+```toml
+[dictation]
+live_zdr_workspace = true
+
+[setups.live.routing]
+model = "openrouter:elevenlabs/scribe-v2-realtime"
+```
+
+Choose it with `depose dictation route set live`. Restore the configured
+dictation setup with `depose dictation route reset`. The existing OpenRouter
+key store, cloud permissions, retention and service limits apply. One optional
+two or three letter lowercase language code is supported. Live requests
+reject prompts, keywords, dictionary uploads and extra transcription features.
+Local dictionary replacements apply only to the final result.
+
+In `depose dictation indicator`, switch **Live transcript** on or off and
+select **Save**. It defaults to off. The switch controls the short, changing
+caption, independently of routing, streaming and final delivery. Sample text
+in the customizer and **Test on Overlay** needs no microphone or connection.
+A visible caption can be seen by other people and screen sharing software.
+
+### Delivery, cancellation and cost
+
+Each press uses one manually committed session. A bounded queue feeds 48 kHz
+mono signed 16-bit little-endian samples in parallel with the private Opus
+recording. The initial recording checkpoint, daily reservation and durable
+possible-charge marker precede the connection. A crash during capture can
+leave less recoverable audio than the provider received. Only the final
+provider commit after a successful seal can enter the saved transcript and
+normal focus-checked paste path. Provisional text stays out of history,
+receipts, status, teaching and clipboard delivery.
+
+Run `depose dictation cancel` while recording to stop the live session and
+keep the audio without pasting. Cancellation cannot recall audio already sent.
+A disconnect, unexpected commit, queue overflow, timeout or failed seal keeps
+the recording for inspection. There is no automatic reconnect or second
+upload. To retry, select a cloud file setup explicitly, for example
+`depose dictation retry TAKE_ID --setup dictation --accept-possible-charge`.
+Use that flag only when a further charge is acceptable.
+
+Live takes support up to 60 seconds of audio. Depose allows a 10-second
+buffer, five seconds for a final response and 65 seconds total from connection
+attempt through processing. It reserves 72 seconds including shutdown margin
+($0.0044 at $0.22 per session hour) against both request and daily limits.
+The daily ledger retains that conservative estimate after a connection attempt.
+The provider bills connection time including silence and may temporarily
+hold $0.50 of balance. A local timeout cannot guarantee a provider's final bill.
+
+### Programmatic consumption
+
+`depose.live.LiveSession` accepts a fresh routed `Take`, an `AudioBuffer`,
+the same `Routes` used to select the take, and an `on_revision(str)` callback.
+Each callback replaces the entire current hypothesis and can clear it with an
+empty string. Return promptly on the stream thread. Run
+`session.checkpoint(history, stopped)` on a worker beside the recording,
+call `session.start()`, and feed the same PCM to `audio.feed(block)` and the
+private recorder. At release signal `stopped`, drain and sync the recorder,
+then call `audio.seal()`. Require checkpoint success and `session.result()`
+before using final text. On failure call `session.cancel()`. In either case
+`session.wait()` returns the take with its current exposure marker.
+This interface performs no desktop operations. Consumers own retention and
+delivery and must treat every revision as provisional.
 
 ## Select the microphone
 

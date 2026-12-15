@@ -175,6 +175,7 @@ class Settings:
     dictation_source: str | None = None
     yt_dlp: object = None
     voice_setups: tuple[str, ...] = ()
+    live_zdr_workspace: bool = False
 
 
 def read(path: Path | None = None) -> Settings:
@@ -210,10 +211,11 @@ def read(path: Path | None = None) -> Settings:
                               "`depose key set BACKEND`, or `depose key use BACKEND STORE` "
                               "for a key a store already holds")
     intake = document.pop("dictation", {})
-    if (not isinstance(intake, dict) or intake.keys() - {"keep_history", "paste", "source", "voice_setups"}
+    if (not isinstance(intake, dict) or intake.keys() - {"keep_history", "paste", "source", "voice_setups", "live_zdr_workspace"}
+            or type(intake.get("live_zdr_workspace", False)) is not bool
             or type(intake.get("keep_history", False)) is not bool):
         raise refusal("dictation",
-                      "Native dictation accepts keep_history, source, voice_setups and an application paste table")
+                      "Native dictation accepts keep_history, source, voice_setups, live_zdr_workspace and an application paste table")
     dictation_source = None
     if "source" in intake:
         from .intake_source import validate_source
@@ -294,4 +296,5 @@ def read(path: Path | None = None) -> Settings:
                     dictionary_recipients=allowed, warm_seconds=warm_seconds, preload_on_start=preload_on_start,
                     service_limits=limits,
                     keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste,
-                    dictation_source=dictation_source, yt_dlp=yt_dlp_policy, voice_setups=tuple(voice))
+                    dictation_source=dictation_source, yt_dlp=yt_dlp_policy, voice_setups=tuple(voice),
+                    live_zdr_workspace=intake.get("live_zdr_workspace", False))

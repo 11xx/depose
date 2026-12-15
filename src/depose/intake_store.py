@@ -111,7 +111,7 @@ class History:
             os.mkdir(identifier, 0o700, dir_fd=fd)
         return take.stage_capture()
 
-    def checkpoint(self, take, stopped):
+    def checkpoint(self, take, stopped, ready=None):
         # Capture runs while its first directory entry and manifest reach disk.
         with _directory(take.path) as fd:
             with os.fdopen(_durability.open_regular(fd, "state.json"), "rb") as stream:
@@ -121,6 +121,10 @@ class History:
             os.fsync(fd)
         with _directory(take.path) as fd:
             with os.fdopen(_durability.open_regular(fd, "audio.opus"), "rb") as audio:
+                if ready is not None:
+                    os.fdatasync(audio.fileno())
+                    os.fsync(fd)
+                    ready.set_result(None)
                 size = 0
                 while not stopped.wait(1):
                     written = os.fstat(audio.fileno()).st_size

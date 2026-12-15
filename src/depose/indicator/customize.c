@@ -39,7 +39,7 @@ enum control {
     SLOT_FIRST, SLOT_LAST = SLOT_FIRST + 7,
     ACCENT_RIM, ACCENT_GLYPH,
     BLUR, OPACITY, MARGIN, SHEEN, REDUCED,
-    PICK_SV, PICK_HUE, PICK_ALPHA, OVERLAY, RESET, CANCEL, SAVE, CONTROL_COUNT
+    PICK_SV, PICK_HUE, PICK_ALPHA, OVERLAY, LIVE_TRANSCRIPT, RESET, CANCEL, SAVE, CONTROL_COUNT
 };
 
 enum layout_id {
@@ -247,7 +247,8 @@ double studio_now(void) {
 
 static void choose_phase(struct studio *s, enum phase phase, double now) {
     s->status.phase = phase;
-    snprintf(s->status.caption, sizeof(s->status.caption), "%s", phase_captions[phase - STARTING]);
+    const char *caption = phase == RECORDING && !s->theme.live_transcript ? "" : phase_captions[phase - STARTING];
+    memcpy(s->status.caption, caption, strlen(caption) + 1);
     motion_phase(&s->motion, phase, now);
 }
 
@@ -259,7 +260,7 @@ static void emit(struct studio *s, bool save) {
     } else {
         int phase = (int)(s->status.phase - STARTING);
         set_config(message, "phase", phase_ids[phase]);
-        set_config(message, "text", phase_captions[phase]);
+        set_config(message, "text", s->status.caption);
         json_object_object_add(message, "theme", theme_to_json(&s->theme));
     }
     puts(json_object_to_json_string_ext(message, JSON_C_TO_STRING_PLAIN));
@@ -287,9 +288,11 @@ static void activate(struct studio *s, enum control id) {
         s->accent_glyph = id == ACCENT_GLYPH;
     } else if (id == REDUCED) {
         json_object_object_add(s->config, "reduced_motion", json_object_new_boolean(!s->theme.reduced_motion));
+    } else if (id == LIVE_TRANSCRIPT) {
+        json_object_object_add(s->config, "live_transcript", json_object_new_boolean(!s->theme.live_transcript));
     } else if (id == RESET) {
         json_object_object_del(s->config, scheme_ids[s->light]);
-        const char *const keys[] = {"shadow_blur", "shadow_opacity", "bottom_margin", "reduced_motion"};
+        const char *const keys[] = {"shadow_blur", "shadow_opacity", "bottom_margin", "reduced_motion", "live_transcript"};
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             json_object_object_del(s->config, keys[i]);
         }
@@ -300,6 +303,9 @@ static void activate(struct studio *s, enum control id) {
         s->running = false;
     }
     refresh_theme(s);
+    if (id == LIVE_TRANSCRIPT || (id == RESET && s->status.phase == RECORDING)) {
+        choose_phase(s, RECORDING, studio_now());
+    }
 }
 
 static float positive_scale(float value) {
@@ -935,6 +941,8 @@ static gishur_status solve_studio_layout(struct studio *s, umber *graphics, floa
                                       gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(28.0f),
                                       gishur_edges_all(0.0f), 0.0f);
     push_button_node(&b, footer, OVERLAY, "Test on Overlay", gishur_size_fixed(136.0f), 28.0f, false);
+    (void)push_spacer(&b, footer, gishur_size_fixed(9.0f), gishur_size_fixed(1.0f));
+    push_button_node(&b, footer, LIVE_TRANSCRIPT, "Live transcript", gishur_size_fixed(140.0f), 28.0f, false);
     (void)push_spacer(&b, footer, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(1.0f));
     gishur_node_idx actions = push_box(&b, next_anon_id(&b), footer, GISHUR_AXIS_HORIZONTAL,
                                        gishur_size_fit(0.0f, 0.0f), gishur_size_fixed(28.0f),
@@ -1275,6 +1283,7 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int pixel_w, int pix
         rect(s, UMBER_FILL, fdiv.x, fdiv.y, fdiv.w, fdiv.h, 0.0f, c.border);
     }
     button(s, &layout, c, OVERLAY, "Test on Overlay", false, 0);
+    button(s, &layout, c, LIVE_TRANSCRIPT, "Live transcript", s->theme.live_transcript, 0);
     button(s, &layout, c, RESET, "Reset", false, 0);
     button(s, &layout, c, CANCEL, "Cancel", false, 0);
     button(s, &layout, c, SAVE, "Save", false, 0);

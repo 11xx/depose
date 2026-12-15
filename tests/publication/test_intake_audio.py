@@ -115,14 +115,18 @@ time.sleep(30)
 """, marker)
     path = tmp_path / "capture.ogg"
     capture = audio.Capture(path)
+    pcm = bytearray()
+    capture.on_pcm = pcm.extend
     capture.start()
     try:
         _wait(lambda: marker.exists() and path.stat().st_size > 512)
+        assert pcm.startswith(_tone_pcm())
         with pytest.raises(audio.CaptureError, match="still open"):
             audio.salvage(path)
     finally:
         capture.finish()
     _probe(path)
+    assert pcm == _tone_pcm() * 24
     assert len(_decode(path)) == 24 * 9600
 
 

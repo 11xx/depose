@@ -70,18 +70,28 @@ def _resolved(configured, name, source, *, dictionary):
     from .adapters.local import LOCAL
     from .dictation import resolve
     from .surface import named_route
+    from .live import MODELS
 
     if not _setup_name(name) or name not in setups.names(configured):
         raise IntakeError("The selected dictation setup is missing")
+    live = configured.setups.get(name, {}).get("routing.model") in {f"openrouter:{m}" for m in MODELS}
     cap = configured.service_limits.get("request_usd")
     request, policy, _ = resolve({"model": name}, cap, source=source, configured=configured,
-                                 resolve_dictionary=dictionary)
+                                 resolve_dictionary=dictionary, live=live)
     if request[RETENTION] == "none":
         raise IntakeError("Native capture requires a recoverable recording")
     engine, _, profile = named_route(request)
     backend = request["routing.backend"]
     if engine not in (None, *LOCAL, *CLOUD) or backend not in ("auto", "local", *CLOUD):
         raise IntakeError("The selected setup is not a native dictation route")
+    if live:
+        from .request import TABLE
+        languages = request["hints.languages"]
+        if (backend not in ("auto", "openrouter") or request["hints.prompt"] or request["hints.keywords"]
+                or request["hints.dictionary_terms"] or len(languages) > 1
+                or any(not re.fullmatch("[a-z]{2,3}", lang) for lang in languages)
+                or any(request[key] != field.default for key, field in TABLE.items() if key.startswith("features."))):
+            raise IntakeError("Live Scribe accepts only plain text and one optional language code")
     disabled = request["routing.offline"] or not request["routing.cloud"]
     local = engine in LOCAL or engine is None and (
         backend == "local" or disabled or backend == "auto" and policy.prefer == "local")
@@ -145,6 +155,18 @@ class Routes:
             raise IntakeError("Check the selected dictation setup") from exc
         return snapshot, configured.keep_dictation_history
 
+    def live_policy(self, snapshot):
+        from .live import LiveError, live_model
+
+        try:
+            configured = settings.read(self.config)
+            actual, request, policy, _ = _resolved(configured, snapshot.setup, "-", dictionary=True)
+        except (*_CONFIG_ERRORS, IntakeError) as exc:
+            raise LiveError("settings") from exc
+        if actual != snapshot or not live_model(actual) or not actual.zdr:
+            raise LiveError("settings")
+        return request, policy.max_cost_usd, configured.service_limits.get("daily_usd")
+
     def current(self):
         return self._resolve(self._override() or "dictation")
 
@@ -200,6 +222,9 @@ class Routes:
         prior = take.routing
         selected = setup if setup is not None else (prior.setup if prior else self._override() or "dictation")
         snapshot, _ = self._resolve(selected)
+        from .live import live_model
+        if live_model(snapshot):
+            raise IntakeError("A saved recording needs a file transcription setup. Use retry --setup NAME")
         if prior is not None and snapshot.network_eligible != prior.network_eligible:
             raise IntakeError("Retry requires the take's original local or network route class")
         known_network = take.exposed and take.issue != "metadata-unavailable" or take.issue in _CLOUD_CREDENTIAL_ISSUES

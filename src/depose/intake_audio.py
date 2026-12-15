@@ -347,6 +347,7 @@ class Capture:
         self.path = path
         self._device = device
         self._audio_client = audio_client
+        self.on_pcm = None
         self._on_level = on_level
         self._on_error = on_error
         self._stop = threading.Event()
@@ -556,6 +557,8 @@ class Capture:
                 pending, trailing = block[:end], block[end:]
                 if pending:
                     samples += len(pending) // 2
+                    if feed := self.on_pcm:
+                        feed(pending)
                     self._ready.set()
                     self._measure_level(pending)
                 quiet_since = None

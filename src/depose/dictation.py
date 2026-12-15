@@ -30,7 +30,7 @@ from .surface import route_selector
 _TOKEN = re.compile(rb"[A-Za-z0-9._~+/=-]{32,256}")
 
 
-def resolve(form, ceiling, *, source="-", configured=None, resolve_dictionary=True):
+def resolve(form, ceiling, *, source="-", configured=None, resolve_dictionary=True, live=False):
     configured = settings.read() if configured is None else configured
     model = form.get("model", "dictation")
     setup = model if model in setups.names(configured) else "dictation"
@@ -38,13 +38,21 @@ def resolve(form, ceiling, *, source="-", configured=None, resolve_dictionary=Tr
     setup_fields = setups.BUILT_IN.get(setup, {}) | configured.setups.get(setup, {})
     retention = form.get("retention", fields.get(RETENTION))
     pinned = model if model != setup else fields.get("routing.model")
-    if pinned:
+    if live:
+        from .live import MODELS
+
+        if (not configured.live_zdr_workspace or pinned not in {f"openrouter:{m}" for m in MODELS}
+                or setup_fields.get("routing.model") != pinned):
+            raise refusal("model", "Live dictation needs an explicit setup and a ZDR-enforced workspace")
+    elif pinned:
         backend, name, _ = route_selector(pinned)
         if backend in CLOUD:
             row = catalog.read_view().candidate(backend, name)
             if row is None or row.zdr is not True:
                 raise refusal("model", "Cloud dictation requires a ZDR-qualified route")
     caps = [limit for limit in (ceiling, setup_fields.get("cloud.max_cost_usd")) if limit is not None]
+    if live and configured.values.get("cloud.max_cost_usd") is not None:
+        caps.append(configured.values["cloud.max_cost_usd"])
     max_cost = min(caps) if caps else None
     backend = fields.get("routing.backend", "auto") if model == setup else "auto"
     overrides = {

@@ -167,6 +167,7 @@ class Indicator:
         self.process = None
         self.channel = None
         self.restart_after = 0.
+        self.live_caption = ""
         self.theme = theme_packet(resolve_theme({}, None))
         self.preview_until = None
         self.preview_theme = None
@@ -220,9 +221,18 @@ class Indicator:
     def update(self, state, *, level=None, text=None):
         self.finish_preview(hide=False)
         self.warm()
+        if state == "recording":
+            if text is not None and self.theme.get("live_transcript"):
+                self.live_caption = " ".join(text.split()[-8:])[-100:]
+            text = self.live_caption
+        else:
+            self.live_caption = ""
         self._status(state, level, text)
 
     def set_theme(self, packet):
+        if self.live_caption and not packet.get("live_transcript"):
+            self.live_caption = ""
+            self._status("recording", None, "")
         self.theme = packet
         if self.preview_until is None:
             self._send(packet)

@@ -75,8 +75,6 @@ static bool apply(struct update *update, struct json_object *packet) {
             double level = json_object_get_double(value);
             memmove(status->levels, status->levels + 1, (LEVELS - 1) * sizeof(status->levels[0]));
             status->levels[LEVELS - 1] = fmin(1, fmax(0, level));
-        } else {
-            memset(status->levels, 0, sizeof(status->levels));
         }
     }
     status->phase = phase;

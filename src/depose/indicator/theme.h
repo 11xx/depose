@@ -13,7 +13,7 @@ struct theme {
     float surface_alpha, caption_alpha, sheen_alpha;
     float shadow_blur, shadow_opacity;
     int bottom_margin;
-    bool reduced_motion, light;
+    bool reduced_motion, live_transcript, light;
 };
 
 struct theme theme_default_dark(void);

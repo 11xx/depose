@@ -11,7 +11,7 @@ from . import settings
 
 
 DEFAULTS = dict(appearance="system", preset="default", bottom_margin=104,
-                shadow_blur=14.0, shadow_opacity=0.40, reduced_motion=False)
+                shadow_blur=14.0, shadow_opacity=0.40, reduced_motion=False, live_transcript=False)
 SCHEMES = ("dark", "light")
 PHASES = ("starting", "recording", "processing", "delivered", "failed")
 COLORS = ("surface", "caption_surface", "text", "glyph", "rim_idle", "rim_processing",
@@ -105,6 +105,8 @@ def validate_config(values):
     preset = config["preset"]
     if not isinstance(preset, str) or preset not in PRESETS:
         raise ValueError("Unknown indicator preset")
+    if type(config["live_transcript"]) is not bool:
+        raise ValueError("live_transcript must be a boolean")
     if type(config["reduced_motion"]) is not bool:
         raise ValueError("reduced_motion must be a boolean")
     for name, low, high in (("bottom_margin", 0, 400), ("shadow_blur", 0, 18), ("shadow_opacity", 0, .85)):

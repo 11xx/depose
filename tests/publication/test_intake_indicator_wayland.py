@@ -567,21 +567,23 @@ def test_customizer_wayland_scale_pointer_preview_and_keyboard(customizer, binar
                             session.control("s")
                             session.control("f")
                             assert session.event() == "studio 1140 900 1 1"
-                            for command in "LPDT":
+                            for command in "LPDJT":
                                 session.control(command)
                                 session.control("f")
                                 assert session.event() == "studio 1140 900 1 1"
                             assert select.select([window.stdout], [], [], 3)[0]
                             preview = json.loads(window.stdout.readline())
                             assert preview["action"] == "preview" and preview["phase"] == "recording"
+                            assert preview["text"] == "A sample dictation caption"
                             theme = preview["theme"]
+                            assert theme["live_transcript"] is True
                             assert theme["scheme"] == "light"
                             assert theme["surface"] != resolve_theme({"preset": "frost"}, "light")["surface"]
                             session.control("S")
                             stdout, stderr = window.communicate(timeout=5)
                             save = json.loads(stdout)
                             assert save == {"action": "save", "config": {
-                                "preset": "frost", "light": {"surface": theme["surface"]}}}
+                                "preset": "frost", "live_transcript": True, "light": {"surface": theme["surface"]}}}
                         assert window.returncode == 0
                         assert not any(marker in stderr for marker in (
                             b"Validation Error", b"Validation Warning", b"runtime error:", b"Sanitizer")), stderr

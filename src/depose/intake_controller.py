@@ -89,6 +89,7 @@ class Controller:
         self.model_pending = None
         self.model_issue = None
         self.active = None
+        self.live = {}
         self.visible_take = None
         self.timing = timing
         self.notifier = notifier
@@ -143,6 +144,12 @@ class Controller:
             if self.active and self.active[0].id == identifier:
                 self._show("recording", level=level)
 
+    def _revision(self, identifier, text):
+        with self.lock:
+            if (self.active and self.active[0].id == identifier
+                    and getattr(self.indicator, "theme", {}).get("live_transcript")):
+                self._show("recording", text=text)
+
     def key(self, action, tick):
         with self.lock:
             previous, edge = self.last_key
@@ -187,6 +194,12 @@ class Controller:
             capture_kwargs = {"device": device} if device is not None else {}
             capture = self.capture(take.audio, on_level=lambda v: self._level(take.id, v),
                                    on_error=lambda: self._lost_capture(take.id), **capture_kwargs)
+            from .live import AudioBuffer, LiveSession, live_model
+
+            audio = None
+            if self.routes and not fast and hasattr(capture, "on_pcm"):
+                audio = AudioBuffer()
+                capture.on_pcm = audio.feed
             try:
                 capture.start()
             except Exception as exc:
@@ -200,6 +213,8 @@ class Controller:
             if self.routes:
                 try:
                     route, keep = self.routes.fast() if fast else self.routes.current()
+                    if live_model(route) and audio is None:
+                        raise IntakeError("Live dictation needs streaming capture")
                     take = take.stage_capture(keep=keep, routing=route)
                 except (IntakeError, OSError):
                     take = replace(take, keep=True, issue="settings")
@@ -208,7 +223,15 @@ class Controller:
                     except OSError:
                         pass
             stopped = threading.Event()
-            checkpoint = self.checkpoints.submit(self.history.checkpoint, take, stopped)
+            if live_model(take.routing):
+                session = LiveSession(take, audio, self.routes, lambda text: self._revision(take.id, text))
+                self.live[take.id] = session
+                checkpoint = self.checkpoints.submit(session.checkpoint, self.history, stopped)
+                session.start()
+            else:
+                if audio is not None:
+                    capture.on_pcm = None
+                checkpoint = self.checkpoints.submit(self.history.checkpoint, take, stopped)
             self.active = (take, capture, target, stopped, checkpoint)
             if warm := getattr(self.engine, "warm", None):
                 try:
@@ -234,11 +257,19 @@ class Controller:
             self._show("processing")
             clock = self.clocks[take.id]
 
+            live = self.live.get(take.id)
+
             def seal():
                 try:
                     path = capture.finish()
+                    if live:
+                        live.audio.seal()
                     clock["sealed"] = time.monotonic_ns()
                     return path, getattr(capture, "sealed_peak", None)
+                except Exception:
+                    if live:
+                        live.cancel()
+                    raise
                 finally:
                     for name in ("encoded", "synced"):
                         moment = getattr(capture, name + "_ns", None)
@@ -247,10 +278,20 @@ class Controller:
 
             sealing = self.finalizing.submit(seal)
             prepare = None
-            if take.routing and getattr(self.engine, "guards_upload", False):
+            if not live and take.routing and getattr(self.engine, "guards_upload", False):
                 prepare = getattr(capture, "wait_encoded", None)
-            self.processing.submit(self._work, take, target, sealing, checkpoint, prepare=prepare)
+            self.processing.submit(self._work, take, target, sealing, checkpoint, prepare=prepare, live=live)
             return {"id": take.id, "state": "finishing"}
+
+    def cancel(self):
+        with self.lock:
+            if not self.active:
+                return {"state": "idle"}
+            session = self.live.get(self.active[0].id)
+            if session is None:
+                raise IntakeError("Cancel applies to an active live recording")
+            session.cancel()
+            return self.stop()
 
     def submit(self, identifier, *, paste_only, accept_charge, setup=None, accept_network=False):
         with self.lock:
@@ -404,7 +445,7 @@ class Controller:
             except Exception:
                 pass
 
-    def _work(self, take, target, sealing, checkpoint=None, from_unlock=False, *, routing=None, prepare=None):
+    def _work(self, take, target, sealing, checkpoint=None, from_unlock=False, *, routing=None, prepare=None, live=None):
         issue = "recording-incomplete"
         detail = None
         edits = None
@@ -425,10 +466,18 @@ class Controller:
             return recording
 
         try:
-            # Local validation and quoting may overlap the audio sync. Both the
-            # upload acknowledgement and delivery require the completed checkpoint.
+            # File uploads and delivery require the full seal. Live audio has
+            # its own initial checkpoint before the paid connection.
             prepared = prepare() if prepare else None
-            audio, peak = prepared or custody()
+            try:
+                audio, peak = prepared or custody()
+            except Exception:
+                if live:
+                    live.cancel()
+                raise
+            finally:
+                if live:
+                    take = live.wait()
             text = take.text() if sealing is None else None
             if not text:
                 if audio is None:
@@ -459,11 +508,17 @@ class Controller:
                         options["routing"] = snapshot
                     if peak is not None:
                         options["sealed_peak"] = peak
-                    text = self.engine.transcribe(audio, exposed, **options)
+                    if live:
+                        text = live.result()
+                        if peak is not None and peak.peak <= 1:
+                            issue = "silence"
+                            raise IntakeError("Silent recording")
+                    else:
+                        text = self.engine.transcribe(audio, exposed, **options)
                 finally:
                     if prepared:
                         custody()
-                    timing = getattr(self.engine, "timing", None)
+                    timing = None if live else getattr(self.engine, "timing", None)
                     admission(timing, clock, started)
                     clock["stages"] = stages(timing)
                     if isinstance(timing, dict):
@@ -475,7 +530,7 @@ class Controller:
                 # The durable manifest already requests paste on publication of this text.
                 take.save_text(text)
                 clock["saved"] = time.monotonic_ns()
-                if self.sources:
+                if self.sources and not live:
                     try:
                         edits = getattr(self.engine, "last_edits", None)
                     except Exception:
@@ -483,6 +538,9 @@ class Controller:
             else:
                 take = take.update(state="pasting", issue="")
             issue = "text-ready-to-paste"
+            if live and live.cancelled.is_set():
+                issue = "cancelled"
+                raise IntakeError("Live recording cancelled")
             self.paste(text, target)
             clock["paste"] = time.monotonic_ns()
             issue = "paste-dispatched"
@@ -535,6 +593,8 @@ class Controller:
                                        "settings": "Check dictation settings · audio saved",
                                        "text-ready-to-paste": "Transcript saved · paste again",
                                        "empty": "No words returned · audio saved",
+                                       "cost-unverifiable": "Cannot verify cost · audio saved",
+                                       "cancelled": "Cancelled · audio saved",
                                        "silence": "Silent take · audio saved", "partial": "Incomplete · audio saved",
                                        "cost-ceiling-exceeded": "Spend limit · audio saved"}.get(issue, "Check saved take")
                         self._show("failed", text=message)
@@ -549,6 +609,7 @@ class Controller:
         with self.lock:
             if self.sources and issue != "paste-dispatched":
                 self.sources.invalidate()
+            self.live.pop(identifier, None)
             self.jobs.discard(identifier)
             self.clocks.pop(identifier, None)
             if not self.jobs and not self.active and (release := getattr(self.engine, "release", None)):
@@ -629,6 +690,8 @@ class Controller:
     def close(self):
         with self.lock:
             active, self.active = self.active, None
+            for session in self.live.values():
+                session.cancel()
         if active:
             take, capture, _, stopped, checkpoint = active
             stopped.set()
@@ -638,6 +701,8 @@ class Controller:
                 checkpoint.result()
             except (OSError, RuntimeError):
                 pass
+            if live := self.live.get(take.id):
+                take = live.wait()
             take.update(state="interrupted", issue="service-stopped")
         self.checkpoints.shutdown(wait=True)
         self.finalizing.shutdown(wait=True)
