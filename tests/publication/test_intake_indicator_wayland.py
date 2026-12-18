@@ -83,13 +83,13 @@ def binaries(tmp_path_factory, toolchain):
 @pytest.fixture(scope="module")
 def skipping_helper(tmp_path_factory, toolchain):
     work = tmp_path_factory.mktemp("skip-indicator")
-    generated = protocol_sources(work, "client")
     helper = work / "pill"
-    compile_c(helper, "-I", work, SOURCE / "main.c", SOURCE / "client.c", SOURCE / "draw.c", SOURCE / "theme.c",
-              HERE / "indicator_skip_present.c", *generated, flags=[
+    compile_c(helper, SOURCE / "main.c", SOURCE / "client.c", SOURCE / "draw.c", SOURCE / "theme.c",
+              HERE / "indicator_skip_present.c", flags=[
                   "-Wl,--wrap=umber_draw",
-                  *shlex.split(intake_pill.pkg_config("--cflags", "--libs", "wayland-client", "json-c")),
-                  *shlex.split(intake_pill.pkg_config("--static", "--cflags", "--libs", "umber")),
+                  "-Wl,--as-needed",
+                  *shlex.split(intake_pill.pkg_config("--cflags", "--libs", "json-c")),
+                  *shlex.split(intake_pill.pkg_config("--static", "--cflags", "--libs", "umber-shell-host", "umber")),
               ])
     return helper
 

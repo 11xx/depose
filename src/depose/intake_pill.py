@@ -71,8 +71,27 @@ def _strict_enabled(strict):
 
 
 def build(output, strict=None):
-    _build(output, ("main", "client", "draw", "theme"), layer_shell=True, presets=False,
-           use_gishur=False, strict=strict)
+    shared = ("json-c",)
+    static = ("umber-shell-host", "umber")
+    cflags = [
+        *shlex.split(pkg_config("--cflags", *shared)),
+        *shlex.split(pkg_config("--static", "--cflags", *static)),
+    ]
+    libs = [
+        *shlex.split(pkg_config("--libs", *shared)),
+        *shlex.split(pkg_config("--static", "--libs", *static)),
+    ]
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    strict_flags = _STRICT_C_FLAGS if _strict_enabled(strict) else ()
+    output = Path(output).absolute()
+    files = [_SOURCE / f"{name}.c" for name in ("main", "client", "draw", "theme")]
+    with TemporaryDirectory(prefix=".depose-indicator-", dir=output.parent) as temporary:
+        binary = Path(temporary) / output.name
+        subprocess.run(
+            [*cc, *_BASE_C_FLAGS, *strict_flags, *cflags, *files, "-o", binary, "-Wl,--as-needed", *libs, "-lm"],
+            check=True,
+        )
+        binary.replace(output)
 
 
 def build_customizer(output, strict=None):
