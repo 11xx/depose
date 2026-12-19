@@ -549,6 +549,38 @@ def _indicator_main(args):
     _customize(path, config, scheme)
 
 
+def _export_commands(subs):
+    export = subs.add_parser(
+        "export", help="Write a take's audio as a voice note and print its path",
+        description="Link a take's recording into the voice-note directory as .ogg, or convert it with FFmpeg.")
+    export.add_argument("id", metavar="TAKE_ID|last", help="A saved take ID, or last for the newest take with audio")
+    export.add_argument("--format", choices=("ogg", "wav", "mp3", "flac"), default="ogg",
+                        help="ogg links the recording itself (default); other formats are converted")
+    export.add_argument("--to", type=Path, metavar="DIR", help="Output directory (default: the voice-note directory)")
+
+
+def _export_main(args):
+    from .intake_store import TAKE_ID
+    from .intake_voice_notes import convert, export
+
+    history = History()
+    if args.id == "last":
+        identifier = next((name for name in history.ids() if (history.path / name / "audio.opus").is_file()), None)
+        if identifier is None:
+            raise ValueError("No saved take has audio")
+    elif TAKE_ID.fullmatch(args.id):
+        identifier = args.id
+    else:
+        raise ValueError("Give a take ID from `depose dictation list` or last")
+    audio = history.path / identifier / "audio.opus"
+    if args.format == "ogg":
+        note = export(audio, identifier, root=args.to if args.to is not None else history.voice_notes)
+    else:
+        note = convert(export(audio, identifier, root=history.voice_notes), args.format,
+                       args.to if args.to is not None else history.voice_notes)
+    print(note.absolute())
+
+
 def main(argv):
     from . import keys
     from .cli import CONFIG_HELP
@@ -600,6 +632,7 @@ def main(argv):
     model_actions.add_parser("unload", help="Release the model after previously queued work")
     _indicator_commands(subs)
     _mic_commands(subs)
+    _export_commands(subs)
     if not argv:
         parser.print_help()
         return 0
@@ -610,6 +643,9 @@ def main(argv):
             return 0
         if args.action == "mic":
             _mic_main(args)
+            return 0
+        if args.action == "export":
+            _export_main(args)
             return 0
         if args.action == "latency":
             from .intake_latency import report

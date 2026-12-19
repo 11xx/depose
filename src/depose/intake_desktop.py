@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .indicator_theme import resolve_theme, theme_packet
-from .intake_clipboard import paste_selection
+from .intake_clipboard import paste_file_selection, paste_selection
 from .intake_rules import Command, Emacs, for_target
 
 
@@ -114,6 +114,17 @@ def _run_command(command, text, target):
 
 
 def paste_text(text, target):
+    _deliver(text, target, lambda: paste_selection(text.encode("utf-8")))
+
+
+def paste_file(path, target):
+    """Deliver one file: Emacs and commands receive its absolute path as text, shortcut
+    applications receive a file selection that also carries the path as text."""
+    absolute = os.path.abspath(path)
+    _deliver(absolute, target, lambda: paste_file_selection(absolute))
+
+
+def _deliver(text, target, selection):
     if target is None or focused_target() != target:
         raise PasteError("paste-focus-changed", "Destination changed")
     try:
@@ -130,7 +141,7 @@ def paste_text(text, target):
             if isinstance(action, Command):
                 _run_command(action, text, target)
                 return
-            stack.enter_context(paste_selection(text.encode("utf-8")))
+            stack.enter_context(selection())
             _dispatch(target, action)
             lease = stack.pop_all()
             try:

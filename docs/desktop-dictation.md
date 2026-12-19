@@ -482,6 +482,29 @@ window if it still has focus. Otherwise the transcript remains ready for
 
 Paste is addressed to the original window after a fresh focus check. Running `paste` or `retry` explicitly chooses the currently focused window. The shortcut is sent as soon as the transcript is durable. Clipboard restoration runs after dispatch. For shortcut delivery, the compositor acknowledges the key dispatch. The application controls whether the focused field consumes it. Depose preserves up to 8 MiB of clipboard data, including the separate text, HTML and private formats a browser can offer together. Offers that exceed the limit are left untouched. A second dictation waits through the first paste’s 300 ms hold and restoration before borrowing the clipboard. Depose restores the original selection only while it still owns the temporary offer. Copying something else during that interval takes precedence, even when the new text is identical to the dictation. The indicator identifies a focus change, an unavailable clipboard or a refused shortcut. A saved take can be opened from its listed directory or pasted into the intended window without another upload.
 
+## Voice notes and audio export
+
+A voice note is a take's recording placed where other applications can pick it up. Voice notes live in `$XDG_STATE_HOME/depose/voice-notes` (default `~/.local/state/depose/voice-notes`), a directory with mode 0700. Each is named after the local time the take began and the last 12 hexadecimal characters of its take ID, as in `2026-12-18T22-38-20-0123456789ab.ogg`. The note is a hard link to the take's `audio.opus`, so it costs no extra space; where the filesystem refuses the link, it is a private copy instead. Exporting the same take again returns the same file. The name always ends in `.ogg`: the bytes are Ogg Opus, and some providers refuse a `.opus` extension while accepting the same bytes as `.ogg`.
+
+When a voice note is pasted, one clipboard selection offers the file in several representations:
+
+| Type | Body |
+| --- | --- |
+| `text/uri-list` | `file://` URI with percent-encoded path, ending in CRLF |
+| `x-special/gnome-copied-files` | `copy`, a newline, then the same URI |
+| `text/plain`, `text/plain;charset=utf-8` | the absolute path |
+
+An application that accepts files, such as a chat composer or a file manager, takes the URI and attaches the file. Terminals and plain text fields take the path. The shortcut for the focused application is the same one used for transcripts. Emacs and configured insertion commands receive the absolute path as text. The temporary selection and the restoration of the previous clipboard follow the same rules as a transcript paste.
+
+`depose dictation export` writes a voice note from the command line and prints its absolute path. It reads the take directories directly, so it works without the daemon.
+
+```sh
+depose dictation export last
+depose dictation export TAKE_ID --format wav --to ~/exports
+```
+
+`last` selects the newest take with a recording; a take without audio is refused. `--format` accepts `ogg` (the default, the voice note itself), `wav` (16 kHz mono 16-bit PCM), `mp3` (48 kHz mono, 64 kb/s) and `flac` (48 kHz mono). Formats other than `ogg` first export the voice note, then convert it with FFmpeg, reading local files only, into a file with the same name and the new extension. `--to DIR` selects the output directory, by default the voice-note directory. For `ogg`, `DIR` must be private to the user; a missing directory is created with mode 0700.
+
 ## Application-specific insertion
 
 Depose captures the Hyprland window address, PID, initial and current application classes, and XWayland flag at key-down. It rechecks the destination before delivery. Browsers such as Firefox and Zen receive an addressed Ctrl+V. Known terminals receive Ctrl+Shift+V. To see the class IDs available for configuration, run `hyprctl -j clients | jq '[.[] | {class, initialClass, xwayland}]'`.

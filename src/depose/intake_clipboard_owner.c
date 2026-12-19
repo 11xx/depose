@@ -1,6 +1,9 @@
 /*
  * Windowless owner for the Wayland clipboard only. The parent passes a control
- * socket and streams the transcript on stdin.
+ * socket and streams the transcript on stdin. An optional fourth argument,
+ * `file:URI_BYTES:GNOME_BYTES`, offers one file instead: stdin then holds the
+ * `text/uri-list` body, the `x-special/gnome-copied-files` body and the plain
+ * path, in that order, and the first two lengths split them.
  * '+' means the temporary selection was observed. A release byte or EOF
  * retires it. 'R' confirms release processing; the restored source then lives
  * until the compositor cancels it.
@@ -496,9 +499,29 @@ static bool read_transcript(int fd, off_t *size)
     return write(fd, hint, sizeof(hint) - 1) == sizeof(hint) - 1;
 }
 
+static bool file_lengths(const char *spec, off_t size, off_t *uri, off_t *gnome)
+{
+    static const char prefix[] = "file:";
+    if (strncmp(spec, prefix, sizeof(prefix) - 1))
+        return false;
+    char *end;
+    errno = 0;
+    long long first = strtoll(spec + sizeof(prefix) - 1, &end, 10);
+    if (errno || end == spec + sizeof(prefix) - 1 || *end != ':')
+        return false;
+    const char *rest = end + 1;
+    long long second = strtoll(rest, &end, 10);
+    if (errno || end == rest || *end || first <= 0 || second <= 0 || first > size ||
+        second > size - first || size - first - second <= 0)
+        return false;
+    *uri = first;
+    *gnome = second;
+    return true;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 4)
+    if (argc != 4 && argc != 5)
         return 1;
     signal(SIGPIPE, SIG_IGN);
 
@@ -512,11 +535,22 @@ int main(int argc, char **argv)
         {argv[3], 0, 0}, {"text/plain", 0, size},
         {"text/plain;charset=utf-8", 0, size}, {"x-kde-passwordManagerHint", size, 6},
     };
+    off_t uri = 0, gnome = 0;
+    if (argc == 5 && !file_lengths(argv[4], size, &uri, &gnome))
+        return 1;
+    struct payload file[] = {
+        {argv[3], 0, 0}, {"text/uri-list", 0, uri},
+        {"x-special/gnome-copied-files", uri, gnome},
+        {"text/plain", uri + gnome, size - uri - gnome},
+        {"text/plain;charset=utf-8", uri + gnome, size - uri - gnome},
+    };
     struct owner owner = {
         .collecting = true, .marker = argv[3],
         .original = {.items = original, .fd = -1},
         .temporary = {.items = temporary, .count = sizeof(temporary) / sizeof(*temporary), .fd = text},
     };
+    if (argc == 5)
+        owner.temporary = (struct source){.items = file, .count = sizeof(file) / sizeof(*file), .fd = text};
     for (size_t i = 0; i < MAX_SENDS; i++)
         owner.sends[i].out = -1;
 
