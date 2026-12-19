@@ -161,6 +161,74 @@ def _refuse_stranded_config(path: Path) -> None:
     raise refusal("config", f"{stranded}: found legacy settings.toml; move it to {path} (depose now reads config.toml)")
 
 
+_RETENTION_WINDOW = re.compile(r"([1-9][0-9]{0,3})d")
+_RETENTION_KINDS = ("audio", "transcript", "voice_notes")
+
+
+@dataclass(frozen=True)
+class Retention:
+    """How long native dictation keeps what it stores.
+
+    `audio` and `transcript` cover a delivered take, `voice_notes` the exported voice notes. Each holds
+    "forever", a window of whole days such as "30d" (1 to 3650 days, counted from delivery for a take
+    and from the file's modification time for a voice note), or, for `audio` and `transcript` only,
+    "after_paste", which removes that kind as soon as the take is delivered.
+    """
+    audio: str = "forever"
+    transcript: str = "forever"
+    voice_notes: str = "forever"
+
+    @classmethod
+    def of(cls, value):
+        """A policy, or the legacy keep flag: true keeps forever, false removes both kinds after paste."""
+        if isinstance(value, cls):
+            return value
+        if type(value) is bool:
+            return cls() if value else cls("after_paste", "after_paste")
+        raise TypeError("Dictation retention must be a policy or a boolean")
+
+    @staticmethod
+    def days(value):
+        """The window of an "Nd" value in days, or None for any other value."""
+        found = _RETENTION_WINDOW.fullmatch(value) if isinstance(value, str) else None
+        return int(found.group(1)) if found and int(found.group(1)) <= 3650 else None
+
+    @classmethod
+    def valid(cls, kind, value):
+        return value == "forever" or cls.days(value) is not None or (kind != "voice_notes" and value == "after_paste")
+
+    def for_take(self):
+        """The part of the policy a take carries: its audio and transcript values."""
+        return Retention(self.audio, self.transcript)
+
+    @property
+    def keeps_transcript(self):
+        return self.transcript != "after_paste"
+
+    def show(self):
+        return {kind: getattr(self, kind) for kind in _RETENTION_KINDS}
+
+
+def _dictation_retention(intake: dict, table) -> Retention:
+    """Resolve `[dictation.retention]` or the legacy `keep_history` flag; neither keeps everything."""
+    from .request import refusal
+
+    if table is None:
+        return Retention.of(intake.get("keep_history", True))
+    if "keep_history" in intake:
+        raise refusal("dictation.retention",
+                      "Choose either [dictation] keep_history or a [dictation.retention] table, not both")
+    if not isinstance(table, dict) or table.keys() - set(_RETENTION_KINDS):
+        raise refusal("dictation.retention", "Dictation retention accepts audio, transcript and voice_notes")
+    for kind, value in table.items():
+        if not Retention.valid(kind, value):
+            choices = '"forever" or a number of days from "1d" to "3650d"'
+            if kind != "voice_notes":
+                choices = '"forever", a number of days from "1d" to "3650d", or "after_paste"'
+            raise refusal(f"dictation.retention.{kind}", f"dictation.retention.{kind}: choose {choices}")
+    return Retention(**table)
+
+
 @dataclass(frozen=True)
 class Settings:
     """What the settings file holds: request fields at its top level, and named setups of request fields."""
@@ -170,7 +238,7 @@ class Settings:
     warm_seconds: dict = field(default_factory=dict)
     preload_on_start: dict = field(default_factory=dict)
     service_limits: dict = field(default_factory=dict)
-    keep_dictation_history: bool = False
+    dictation_retention: Retention = field(default_factory=Retention)
     dictation_paste: dict = field(default_factory=dict)
     dictation_source: str | None = None
     yt_dlp: object = None
@@ -212,6 +280,7 @@ def read(path: Path | None = None) -> Settings:
                               "`depose key set BACKEND`, or `depose key use BACKEND STORE` "
                               "for a key a store already holds")
     intake = document.pop("dictation", {})
+    retention = intake.pop("retention", None) if isinstance(intake, dict) else None
     fields = {"keep_history", "paste", "source", "voice_setups", "live_zdr_workspace", "live_zdr_endpoint"}
     if (not isinstance(intake, dict) or intake.keys() - fields
             or type(intake.get("live_zdr_workspace", False)) is not bool
@@ -223,6 +292,7 @@ def read(path: Path | None = None) -> Settings:
         from .catalog.published import LIVE
         if intake["live_zdr_endpoint"] not in tuple(f"openrouter:{model}" for model in LIVE):
             raise refusal("dictation.live_zdr_endpoint", "Choose an exact live OpenRouter route ID")
+    dictation_retention = _dictation_retention(intake, retention)
     dictation_source = None
     if "source" in intake:
         from .intake_source import validate_source
@@ -302,7 +372,7 @@ def read(path: Path | None = None) -> Settings:
     return Settings(values, setups,
                     dictionary_recipients=allowed, warm_seconds=warm_seconds, preload_on_start=preload_on_start,
                     service_limits=limits,
-                    keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste,
+                    dictation_retention=dictation_retention, dictation_paste=paste,
                     dictation_source=dictation_source, yt_dlp=yt_dlp_policy, voice_setups=tuple(voice),
                     live_zdr_workspace=intake.get("live_zdr_workspace", False),
                     live_zdr_endpoint=intake.get("live_zdr_endpoint"))

@@ -227,9 +227,9 @@ class Controller:
                     route, keep = self.routes.fast() if fast else self.routes.current()
                     if live_model(route) and audio is None:
                         raise IntakeError("Live dictation needs streaming capture")
-                    take = take.stage_capture(keep=keep, routing=route)
+                    take = take.stage_capture(retention=keep, routing=route)
                 except (IntakeError, OSError):
-                    take = replace(take, keep=True, issue="settings")
+                    take = replace(take, retention=True, issue="settings")
                     try:
                         take = take.stage_capture()
                     except OSError:
@@ -675,7 +675,37 @@ class Controller:
                 if not self.jobs and not self.active and (release := getattr(self.engine, "release", None)):
                     release()
 
+    def delete(self, identifier):
+        """Forget one saved take that is neither recording nor waiting for transcription."""
+        with self.lock:
+            if (self.active and self.active[0].id == identifier) or identifier in self.jobs:
+                raise IntakeError("Wait for this dictation to finish before deleting it")
+            try:
+                take = self.history.delete(identifier)
+            except FileNotFoundError:
+                raise IntakeError("No saved take has this ID") from None
+            except ValueError as exc:
+                raise IntakeError(str(exc)) from None
+            if self.retired_transcript is not None and self.retired_transcript.id == take.id:
+                self.retired_transcript = None
+            return {"id": take.id, "state": "deleted"}
+
+    def retention_status(self):
+        """The active retention policy and the space the takes and voice notes use."""
+        from .settings import Retention
+
+        try:
+            status = Retention.of(self.keep()).show()
+        except Exception:
+            status = {"issue": "settings"}
+        try:
+            status.update(self.history.usage())
+        except OSError:
+            status["usage_issue"] = "storage-unavailable"
+        return status
+
     def status(self):
+        retention = self.retention_status()
         with self.lock:
             status = {"state": "recording" if self.active else "processing" if self.jobs else "idle",
                       "recording": self.active[0].id if self.active else None, "pending": sorted(self.jobs),
@@ -692,6 +722,7 @@ class Controller:
                     status["source"] = {"configured": None, "issue": "settings"}
                 else:
                     status["source"] = configured
+            status["retention"] = retention
             return status
 
     def close(self):

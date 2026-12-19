@@ -30,7 +30,7 @@ def test_settings_accepts_valid_dictation_source_and_rejects_bad_values(tmp_path
     config.write_text('[dictation]\nkeep_history = true\nsource = "front_mic_mono"\n')
     loaded = settings.read(config)
     assert loaded.dictation_source == "front_mic_mono"
-    assert loaded.keep_dictation_history is True
+    assert loaded.dictation_retention == settings.Retention()
 
     for bad in ('""', '" leading"', '"trailing "', '"-flag"', '"bad\\nname"', "123"):
         config.write_text(f"[dictation]\nsource = {bad}\n")

@@ -255,8 +255,9 @@ take stay as they were.
   selections.
 * **Choose dictation**. The source button offers recent takes and a group
   of up to three consecutive deliveries to the same window within two minutes.
-  Search retained takes by words, local time or take ID. With history off,
-  only the latest retired text is available in memory.
+  Search retained takes by words, local time or take ID. With
+  `transcript = "after_paste"`, only the latest retired text is available in
+  memory.
 
 The default scope is **Dictation only**. Select **Dictation and voice notes**
 to include the `notes` setup used by Tray. Saving a local rule grants no
@@ -383,18 +384,50 @@ Run the dictation daemon with `depose dictation daemon --config PATH` or set
 Socket clients use the running daemon's configuration for capture,
 transcription, and paste.
 
-To keep delivered audio and text, set this in `$XDG_CONFIG_HOME/depose/config.toml`:
+Delivered takes keep their audio and transcript until a retention policy or
+a delete removes them. Cleanup is opt-in, through this table in
+`$XDG_CONFIG_HOME/depose/config.toml`:
 
 ```toml
-[dictation]
-keep_history = true
+[dictation.retention]
+audio = "forever"        # "forever", "30d" (any 1d to 3650d) or "after_paste"
+transcript = "forever"   # same values as audio
+voice_notes = "forever"  # "forever" or a day window; voice notes have no paste
 ```
 
-The setting applies to new takes. With history off, successful dispatch retires that take. Failed transcription or paste leaves it available for recovery. A write-free dictation setup is incompatible with recording into the recovery store.
+Every value defaults to `"forever"`. `after_paste` removes that kind as soon
+as the take is delivered. A day window removes it once the delivery is older
+than that many days. With both audio and transcript removed, the take
+directory goes too. A shorter audio window with `transcript = "forever"`
+keeps the text of every delivery. `voice_notes` covers the `.ogg` files in
+`$XDG_STATE_HOME/depose/voice-notes`, aged by modification time.
+
+A take carries the audio and transcript values in force when it was
+recorded, and `after_paste` follows those values. Day windows follow the
+current configuration, so a window added later also covers earlier
+deliveries. The daemon applies day windows when it starts and once a day
+while it runs. No rule touches a take that is recording, queued, processing,
+failed, interrupted, ready or awaiting paste confirmation; age counts only
+from a successful delivery, so a take with no recorded delivery time is
+outside every day window.
+
+`keep_history` remains accepted in `[dictation]`: `true` keeps everything and
+`false` sets `audio` and `transcript` to `"after_paste"`, retiring each take
+on successful dispatch. Set either `keep_history` or the retention table; a
+config with both is refused. A write-free dictation setup is incompatible
+with recording into the recovery store.
+
+`depose dictation status` reports the active policy and the bytes held by the
+take and voice-note directories. To forget one recording without changing
+the policy, run `depose dictation delete TAKE_ID` or choose **Delete
+recording** on a take in the history window and press it again within three
+seconds. A take that is still recording, queued or processing cannot be
+deleted.
 
 ```sh
 depose dictation status
 depose dictation list
+depose dictation delete TAKE_ID
 depose dictation retry TAKE_ID
 depose dictation retry TAKE_ID --accept-possible-charge
 depose dictation paste
@@ -451,7 +484,7 @@ command = ["/absolute/path/to/insert-text"]
 
 Emacs server discovery is automatic. To pin a socket, set `server` to its name or its absolute path in a private directory. Shortcuts accept a keysym and optional CTRL, SHIFT, ALT and SUPER modifiers. Custom commands receive the transcript on standard input, plus `DEPOSE_WINDOW_ADDRESS`, `DEPOSE_WINDOW_PID`, `DEPOSE_WINDOW_CLASS`, `DEPOSE_WINDOW_INITIAL_CLASS` and `DEPOSE_WINDOW_BACKEND` (wayland or xwayland when reported). Depose executes the argument array directly. The command should address that window and exit successfully only after accepting the text. A nonzero exit or timeout leaves delivery unconfirmed, so Depose waits for an explicit reinsert.
 
-`depose dictation paste` selects the most recent original take with nonempty text. Place focus where you want it and invoke the command from a desktop binding. With history enabled, saved text survives a restart. With history disabled, the latest successfully delivered text stays in daemon memory until a newer text replaces it or the daemon exits. Undelivered takes remain recoverable on disk. `paste TAKE_ID` selects a particular saved take. Both forms use existing words and incur zero inference spend. Each invocation is an explicit insertion, including when the application may already have accepted an earlier attempt.
+`depose dictation paste` selects the most recent original take with nonempty text. Place focus where you want it and invoke the command from a desktop binding. A kept transcript survives a restart. With `transcript = "after_paste"`, the latest successfully delivered text stays in daemon memory until a newer text replaces it or the daemon exits. Undelivered takes remain recoverable on disk. `paste TAKE_ID` selects a particular saved take. Both forms use existing words and incur zero inference spend. Each invocation is an explicit insertion, including when the application may already have accepted an earlier attempt.
 
 ## Timing and idle memory
 

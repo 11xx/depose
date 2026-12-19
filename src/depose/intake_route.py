@@ -184,7 +184,7 @@ class Routes:
             snapshot, *_ = _resolved(configured, setup, "-", dictionary=False)
         except _CONFIG_ERRORS as exc:
             raise IntakeError("Check the selected dictation setup") from exc
-        return snapshot, configured.keep_dictation_history
+        return snapshot, configured.dictation_retention
 
     def live_policy(self, snapshot):
         from .live import LiveError, live_model

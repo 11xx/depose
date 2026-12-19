@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from . import _durability
 from .private_state import check_private, private_directory
+from .settings import Retention
 
 
 _BURST = 120
@@ -70,7 +71,7 @@ class Sources:
 
     def _keep(self):
         try:
-            return self.controller.keep()
+            return Retention.of(self.controller.keep()).keeps_transcript
         except Exception:
             return False
 

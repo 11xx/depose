@@ -19,6 +19,7 @@ from .private_state import check_private, private_directory
 from .teaching_editor import button, label
 
 _PAGE = 8
+_DELETE_WINDOW = 3
 _TOOLS = {"mic": ("mic", "pick"), "indicator": ("indicator", "customize")}
 
 
@@ -79,6 +80,7 @@ class RecoveryEditor:
         self.loading = self.choice = None
         self.text = self.message = self.duration = ""
         self.panel = "recent"
+        self.deleting = None
         self.refresh()
 
     def refresh(self):
@@ -184,8 +186,27 @@ class RecoveryEditor:
             if self.route:
                 self.body.append([label("review", "Review the result here before pasting.", "quiet")])
         if isinstance(row, Take):
-            self.footer.insert(1, button("listen", "Stop audio" if self.player else "Play audio"))
+            if row.audio.exists():
+                self.footer.insert(1, button("listen", "Stop audio" if self.player else "Play audio"))
+            self.footer.insert(1, button("delete", "Press again to delete" if self._delete_armed()
+                                         else "Delete recording", "quiet"))
         return "Saved recording"
+
+    def _delete_armed(self):
+        armed = self.deleting
+        return (armed is not None and self.selected is not None and armed[0] == self.selected.id
+                and time.monotonic() < armed[1])
+
+    def _delete(self):
+        """Delete on a second press within the window; the first press only arms it."""
+        if not self._delete_armed():
+            self.deleting = (self.selected.id, time.monotonic() + _DELETE_WINDOW)
+            return
+        self.deleting = None
+        self.controller.delete(self.selected.id)
+        self.panel = "recent"
+        self.selected, self.text = None, ""
+        self.refresh()
 
     def _open_models(self):
         self.return_to = self.panel
@@ -333,6 +354,8 @@ class RecoveryEditor:
             return
         self.epoch += 1
         self.message = ""
+        if key != "delete":
+            self.deleting = None
         playing = self.player is not None
         self.stop_audio()
         try:
@@ -371,6 +394,8 @@ class RecoveryEditor:
                 self.loading = None
             elif key == "listen" and not playing:
                 self._play()
+            elif key == "delete":
+                self._delete()
             elif key == "retry":
                 self.controller.retry_for_review(self.selected, self.route)
                 self.waiting = True

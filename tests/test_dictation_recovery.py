@@ -162,7 +162,7 @@ def test_failed_retry_can_be_reopened_without_another_upload(desk):
 
 
 def test_retired_transcript_remains_text_only(desk):
-    take = desk.save(state="ready", text="Private", issue="").update(keep=False)
+    take = desk.save(state="ready", text="Private", issue="").update(retention=False)
     desk.service._record_delivery(take, "Private")
     ui = RecoveryEditor(desk.service, 1)
     assert "Private" not in str(ui.view())

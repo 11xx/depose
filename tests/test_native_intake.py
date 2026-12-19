@@ -163,7 +163,7 @@ def test_unarchived_take_retires_only_after_delivery_and_configuration_is_boolea
     service.close()
     path = tmp_path / "config.toml"
     path.write_text("[dictation]\nkeep_history=true\n")
-    assert settings.read(path).keep_dictation_history
+    assert settings.read(path).dictation_retention == settings.Retention()
     path.write_text('[dictation]\nkeep_history="yes"\n')
     with pytest.raises(Exception, match="keep_history"):
         settings.read(path)

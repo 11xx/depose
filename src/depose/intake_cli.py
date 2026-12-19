@@ -71,6 +71,8 @@ def _handle(conn, controller):
                                        setup=command.get("setup"), accept_network=command.get("accept_network", False))
         elif action == "paste" and set(command) == {"action", "id"}:
             result = controller.submit(command["id"], paste_only=True, accept_charge=False)
+        elif action == "delete" and set(command) == {"action", "id"}:
+            result = controller.delete(command["id"])
         else:
             raise ValueError
     except IntakeError as exc:
@@ -221,6 +223,38 @@ def serve(listener, controller, shutdown):
                         themes.reload()
 
 
+SWEEP_INTERVAL = 24 * 60 * 60
+
+
+def sweep_retention(history, policy, stopped, interval=SWEEP_INTERVAL):
+    """Apply the retention day windows at once and then every `interval` seconds until `stopped` is set."""
+    from datetime import datetime, timezone
+
+    while True:
+        try:
+            history.sweep(policy(), datetime.now(timezone.utc))
+        except Exception as exc:
+            # A failed sweep removes nothing more; the next one retries.
+            print(f"Dictation retention sweep: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        if stopped.wait(interval):
+            return
+
+
+@contextmanager
+def _retention_sweeps(history, policy):
+    import threading
+
+    stopped = threading.Event()
+    worker = threading.Thread(target=sweep_retention, args=(history, policy, stopped),
+                              name="dictation-retention", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        worker.join(5)
+
+
 def _run_service():
     from functools import partial
     from . import settings
@@ -249,6 +283,10 @@ def _run_service():
         routes = Routes(config=override)
         history = History()
         history.recover()
+
+        def retention():
+            return settings.read(override).dictation_retention
+
         indicator = Indicator()
         audio_client = AudioClient()
         engine = RecordingEngine(keys.dictation_worker_credentials(), config=override)
@@ -262,7 +300,7 @@ def _run_service():
             return source_available(name) if result is None else result
 
         controller = Controller(history, partial(Capture, audio_client=audio_client), salvage, engine, indicator,
-                                focused_target, paste, lambda: settings.read(override).keep_dictation_history,
+                                focused_target, paste, retention,
                                 timing, routes=routes)
         if hasattr(controller, "enable_teaching"):
             controller.enable_teaching()
@@ -275,7 +313,8 @@ def _run_service():
         read, write = pair
         previous = {sig: signal.signal(sig, lambda *_: write.send(b"x")) for sig in (signal.SIGTERM, signal.SIGINT)}
         try:
-            serve(listener, controller, read)
+            with _retention_sweeps(history, retention):
+                serve(listener, controller, read)
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
@@ -550,6 +589,7 @@ def main(argv):
     route_actions.add_parser("set", help="Persist a named setup or exact file model ID for new recordings").add_argument("setup")
     route_actions.add_parser("reset", help="Use the configured dictation setup")
     subs.add_parser("paste", help="Reinsert the latest transcript or a saved take by ID").add_argument("id", nargs="?")
+    subs.add_parser("delete", help="Remove one saved take and its files").add_argument("id")
     model = subs.add_parser("model", help="Inspect or control the desktop local model")
     model_actions = model.add_subparsers(dest="model_action", required=True)
     model_actions.add_parser("status", help="Show local model residency")
@@ -605,6 +645,8 @@ def main(argv):
             if args.setup is not None:
                 command["setup"] = args.setup
         elif args.action == "paste" and args.id is not None:
+            command["id"] = args.id
+        elif args.action == "delete":
             command["id"] = args.id
         print(json.dumps(exchange(command)))
         return 0
