@@ -1055,3 +1055,21 @@ def test_timeout_names_the_pending_commit(monkeypatch, size, issue):
     peer.recv = read
     with pytest.raises(live.LiveError, match=issue):
         live.adapter.transcribe(peer, audio, lambda: None, lambda text: None)
+
+
+def test_switching_a_live_take_to_audio_ends_the_stream_and_keeps_recording(recorder, tmp_path):
+    r = recorder
+    files = []
+    r.controller.export_audio = lambda take: tmp_path / "note.ogg"
+    r.controller.paste_file = lambda path, target: files.append((path.name, target))
+    identifier = r.controller.start()["id"]
+    assert r.revised.wait(3)
+    session = r.controller.live[identifier]
+    capture = r.controller.active[1]
+    assert r.controller.key("audio", 10)["audio"] is True
+    assert session.cancelled.is_set() and capture.on_pcm is None
+    assert r.controller.status()["recording"] == identifier
+    r.controller.stop()
+    take = finish(r, identifier)
+    assert files == [("note.ogg", "target")] and r.pasted == []
+    assert take.output == "audio" and take.state == "dispatched" and take.audio.exists() and not take.text()

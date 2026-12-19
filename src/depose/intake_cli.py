@@ -52,7 +52,8 @@ def _handle(conn, controller):
             raise ValueError
         elif action in ("start", "stop", "cancel", "status") and len(command) == 1:
             result = getattr(controller, action)()
-        elif action in ("start", "start-fast", "stop", "cancel") and set(command) == {"action", "edge_tick"}:
+        elif (action in ("start", "start-fast", "start-audio", "audio", "stop", "cancel")
+              and set(command) == {"action", "edge_tick"}):
             tick = command["edge_tick"]
             if type(tick) is not int or tick < 0:
                 raise ValueError
@@ -274,6 +275,14 @@ def _run_service():
         with settings.use_config(override):
             paste_text(text, target)
 
+    def transcript_allowed(target):
+        """A local transcript follows pasted audio except in terminals and Emacs."""
+        from .intake_rules import _TERMINALS, Emacs, for_target
+
+        names = {app.rsplit(".", 1)[-1].casefold() for app in (target.current_app, target.app)}
+        action = for_target(settings.read(override).dictation_paste, target)
+        return not isinstance(action, Emacs) and not names & _TERMINALS
+
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
         raise IntakeError("Start the depose-intake.socket user unit")
     with socket.socket(fileno=3) as listener, _shutdown_pair() as pair:
@@ -307,6 +316,16 @@ def _run_service():
         controller.audio_client = audio_client
         controller.source = lambda: settings.read(override).dictation_source
         controller.trigger = lambda: settings.read(override).dictation_trigger
+        controller.audio_transcript = lambda: settings.read(override).dictation_audio_transcript
+        controller.transcript_allowed = transcript_allowed
+
+        def paste_audio(path, target):
+            from .intake_desktop import paste_file
+
+            with settings.use_config(override):
+                paste_file(path, target)
+
+        controller.paste_file = paste_audio
         controller.source_available = check_source
         controller.notifier = notifier
         if hasattr(controller, "retry_after_unlock"):
@@ -590,7 +609,7 @@ def main(argv):
         prog="depose dictation",
         description="Capture, transcribe and recover desktop dictation",
         epilog=(
-            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|stop|cancel|paste|recover|dictionary|collect` "
+            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|start-audio|audio|stop|cancel|paste|recover|dictionary|collect` "
             "(installed beside `depose` by `make install-dictation`). "
             + CONFIG_HELP
         ),
@@ -599,12 +618,15 @@ def main(argv):
     for name, help_text in (("start", "Key press: begin a take, or stop a latched one"),
                             ("stop", "Key release: seal and transcribe the current take unless it latched"),
                             ("cancel", "Stop the current take and keep the audio without transcribing or pasting"),
+                            ("audio", "Deliver the current take as an audio file instead of a transcript"),
                             ("status", "Show recorder and queue state"), ("list", "List private takes and their paths"),
                             ("daemon", "Serve the systemd-activated control socket"), ("units", "Print the user unit directory")):
         sub = subs.add_parser(name, help=help_text, epilog=CONFIG_HELP if name == "daemon" else None)
         if name == "start":
             sub.add_argument("--fast", action="store_true",
                              help="Use offline Parakeet for this take only. Run depose model install fast once.")
+            sub.add_argument("--audio", action="store_true",
+                             help="Deliver this take as an audio file instead of a transcript")
     latency = subs.add_parser("latency", help="Summarize recent key-to-paste timings from the user journal")
     latency.add_argument("--limit", type=int, default=50, help="Number of recent journal events (default 50)")
     latency.add_argument("--json", action="store_true")
@@ -674,8 +696,12 @@ def main(argv):
             command = {"action": f"model-{args.model_action}"}
             if args.model_action == "preload" and args.fast:
                 command = {"action": "model-preload-fast"}
-        if args.action in ("start", "stop", "cancel", "status", "recover", *TEACHING_ACTIONS):
-            return edge("start-fast" if args.action == "start" and args.fast else args.action)
+        if args.action in ("start", "stop", "cancel", "audio", "status", "recover", *TEACHING_ACTIONS):
+            if args.action == "start" and args.fast and args.audio:
+                raise IntakeError("Choose --fast or --audio")
+            if args.action == "start" and (args.fast or args.audio):
+                return edge("start-fast" if args.fast else "start-audio")
+            return edge(args.action)
         if args.action == "retry":
             command["id"] = args.id
             command["accept_charge"] = args.accept_possible_charge

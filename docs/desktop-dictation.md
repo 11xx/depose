@@ -58,6 +58,8 @@ Bind push-to-talk keys to the native `depose-dictation-edge` helper installed be
 depose-dictation-edge start   # key press
 depose-dictation-edge stop    # key release
 depose-dictation-edge cancel  # stop the take and keep its audio, without transcribing or pasting
+depose-dictation-edge start-audio  # key press that records an audio note
+depose-dictation-edge audio        # switch the take being recorded to an audio note
 depose-dictation-edge paste   # reinsert the latest transcript in the focused field
 depose-dictation-edge recover     # open recording history, retry and paste
 depose-dictation-edge dictionary  # open the dictation dictionary
@@ -83,7 +85,20 @@ A latched take stops by itself after `latched_silence_stop_seconds` of continuou
 
 `cancel` applies to file and live routes alike: capture stops, the audio stays in history, and nothing is transcribed or pasted.
 
-`depose dictation start`, `depose dictation stop`, `depose dictation cancel` and `depose dictation paste` speak the same socket protocol as portable CLI fallbacks when native helpers are not installed. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends file-based takes directly to the transcription engine; the HTTP service is for separate REST clients.
+### Deliver the recording as audio
+
+An audio note delivers the recording itself instead of a transcript, for destinations that listen to audio. `start-audio` is a key press that begins an audio note; while a take is latched it stops that take as an audio note. `audio` switches the take being recorded. An `audio` edge pressed during a take but delivered after its release still applies, as long as transcription of that take has not begun. The switch is one-way.
+
+An audio note is never uploaded for transcription. On a live route the stream ends at the switch, so billing stops there, while capture continues locally. When recording stops, the take is exported as an `.ogg` voice note and pasted as a file (see [Voice notes and audio export](#voice-notes-and-audio-export)). The indicator shows "Audio note" while recording and "Audio attached" after delivery.
+
+```toml
+[dictation]
+audio_transcript = "local"   # "local" | "off"
+```
+
+With `audio_transcript = "local"` and a local fast model installed (`depose model install fast`), the take is also transcribed on this machine and the text is pasted after the file. This never uses a network route, so it has no charge. The transcript is skipped in terminals and Emacs, where the pasted path and text would run together. Without a local model, the audio is delivered alone and the caption says so.
+
+`depose dictation start`, `depose dictation stop`, `depose dictation cancel`, `depose dictation audio` and `depose dictation paste` speak the same socket protocol; `depose dictation start --audio` begins an audio note as portable CLI fallbacks when native helpers are not installed. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends file-based takes directly to the transcription engine; the HTTP service is for separate REST clients.
 
 ## Live transcription
 

@@ -257,6 +257,7 @@ class Settings:
     live_zdr_workspace: bool = False
     live_zdr_endpoint: str | None = None
     dictation_trigger: DictationTrigger = field(default_factory=DictationTrigger)
+    dictation_audio_transcript: str = "local"
 
 
 def read(path: Path | None = None) -> Settings:
@@ -294,15 +295,17 @@ def read(path: Path | None = None) -> Settings:
     intake = document.pop("dictation", {})
     retention = intake.pop("retention", None) if isinstance(intake, dict) else None
     fields = {"keep_history", "paste", "source", "voice_setups", "live_zdr_workspace", "live_zdr_endpoint",
-              "trigger", "tap_ms", "latched_silence_stop_seconds"}
+              "trigger", "tap_ms", "latched_silence_stop_seconds", "audio_transcript"}
     if (not isinstance(intake, dict) or intake.keys() - fields
             or type(intake.get("live_zdr_workspace", False)) is not bool
             or type(intake.get("keep_history", False)) is not bool):
         raise refusal("dictation",
                       "Native dictation accepts keep_history, source, voice_setups, live_zdr_workspace, "
-                      "live_zdr_endpoint, trigger, tap_ms, latched_silence_stop_seconds "
+                      "live_zdr_endpoint, trigger, tap_ms, latched_silence_stop_seconds, audio_transcript "
                       "and an application paste table")
     trigger = _dictation_trigger(intake)
+    if intake.get("audio_transcript", "local") not in ("local", "off"):
+        raise refusal("dictation.audio_transcript", "Choose audio_transcript = \"local\" or \"off\"")
     if "live_zdr_endpoint" in intake:
         from .catalog.published import LIVE
         if intake["live_zdr_endpoint"] not in tuple(f"openrouter:{model}" for model in LIVE):
@@ -390,7 +393,8 @@ def read(path: Path | None = None) -> Settings:
                     dictation_retention=dictation_retention, dictation_paste=paste,
                     dictation_source=dictation_source, yt_dlp=yt_dlp_policy, voice_setups=tuple(voice),
                     live_zdr_workspace=intake.get("live_zdr_workspace", False),
-                    live_zdr_endpoint=intake.get("live_zdr_endpoint"), dictation_trigger=trigger)
+                    live_zdr_endpoint=intake.get("live_zdr_endpoint"), dictation_trigger=trigger,
+                    dictation_audio_transcript=intake.get("audio_transcript", "local"))
 
 
 def _dictation_trigger(intake):

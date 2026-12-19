@@ -86,6 +86,13 @@ class Controller:
         self.ignore_release = False
         self.last_voice = 0.0
         self.halted = {}
+        self.audio_takes = set()
+        self.uploading = set()
+        self.recent = None
+        self.audio_transcript = None
+        self.transcript_allowed = None
+        self.export_audio = None
+        self.paste_file = None
         self.processing = ThreadPoolExecutor(1, thread_name_prefix="dictation-delivery")
         self.finalizing = ThreadPoolExecutor(1, thread_name_prefix="dictation-seal")
         self.checkpoints = ThreadPoolExecutor(1, thread_name_prefix="dictation-checkpoint")
@@ -177,8 +184,14 @@ class Controller:
                 self._show("recording", text=text)
 
     def key(self, action, tick):
-        """Interpret one physical edge: `start` is a key press, `stop` its release, `cancel` a discard."""
+        """Interpret one physical edge.
+
+        `start` is a key press and `stop` its release; `start-audio` is a press that delivers the take as
+        audio; `audio` switches the take held at that moment to audio; `cancel` discards delivery.
+        """
         with self.lock:
+            if action == "audio":
+                return self._audio_edge(tick)
             previous, edge = self.last_key
             if tick < previous or (tick == previous and edge == "stop" and action != "stop"):
                 return self.status()
@@ -187,7 +200,7 @@ class Controller:
                 return self.cancel()
             if action == "stop":
                 return self._release(tick)
-            return self._press(tick, fast=action == "start-fast")
+            return self._press(tick, fast=action == "start-fast", audio=action == "start-audio")
 
     def _policy(self):
         from .settings import DictationTrigger
@@ -200,21 +213,50 @@ class Controller:
             self._show("failed", text="Check dictation settings")
             raise IntakeError("Check dictation settings before recording") from exc
 
-    def _press(self, tick, *, fast):
+    def _press(self, tick, *, fast, audio=False):
         if self.active:
             if self.latched:
                 self.ignore_release = True
+                if audio:
+                    self._mark_audio()
                 return self.stop()
+            if audio:
+                return self._mark_audio()
             return self.start(fast=fast)
         policy = self._policy()
         self.ignore_release = False
-        result = self.start(fast=fast)
+        result = self.start(fast=fast, audio_note=audio)
         if self.active:
             self.pressed = (tick, policy)
             self.last_voice = time.monotonic()
+            if audio:
+                self._mark_audio()
             if policy.mode == "toggle":
                 self._latch()
         return result
+
+    def _mark_audio(self):
+        """Deliver the active take as audio: no file upload, and a live session ends at once."""
+        take, capture = self.active[0], self.active[1]
+        if take.id not in self.audio_takes:
+            self.audio_takes.add(take.id)
+            if session := self.live.get(take.id):
+                session.cancel()
+                if hasattr(capture, "on_pcm"):
+                    capture.on_pcm = None
+        self._show("recording", text="Audio note")
+        return self.status()
+
+    def _audio_edge(self, tick):
+        if self.active and (self.pressed is None or tick >= self.pressed[0]):
+            return self._mark_audio()
+        # A switch pressed during the previous take can arrive after its release.
+        if self.recent is not None:
+            identifier, pressed, released = self.recent
+            if pressed <= tick < released and identifier in self.jobs and identifier not in self.uploading:
+                self.audio_takes.add(identifier)
+                return {"id": identifier, "state": "audio"}
+        return self.status()
 
     def _release(self, tick):
         if self.ignore_release:
@@ -262,7 +304,7 @@ class Controller:
             if self.active and self.active[0].id == identifier:
                 self.stop()
 
-    def start(self, *, fast=False):
+    def start(self, *, fast=False, audio_note=False):
         with self.lock:
             if self.active:
                 if fast and (self.active[0].routing is None or self.active[0].routing.setup != "fast"):
@@ -322,10 +364,14 @@ class Controller:
                     except OSError:
                         pass
             stopped = threading.Event()
-            if live_model(take.routing):
+            if audio_note:
+                # An audio note never opens a paid live connection.
+                self.audio_takes.add(take.id)
+            if live_model(take.routing) and not audio_note:
                 session = LiveSession(take, audio, self.routes, lambda text: self._revision(take.id, text),
                                       http_pool=self.live_http)
                 self.live[take.id] = session
+                self.uploading.add(take.id)
                 checkpoint = self.checkpoints.submit(session.checkpoint, self.history, stopped)
                 session.start()
             else:
@@ -349,6 +395,7 @@ class Controller:
                 return {"state": "idle"}
             take, capture, target, stopped, checkpoint = self.active
             self.active = None
+            self.recent = (take.id, self.pressed[0] if self.pressed else -1, self.last_key[0])
             self.pressed = None
             self.latched = False
             halted = self.halted.pop(take.id, None)
@@ -584,6 +631,24 @@ class Controller:
                     custody()
                 issue = halted
                 raise IntakeError(halted)
+            with self.lock:
+                audio_output = sealing is not None and take.id in self.audio_takes
+                if not audio_output:
+                    self.uploading.add(take.id)
+            if audio_output:
+                if prepared:
+                    custody()
+                issue = "audio-export-failed"
+                take = take.update(state="pasting", issue="", output="audio", paste_on_text=False)
+                path = self.export_audio(take) if self.export_audio else self._export(take)
+                issue = "audio-ready-to-paste"
+                if self.paste_file is None:
+                    raise IntakeError("Audio paste is unavailable")
+                self.paste_file(path, target)
+                clock["paste"] = time.monotonic_ns()
+                issue = "paste-dispatched"
+                self._after_audio(take, target)
+                return
             text = take.text() if sealing is None else None
             if review and text:
                 raise IntakeError("Transcript already available")
@@ -679,7 +744,7 @@ class Controller:
                 issue = code
             if issue == "recording-incomplete" and code in CAPTURE_FAILURES:
                 issue = code
-            if issue == "text-ready-to-paste" and code in PASTE_FAILURES:
+            if issue in ("text-ready-to-paste", "audio-ready-to-paste") and code in PASTE_FAILURES:
                 issue = code
             try:
                 state = "pasting" if issue in ("paste-dispatched", "paste-unconfirmed") else "ready" if take.text() else "failed"
@@ -704,8 +769,67 @@ class Controller:
         finally:
             self._finish(take.id, clock, issue)
 
+    def _after_audio(self, take, target):
+        """Record delivery of an audio take and paste its local transcript when configured."""
+        with self.lock:
+            self.failed_targets.pop(take.id, None)
+        self._clear_credential_notice()
+        caption = "Audio attached"
+        if self._setting(self.audio_transcript, "off") == "local":
+            caption = self._paste_local_transcript(take, target) or caption
+        take.delivered()
+        with self.lock:
+            if not self.active and self.visible_take == take.id and not self.jobs - {take.id}:
+                self._show("delivered", text=caption)
+
+    def _export(self, take):
+        from .intake_voice_notes import export
+
+        return export(take.audio, take.id, root=self.history.voice_notes)
+
+    @staticmethod
+    def _setting(reader, default):
+        if reader is None:
+            return default
+        try:
+            return reader()
+        except Exception:
+            return default
+
+    def _paste_local_transcript(self, take, target):
+        """Transcribe on this machine only and paste the text after the audio; never a network route."""
+        try:
+            if self.transcript_allowed is not None and not self.transcript_allowed(target):
+                return None
+        except Exception:
+            return None
+        if not self.routes:
+            return "Audio attached · no local model"
+        try:
+            route, _ = self.routes.fast()
+        except (IntakeError, OSError):
+            return "Audio attached · no local model"
+        if route.network_eligible:
+            return "Audio attached · no local model"
+        try:
+            text = self.engine.transcribe(take.audio, lambda: None, routing=route)
+            if not text or not text.strip():
+                return "Audio attached · no words heard"
+            take.save_text(text)
+            self.paste(text, target)
+        except Exception:
+            return "Audio attached · transcript unavailable"
+        if self.sources:
+            try:
+                self.sources.delivered(take.id, target, text, time.monotonic_ns(), retained=take.keep)
+            except Exception:
+                pass
+        return "Audio and transcript pasted"
+
     def _finish(self, identifier, clock, issue):
         with self.lock:
+            self.audio_takes.discard(identifier)
+            self.uploading.discard(identifier)
             if self.sources and issue != "paste-dispatched":
                 self.sources.invalidate()
             self.live.pop(identifier, None)
@@ -801,7 +925,8 @@ class Controller:
         with self.lock:
             status = {"state": "recording" if self.active else "processing" if self.jobs else "idle",
                       "recording": self.active[0].id if self.active else None, "pending": sorted(self.jobs),
-                      "last_paste": self.last_paste, "latched": self.latched}
+                      "last_paste": self.last_paste, "latched": self.latched,
+                      "audio": bool(self.active and self.active[0].id in self.audio_takes)}
             if self.trigger is not None:
                 try:
                     status["trigger"] = self.trigger().mode

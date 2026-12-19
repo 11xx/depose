@@ -33,6 +33,7 @@ class Take:
     paste_on_text: bool = False
     routing: RouteSnapshot | None = None
     delivered_at: str = ""
+    output: str = "text"
 
     def __post_init__(self):
         # A take carries the audio and transcript values of the policy in force when it was recorded.
@@ -59,6 +60,8 @@ class Take:
             data["routing"] = self.routing.wire()
         if self.delivered_at:
             data["delivered_at"] = self.delivered_at
+        if self.output != "text":
+            data["output"] = self.output
         return json.dumps(data).encode()
 
     def update(self, **changes):
@@ -97,8 +100,11 @@ class Take:
                 return None
 
     def describe(self):
-        return {"id": self.id, "state": self.state, "possible_charge": self.exposed,
-                "issue": self.issue, "directory": str(self.path)}
+        described = {"id": self.id, "state": self.state, "possible_charge": self.exposed,
+                     "issue": self.issue, "directory": str(self.path)}
+        if self.output != "text":
+            described["output"] = self.output
+        return described
 
     def delivered(self):
         done = self.update(state="dispatched", issue="", delivered_at=datetime.now(timezone.utc).isoformat())
@@ -187,7 +193,8 @@ class History:
         data["retention"] = _stamped_retention(data)
         if (data["state"] not in STATES or type(data["exposed"]) is not bool
                 or type(data.get("paste_on_text", False)) is not bool or not isinstance(data["issue"], str)
-                or not isinstance(data.get("delivered_at", ""), str)):
+                or not isinstance(data.get("delivered_at", ""), str)
+                or data.get("output", "text") not in ("text", "audio")):
             raise ValueError("invalid take state")
         if "routing" in data:
             data["routing"] = RouteSnapshot.parse(data["routing"])

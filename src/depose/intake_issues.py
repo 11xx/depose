@@ -145,6 +145,8 @@ for _status, _label in _HTTP_LABELS.items():
 TRANSCRIPTION_FAILURES = _TRANSCRIPTION.keys() | CREDENTIAL_ISSUES
 
 _OTHER = {
+    "audio-export-failed": "Voice note export failed · audio saved",
+    "audio-ready-to-paste": "Voice note saved · check destination",
     "recording-incomplete": "Capture interrupted · inspect audio",
     "capture-checkpoint-failed": "Recording storage failed · inspect audio",
     "paste-dispatched": "Pasted · archive update failed",

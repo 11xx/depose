@@ -53,10 +53,10 @@ def test_make_installs_desktop_only_on_request(tmp_path):
     installed = make("install-dictation")
     assert (bin_dir / "depose-indicator-customize").read_text() == "customizer"
     assert (bin_dir / "depose-dictionary-helper").read_text() == "dictionary"
-    assert "paste | dictionary | collect" in installed.stdout
+    assert "paste | recover | dictionary | collect" in installed.stdout
     for name in ("depose-intake-pill", "depose-dictation-edge", "depose-pdeath-exec", "depose-intake-audio"):
         assert (bin_dir / name).is_file()
-    assert f"{bin_dir / 'depose-dictation-edge'} start | stop | paste" in installed.stdout
+    assert f"{bin_dir / 'depose-dictation-edge'} start | stop | cancel | start-audio | audio | paste" in installed.stdout
     units = data / "systemd/user"
     assert (units / "depose-intake.socket").is_file()
     expected_launcher = str(bin_dir / "depose").replace("%", "%%")

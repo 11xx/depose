@@ -41,7 +41,7 @@ def edge(action):
     remove()
     command = {"action": action}
     try:
-        if action in ("start", "start-fast", "stop", "cancel"):
+        if action in ("start", "start-fast", "start-audio", "audio", "stop", "cancel"):
             # Launcher processes can reach the socket out of order on a short tap.
             with open("/proc/self/stat", "r", encoding="ascii") as stat_file:
                 command["edge_tick"] = int(stat_file.read().rsplit(")", 1)[1].split()[19])
