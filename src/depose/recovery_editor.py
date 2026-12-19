@@ -50,7 +50,8 @@ def _route_name(route):
 def _audio(take):
     with private_directory(take.path) as fd:
         with os.fdopen(_durability.open_regular(fd, "audio.opus"), "rb") as audio:
-            check_private(audio.fileno())
+            # An exported voice note is a second link to the same private recording.
+            check_private(audio.fileno(), linked=True)
             yield audio
 
 

@@ -295,3 +295,14 @@ def test_paste_audio_uses_the_newest_take_with_audio_and_refuses_one_without(des
     assert files == [(f"{older.id[-12:]}.ogg", "original")] and not desk.calls
     with pytest.raises(IntakeError, match="no saved audio"):
         desk.service.paste_audio(newest.id)
+
+
+def test_recovery_window_reads_a_take_whose_audio_is_also_a_voice_note(desk, tmp_path):
+    from depose.intake_voice_notes import export
+
+    take = desk.save()
+    take.audio.chmod(0o600)
+    export(take.audio, take.id, root=desk.service.history.voice_notes)
+    assert take.audio.stat().st_nlink == 2
+    with recovery_editor._audio(take) as audio:
+        assert audio.read() == b"fixture"
