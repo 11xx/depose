@@ -195,14 +195,15 @@ static bool write_all(int fd, const char *buf, size_t len) {
 
 int main(int argc, char **argv) {
     static const char usage[] =
-        "usage: depose-dictation-edge start|start-fast|start-audio|audio|stop|cancel|status|paste|paste-audio|recover|dictionary|collect";
+        "usage: depose-dictation-edge start|start-fast|start-audio|audio|flip|stop|cancel|status|paste|paste-audio|recover|dictionary|collect";
     if (argc != 2) {
         fprintf(stderr, "%s\n", usage);
         return 2;
     }
     const char *action = argv[1];
     bool needs_tick = strcmp(action, "start") == 0 || strcmp(action, "start-fast") == 0 || strcmp(action, "stop") == 0 ||
-                      strcmp(action, "cancel") == 0 || strcmp(action, "start-audio") == 0 || strcmp(action, "audio") == 0;
+                      strcmp(action, "cancel") == 0 || strcmp(action, "start-audio") == 0 || strcmp(action, "audio") == 0 ||
+                      strcmp(action, "flip") == 0;
     if (!needs_tick && strcmp(action, "status") != 0 && strcmp(action, "paste") != 0 && strcmp(action, "paste-audio") != 0 &&
         strcmp(action, "dictionary") != 0 && strcmp(action, "collect") != 0 && strcmp(action, "recover") != 0) {
         fprintf(stderr, "%s\n", usage);

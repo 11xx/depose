@@ -52,7 +52,7 @@ def _handle(conn, controller):
             raise ValueError
         elif action in ("start", "stop", "cancel", "status") and len(command) == 1:
             result = getattr(controller, action)()
-        elif (action in ("start", "start-fast", "start-audio", "audio", "stop", "cancel")
+        elif (action in ("start", "start-fast", "start-audio", "audio", "flip", "stop", "cancel")
               and set(command) == {"action", "edge_tick"}):
             tick = command["edge_tick"]
             if type(tick) is not int or tick < 0:
@@ -611,7 +611,7 @@ def main(argv):
         prog="depose dictation",
         description="Capture, transcribe and recover desktop dictation",
         epilog=(
-            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|start-audio|audio|stop|cancel|paste|paste-audio|recover|dictionary|collect` "
+            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|start-audio|audio|flip|stop|cancel|paste|paste-audio|recover|dictionary|collect` "
             "(installed beside `depose` by `make install-dictation`). "
             + CONFIG_HELP
         ),
@@ -621,6 +621,7 @@ def main(argv):
                             ("stop", "Key release: seal and transcribe the current take unless it latched"),
                             ("cancel", "Stop the current take and keep the audio without transcribing or pasting"),
                             ("audio", "Deliver the current take as an audio file instead of a transcript"),
+                            ("flip", "For this take only, keep recording after release, or stop on release"),
                             ("status", "Show recorder and queue state"), ("list", "List private takes and their paths"),
                             ("daemon", "Serve the systemd-activated control socket"), ("units", "Print the user unit directory")):
         sub = subs.add_parser(name, help=help_text, epilog=CONFIG_HELP if name == "daemon" else None)
@@ -701,7 +702,7 @@ def main(argv):
             command = {"action": f"model-{args.model_action}"}
             if args.model_action == "preload" and args.fast:
                 command = {"action": "model-preload-fast"}
-        if args.action in ("start", "stop", "cancel", "audio", "status", "recover", *TEACHING_ACTIONS):
+        if args.action in ("start", "stop", "cancel", "audio", "flip", "status", "recover", *TEACHING_ACTIONS):
             if args.action == "start" and args.fast and args.audio:
                 raise IntakeError("Choose --fast or --audio")
             if args.action == "start" and (args.fast or args.audio):

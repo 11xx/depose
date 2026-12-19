@@ -187,7 +187,8 @@ class Controller:
         """Interpret one physical edge.
 
         `start` is a key press and `stop` its release; `start-audio` is a press that delivers the take as
-        audio; `audio` switches the take held at that moment to audio; `cancel` discards delivery.
+        audio; `audio` switches the take held at that moment to audio; `flip` switches the held take
+        between stopping on release and staying latched; `cancel` discards delivery.
         """
         with self.lock:
             if action == "audio":
@@ -198,6 +199,8 @@ class Controller:
             self.last_key = (tick, action)
             if action == "cancel":
                 return self.cancel()
+            if action == "flip":
+                return self._flip(tick)
             if action == "stop":
                 return self._release(tick)
             return self._press(tick, fast=action == "start-fast", audio=action == "start-audio")
@@ -271,6 +274,18 @@ class Controller:
             self._latch()
             return self.status()
         return self.stop()
+
+    def _flip(self, tick):
+        """For this take only, swap the trigger: a held take latches, a latched take stops on release."""
+        if not self.active or self.pressed is None or tick < self.pressed[0]:
+            return self.status()
+        if self.latched:
+            self.latched = False
+            self.ignore_release = False
+            self._show("recording", text="Release to stop")
+            return self.status()
+        self._latch()
+        return self.status()
 
     def _latch(self):
         take = self.active[0]

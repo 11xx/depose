@@ -60,6 +60,7 @@ depose-dictation-edge stop    # key release
 depose-dictation-edge cancel  # stop the take and keep its audio, without transcribing or pasting
 depose-dictation-edge start-audio  # key press that records an audio note
 depose-dictation-edge audio        # switch the take being recorded to an audio note
+depose-dictation-edge flip         # for this take only, swap stop-on-release and latched
 depose-dictation-edge paste   # reinsert the latest transcript in the focused field
 depose-dictation-edge recover     # open recording history, retry and paste
 depose-dictation-edge dictionary  # open the dictation dictionary
@@ -82,6 +83,8 @@ latched_silence_stop_seconds = 90   # 0 disables
 - `auto`, the default, behaves like `hold` for a held key. A release less than `tap_ms` after the press latches the take instead, and the indicator caption shows that it is locked. The next press stops the latched take, and its release is ignored.
 
 A latched take stops by itself after `latched_silence_stop_seconds` of continuous silence. That stop keeps the audio, does not transcribe or paste it, and shows "Stopped on silence"; retry or paste it from recording history. The setting is read at each press, so a change applies from the next take. Edges carry the helper process's start tick, so a release measured against its press is unaffected by delivery order.
+
+`flip`, sent while the key is held, swaps the behavior for the current take only and leaves the setting alone. A take that would stop on release latches instead, so the next press finishes it. A latched take, as under `toggle`, stops when the key is released.
 
 `cancel` applies to file and live routes alike: capture stops, the audio stays in history, and nothing is transcribed or pasted.
 

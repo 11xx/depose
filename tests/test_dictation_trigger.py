@@ -167,3 +167,33 @@ def test_trigger_settings_are_validated(tmp_path, body, field):
     path.write_text("")
     trigger = settings.read(path).dictation_trigger
     assert (trigger.mode, trigger.tap_ms, trigger.latched_silence_stop_seconds) == ("auto", 300, 90)
+
+
+def test_flip_latches_a_held_take_once_without_changing_the_policy(tmp_path):
+    service = recorder(tmp_path, "hold")
+    identifier = service.key("start", 100)["id"]
+    assert service.key("flip", 120)["latched"] is True
+    assert service.key("stop", 160)["recording"] == identifier
+    service.key("start", 400)
+    service.key("stop", 410)
+    drain(service)
+    assert service.history.ids() == [identifier] and service.pastes == ["dictated words"]
+    second = service.key("start", 600)["id"]
+    assert service.key("stop", 660)["id"] == second
+
+
+def test_flip_makes_a_toggle_take_stop_on_release(tmp_path):
+    service = recorder(tmp_path, "toggle")
+    identifier = service.key("start", 100)["id"]
+    assert service.key("flip", 120)["latched"] is False
+    assert service.key("stop", 160)["id"] == identifier
+    drain(service)
+    assert service.pastes == ["dictated words"]
+    service.key("start", 400)
+    assert service.key("stop", 460)["latched"] is True
+
+
+def test_a_flip_from_before_the_take_is_ignored(tmp_path):
+    service = recorder(tmp_path, "hold")
+    service.key("start", 100)
+    assert service.key("flip", 90)["latched"] is False
