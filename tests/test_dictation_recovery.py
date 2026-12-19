@@ -262,3 +262,36 @@ def test_failed_retry_reports_same_safe_reason_in_history_and_indicator(desk, co
     saved = desk.service.history.read(take.id)
     assert "private text" not in str(saved.record())
     assert not desk.delivered and not saved.text()
+
+
+def wire(service, tmp_path):
+    files = []
+    service.export_audio = lambda take: tmp_path / f"{take.id[-12:]}.ogg"
+    service.paste_file = lambda path, target: files.append((path.name, target))
+    return files
+
+
+def test_recovery_window_pastes_a_saved_take_as_audio_without_transcribing(desk, tmp_path):
+    files = wire(desk.service, tmp_path)
+    take = desk.save(state="dispatched", text="already pasted", issue="")
+    ui = RecoveryEditor(desk.service, 1)
+    click(ui, "row:0")
+    click(ui, "paste-audio")
+    assert not files
+    ui.after_hide()
+    drain(desk.service)
+    assert files == [(f"{take.id[-12:]}.ogg", "original")]
+    assert not desk.calls and not desk.delivered
+    assert desk.service.history.read(take.id).state == "dispatched"
+
+
+def test_paste_audio_uses_the_newest_take_with_audio_and_refuses_one_without(desk, tmp_path):
+    files = wire(desk.service, tmp_path)
+    older = desk.save()
+    newest = desk.save()
+    newest.audio.unlink()
+    assert desk.service.paste_audio()["id"] == older.id
+    drain(desk.service)
+    assert files == [(f"{older.id[-12:]}.ogg", "original")] and not desk.calls
+    with pytest.raises(IntakeError, match="no saved audio"):
+        desk.service.paste_audio(newest.id)

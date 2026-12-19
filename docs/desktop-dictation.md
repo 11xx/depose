@@ -467,7 +467,10 @@ depose dictation retry TAKE_ID
 depose dictation retry TAKE_ID --accept-possible-charge
 depose dictation paste
 depose dictation paste TAKE_ID
+depose dictation paste --audio [TAKE_ID]
 ```
+
+`paste --audio` pastes a saved take's recording as a file, as an audio note does, without transcribing it again; without an ID it uses the newest take that still has audio. The recovery window offers the same action as **Paste as audio**, and `depose-dictation-edge paste-audio` binds it to a key.
 
 `list` prints IDs, directories, status and any recorded failure. `retry` can recover the complete pages of an interrupted recording alongside its original. Samples still in the microphone or an incomplete page can be lost on abrupt termination. If a provider attempt may already have been sent, a new paid attempt requires `--accept-possible-charge`. Local credential failures (such as a locked GPG or Secret Service key store) happen before exposure is recorded, so retrying those saved takes does not require `--accept-possible-charge`. To retry with a different setup of the same local or network class, pass
 `--setup NAME`. For an older recording with no saved routing decision or

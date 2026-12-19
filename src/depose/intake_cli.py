@@ -72,6 +72,8 @@ def _handle(conn, controller):
                                        setup=command.get("setup"), accept_network=command.get("accept_network", False))
         elif action == "paste" and set(command) == {"action", "id"}:
             result = controller.submit(command["id"], paste_only=True, accept_charge=False)
+        elif action == "paste-audio" and set(command) <= {"action", "id"}:
+            result = controller.paste_audio(command.get("id"))
         elif action == "delete" and set(command) == {"action", "id"}:
             result = controller.delete(command["id"])
         else:
@@ -609,7 +611,7 @@ def main(argv):
         prog="depose dictation",
         description="Capture, transcribe and recover desktop dictation",
         epilog=(
-            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|start-audio|audio|stop|cancel|paste|recover|dictionary|collect` "
+            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|start-audio|audio|stop|cancel|paste|paste-audio|recover|dictionary|collect` "
             "(installed beside `depose` by `make install-dictation`). "
             + CONFIG_HELP
         ),
@@ -644,7 +646,10 @@ def main(argv):
     route_actions.add_parser("show", help="Show the effective route and its source")
     route_actions.add_parser("set", help="Persist a named setup or exact file model ID for new recordings").add_argument("setup")
     route_actions.add_parser("reset", help="Use the configured dictation setup")
-    subs.add_parser("paste", help="Reinsert the latest transcript or a saved take by ID").add_argument("id", nargs="?")
+    paste_parser = subs.add_parser("paste", help="Reinsert the latest transcript or a saved take by ID")
+    paste_parser.add_argument("id", nargs="?")
+    paste_parser.add_argument("--audio", action="store_true",
+                              help="Paste the recording as a file instead of its transcript")
     subs.add_parser("delete", help="Remove one saved take and its files").add_argument("id")
     model = subs.add_parser("model", help="Inspect or control the desktop local model")
     model_actions = model.add_subparsers(dest="model_action", required=True)
@@ -708,6 +713,8 @@ def main(argv):
             command["accept_network"] = args.accept_network_upload
             if args.setup is not None:
                 command["setup"] = args.setup
+        elif args.action == "paste" and args.audio:
+            command = {"action": "paste-audio", **({"id": args.id} if args.id is not None else {})}
         elif args.action == "paste" and args.id is not None:
             command["id"] = args.id
         elif args.action == "delete":

@@ -74,7 +74,7 @@ class RecoveryEditor:
         self.target = controller.focus()
         self.page = 0
         self.attention = False
-        self.closed = self.pasting = self.waiting = False
+        self.closed = self.pasting = self.waiting = self.pasting_audio = False
         self.selected = self.player = self.route = None
         self.options = []
         self.loading = self.choice = None
@@ -188,6 +188,8 @@ class RecoveryEditor:
         if isinstance(row, Take):
             if row.audio.exists():
                 self.footer.insert(1, button("listen", "Stop audio" if self.player else "Play audio"))
+                self.footer.append(button("paste-audio", "Paste as audio", "normal" if self.text else "primary",
+                                          disabled=self.target is None))
             self.footer.insert(1, button("delete", "Press again to delete" if self._delete_armed()
                                          else "Delete recording", "quiet"))
         return "Saved recording"
@@ -401,6 +403,9 @@ class RecoveryEditor:
                 self.waiting = True
             elif key == "paste":
                 self.closed = self.pasting = True
+            elif key == "paste-audio":
+                self.closed = self.pasting = True
+                self.pasting_audio = True
             elif key == "tools":
                 self.panel = "tools"
             elif key == "dictionary":
@@ -426,6 +431,15 @@ class RecoveryEditor:
         until = time.monotonic() + .8
         while self.controller.focus() != self.target and time.monotonic() < until:
             time.sleep(.02)
+        if self.pasting_audio:
+            with contextlib.suppress(IntakeError, ValueError, OSError, KeyError, TypeError):
+                if self.controller.focus() == self.target:
+                    self.controller.paste_audio(self.selected.id, target=self.target)
+                    return
+            with self.controller.lock:
+                if not self.controller.active and not self.controller.jobs:
+                    self.controller._show("failed", text="Destination changed · audio saved")
+            return
         with contextlib.suppress(IntakeError, ValueError, OSError, KeyError, TypeError):
             self.controller.paste_review(self.selected, self.text, self.target)
             return

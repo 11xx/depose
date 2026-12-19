@@ -474,6 +474,54 @@ class Controller:
                 raise IntakeError("No transcript available to reinsert")
             return self._queue_paste(retired.id, target, retired=retired)
 
+    def paste_audio(self, identifier=None, *, target=None):
+        """Paste a saved take's recording as a file without transcribing it again."""
+        with self.lock:
+            if self.active or self.jobs:
+                raise IntakeError("Wait for the current dictation to finish")
+            target = target if target is not None else self.focus()
+            take = None
+            if identifier is not None:
+                take = self.history.read(identifier)
+            else:
+                for candidate in self.history.ids():
+                    try:
+                        if self.history.read(candidate).audio.is_file():
+                            take = self.history.read(candidate)
+                            break
+                    except (OSError, ValueError, KeyError, TypeError):
+                        continue
+            if take is None or not take.audio.is_file():
+                self._show("failed", text="No saved audio")
+                raise IntakeError("This take has no saved audio")
+            self._begin_delivery(take.id)
+            self.processing.submit(self._paste_audio_saved, take, target)
+            return {"id": take.id, "state": "queued"}
+
+    def _paste_audio_saved(self, take, target):
+        clock = self.clocks[take.id]
+        issue = "audio-export-failed"
+        try:
+            path = self.export_audio(take) if self.export_audio else self._export(take)
+            issue = "audio-ready-to-paste"
+            if self.paste_file is None:
+                raise IntakeError("Audio paste is unavailable")
+            self.paste_file(path, target)
+            clock["paste"] = time.monotonic_ns()
+            issue = "paste-dispatched"
+            with self.lock:
+                if not self.active and self.visible_take == take.id and not self.jobs - {take.id}:
+                    self._show("delivered", text="Audio attached")
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if issue == "audio-ready-to-paste" and code in PASTE_FAILURES:
+                issue = code
+            with self.lock:
+                if not self.active and self.visible_take == take.id:
+                    self._show("failed", text=failure_message(issue))
+        finally:
+            self._finish(take.id, clock, issue)
+
     def _begin_delivery(self, identifier):
         self.jobs.add(identifier)
         self.clocks[identifier] = {}
