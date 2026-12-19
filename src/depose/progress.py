@@ -120,7 +120,7 @@ def _format_byte_pair(done: int, total: int) -> str:
 
 def _push_sep(spans: list[tuple[str, str]], unicode_mode: bool) -> None:
     spans.append((" ", _PLAIN))
-    spans.append(("·" if unicode_mode else "|", _DIM))
+    spans.append(("|", _DIM))
     spans.append((" ", _PLAIN))
 
 

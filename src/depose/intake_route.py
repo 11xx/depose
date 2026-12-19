@@ -83,7 +83,7 @@ def file_models():
                if row.zdr is True and not row.shutdown}
     for row in catalog.LOCAL_CANDIDATES:
         for profile in profiles(row.engine):
-            choices[f"local:{row.engine}:{profile}:{row.model}"] = f"{row.label} · {profile.upper()}"
+            choices[f"local:{row.engine}:{profile}:{row.model}"] = f"{row.label} ({profile.upper()})"
     return choices
 
 

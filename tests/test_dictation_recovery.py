@@ -255,7 +255,7 @@ def test_failed_retry_reports_same_safe_reason_in_history_and_indicator(desk, co
     click(ui, "retry")
     drain(desk.service)
     assert ui.poll()
-    assert displayed[-1] == ("failed", label + " · audio saved")
+    assert displayed[-1] == ("failed", label + ", audio saved")
     assert label in str(ui.view())
     click(ui, "cancel")
     assert label in str(ui.view())

@@ -38,7 +38,7 @@ def test_model_preset_roles_records_rank_per_preset() -> None:
     roles = _model_preset_roles()
     for preset in PRESETS.values():
         for rank, candidate in enumerate(preset.candidates, start=1):
-            assert f"{preset.name}·{rank}" in roles[candidate.model]
+            assert f"{preset.name} #{rank}" in roles[candidate.model]
     assert not any(candidate.model in roles for candidate in CATALOG_CANDIDATES)
 
 

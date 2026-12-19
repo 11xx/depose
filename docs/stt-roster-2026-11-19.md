@@ -25,7 +25,7 @@ gave Ultra eight edits and older Parakeet seven. Ultra also omitted the
 opening Portuguese phrase. Keep older Parakeet's preset positions and Ultra
 as an explicit comparator. Nemotron retains its explicit low-cost position
 with observed transport acceptance and vocabulary bias unresolved.
-[November 10 roster and independent measurements](stt-roster-2026-11-10.md) ·
+[November 10 roster and independent measurements](stt-roster-2026-11-10.md) |
 [Dated standard rates and MAI promotion](stt-prices-2026-11-15.md)
 
 ## Use cases
@@ -78,6 +78,6 @@ through 2026-12-31. [Synthetic and October technical comparisons](stt-probes-202
   for Nemotron and Parakeet Ultra. The Nemotron prompt request returned text.
   The samples do not establish broad accuracy or vocabulary bias.
 
-[Retained synthetic responses](../tests/fixtures/cloud/2026-11-19) ·
-[Request schema](https://openrouter.ai/openapi.json) ·
+[Retained synthetic responses](../tests/fixtures/cloud/2026-11-19) |
+[Request schema](https://openrouter.ai/openapi.json) |
 [Scribe v2 offers](https://openrouter.ai/elevenlabs/scribe-v2/providers)

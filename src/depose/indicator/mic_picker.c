@@ -972,9 +972,9 @@ static void draw_status_card(struct studio *s, const gishur_frame *layout, umber
     if (cur->is_default) {
         snprintf(status_buf, sizeof(status_buf), "%s", cur->subtitle);
     } else if (cur->available) {
-        snprintf(status_buf, sizeof(status_buf), "Ready · %s", cur->title);
+        snprintf(status_buf, sizeof(status_buf), "Ready: %s", cur->title);
     } else {
-        snprintf(status_buf, sizeof(status_buf), "Unavailable · device not connected");
+        snprintf(status_buf, sizeof(status_buf), "Unavailable, device not connected");
     }
     struct control_box sbox = {0};
     if (find_box(layout, LY_STATUS_TEXT, &sbox)) {
@@ -1235,7 +1235,7 @@ static void populate(struct studio *s, struct json_object *options) {
     first->available = true;
     snprintf(first->title, sizeof(first->title), "System default");
     if (def_desc && *def_desc) {
-        snprintf(first->subtitle, sizeof(first->subtitle), "Follows system default · %s", def_desc);
+        snprintf(first->subtitle, sizeof(first->subtitle), "Follows system default (%s)", def_desc);
     } else {
         snprintf(first->subtitle, sizeof(first->subtitle), "Follows the current system default input");
     }
@@ -1257,7 +1257,7 @@ static void populate(struct studio *s, struct json_object *options) {
             snprintf(it->name, sizeof(it->name), "%s", name);
             snprintf(it->title, sizeof(it->title), "%s", desc);
             if (is_def) {
-                snprintf(it->subtitle, sizeof(it->subtitle), "%s · system default", name);
+                snprintf(it->subtitle, sizeof(it->subtitle), "%s (system default)", name);
             } else {
                 snprintf(it->subtitle, sizeof(it->subtitle), "%s", name);
             }
@@ -1275,7 +1275,7 @@ static void populate(struct studio *s, struct json_object *options) {
         it->available = false;
         snprintf(it->name, sizeof(it->name), "%s", configured);
         snprintf(it->title, sizeof(it->title), "%s (unavailable)", configured);
-        snprintf(it->subtitle, sizeof(it->subtitle), "%s · not currently connected", configured);
+        snprintf(it->subtitle, sizeof(it->subtitle), "%s (not currently connected)", configured);
         s->selected = s->item_count;
         s->item_count++;
     }

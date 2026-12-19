@@ -2,16 +2,16 @@
 from __future__ import annotations
 
 PASTE_FAILURES = {
-    "paste-settings-invalid": "Check paste settings · text saved",
-    "paste-emacs-unavailable": "Emacs server unavailable · text saved",
-    "paste-emacs-no-focus": "Focus an Emacs editing window · text saved",
-    "paste-emacs-read-only": "Emacs buffer is read-only · text saved",
-    "paste-emacs-unibyte": "Emacs buffer needs Unicode · text saved",
-    "paste-command-unavailable": "Insertion command unavailable · text saved",
-    "paste-focus-changed": "Focus changed · transcript saved",
-    "paste-clipboard-unavailable": "Clipboard unavailable · text saved",
-    "paste-dispatch-refused": "Paste refused · transcript saved",
-    "paste-unconfirmed": "Paste unconfirmed · text saved",
+    "paste-settings-invalid": "Check paste settings, text saved",
+    "paste-emacs-unavailable": "Emacs server unavailable, text saved",
+    "paste-emacs-no-focus": "Focus an Emacs editing window, text saved",
+    "paste-emacs-read-only": "Emacs buffer is read-only, text saved",
+    "paste-emacs-unibyte": "Emacs buffer needs Unicode, text saved",
+    "paste-command-unavailable": "Insertion command unavailable, text saved",
+    "paste-focus-changed": "Focus changed, transcript saved",
+    "paste-clipboard-unavailable": "Clipboard unavailable, text saved",
+    "paste-dispatch-refused": "Paste refused, transcript saved",
+    "paste-unconfirmed": "Paste unconfirmed, text saved",
 }
 
 
@@ -19,17 +19,17 @@ CAPTURE_FAILURES = {
     "capture-no-samples": "No microphone samples",
     "capture-start-timeout": "Microphone did not start",
     "capture-source-unavailable": "Configured microphone unavailable",
-    "capture-source-ended": "Microphone disconnected · audio saved",
-    "capture-source-stop-timeout": "Microphone stalled · audio saved",
-    "capture-encoder-drain-timeout": "Encoder stalled · audio saved",
-    "capture-encoder-finalize-timeout": "Encoder stalled · audio saved",
-    "capture-encoder-failed": "Encoder failed · inspect audio",
-    "capture-output-incomplete": "Incomplete capture · audio saved",
-    "capture-partial-sample": "Incomplete sample · audio saved",
+    "capture-source-ended": "Microphone disconnected, audio saved",
+    "capture-source-stop-timeout": "Microphone stalled, audio saved",
+    "capture-encoder-drain-timeout": "Encoder stalled, audio saved",
+    "capture-encoder-finalize-timeout": "Encoder stalled, audio saved",
+    "capture-encoder-failed": "Encoder failed, inspect audio",
+    "capture-output-incomplete": "Incomplete capture, audio saved",
+    "capture-partial-sample": "Incomplete sample, audio saved",
     "capture-storage-failed": "Recording storage failed",
     "capture-worker-unavailable": "Audio tools unavailable",
-    "capture-cleanup-timeout": "Recorder stalled · inspect audio",
-    "capture-failed": "Capture interrupted · inspect audio",
+    "capture-cleanup-timeout": "Recorder stalled, inspect audio",
+    "capture-failed": "Capture interrupted, inspect audio",
 }
 
 
@@ -145,14 +145,14 @@ for _status, _label in _HTTP_LABELS.items():
 TRANSCRIPTION_FAILURES = _TRANSCRIPTION.keys() | CREDENTIAL_ISSUES
 
 _OTHER = {
-    "audio-export-failed": "Voice note export failed · audio saved",
-    "audio-ready-to-paste": "Voice note saved · check destination",
-    "recording-incomplete": "Capture interrupted · inspect audio",
-    "capture-checkpoint-failed": "Recording storage failed · inspect audio",
-    "paste-dispatched": "Pasted · archive update failed",
-    "paste-archive-failed": "Pasted · archive update failed",
-    "transcript-storage-failed": "Transcript save failed · inspect take",
-    "text-ready-to-paste": "Transcript saved · check destination",
+    "audio-export-failed": "Voice note export failed, audio saved",
+    "audio-ready-to-paste": "Voice note saved, check destination",
+    "recording-incomplete": "Capture interrupted, inspect audio",
+    "capture-checkpoint-failed": "Recording storage failed, inspect audio",
+    "paste-dispatched": "Pasted, archive update failed",
+    "paste-archive-failed": "Pasted, archive update failed",
+    "transcript-storage-failed": "Transcript save failed, inspect take",
+    "text-ready-to-paste": "Transcript saved, check destination",
     "transcript-unavailable": "Transcript unavailable",
     "service-interrupted": "Service interrupted",
     "service-stopped": "Service stopped",
@@ -170,13 +170,17 @@ def http_failure(status, *, partial):
     return None
 
 
+# Joins a failure to what was kept, as in "Focus changed, transcript saved".
+DETAIL = ", "
+
+
 def failure_message(issue):
     if issue in _TRANSCRIPTION:
-        return _TRANSCRIPTION[issue] + " · audio saved"
+        return _TRANSCRIPTION[issue] + DETAIL + "audio saved"
     return PASTE_FAILURES.get(issue) or CAPTURE_FAILURES.get(issue) or _OTHER.get(issue, "Check saved take")
 
 
 def history_label(issue):
     if issue in ("paste-dispatched", "paste-archive-failed"):
         return "Paste sent, archive failed"
-    return failure_message(issue).partition(" · ")[0]
+    return failure_message(issue).partition(DETAIL)[0]

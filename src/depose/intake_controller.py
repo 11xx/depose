@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from .cloud_attempts import summary as attempt_summary
 from .intake_client import IntakeError
 from .intake_credentials import credential_backend, unlock_command
-from .intake_issues import (CAPTURE_FAILURES, CREDENTIAL_ISSUES, PASTE_FAILURES, TRANSCRIPTION_FAILURES,
+from .intake_issues import (CAPTURE_FAILURES, CREDENTIAL_ISSUES, DETAIL, PASTE_FAILURES, TRANSCRIPTION_FAILURES,
                             failure_message, history_label)
 from .native_timing import admission, stages
 
@@ -29,15 +29,15 @@ def _credential_pill_text(issue, detail):
                 return f"Store timed out. Saved. {command}"
             return f"{label}. Audio saved. {command}"
         if kind == "pass":
-            return "GPG key locked · audio saved"
+            return "GPG key locked, audio saved"
         if kind == "secret-service":
-            return "Keyring locked · audio saved"
-        return "Key store locked · audio saved"
+            return "Keyring locked, audio saved"
+        return "Key store locked, audio saved"
     if issue == "credential-rejected":
-        return "Provider rejected key · audio saved"
+        return "Provider rejected key, audio saved"
     if info.get("reason") in ("absent", "store-empty"):
-        return "Provider key missing · audio saved"
-    return "Provider credential unavailable · audio saved"
+        return "Provider key missing, audio saved"
+    return "Provider credential unavailable, audio saved"
 
 
 @dataclass(frozen=True)
@@ -176,11 +176,11 @@ class Controller:
 
     def _revision(self, identifier, text):
         with self.lock:
-            if (self.active and self.active[0].id == identifier
+            if (self.active and self.active[0].id == identifier and identifier not in self.audio_takes
                     and getattr(self.indicator, "theme", {}).get("live_transcript")):
                 live = self.live.get(identifier)
                 if live and live.error:
-                    text = f"{history_label(live.error)} · still recording locally"
+                    text = f"{history_label(live.error)}, still recording locally"
                 self._show("recording", text=text)
 
     def key(self, action, tick):
@@ -275,7 +275,7 @@ class Controller:
     def _latch(self):
         take = self.active[0]
         self.latched = True
-        self._show("recording", text="Locked · press to stop")
+        self._show("recording", text="Locked, press to stop")
         seconds = self.pressed[1].latched_silence_stop_seconds
         if seconds:
             threading.Thread(target=self._watch_silence, args=(take.id, seconds), daemon=True,
@@ -575,10 +575,10 @@ class Controller:
                 if issue != "paste-dispatched" and not self.active and self.visible_take == identifier:
                     message = PASTE_FAILURES.get(issue, {
                         "transcript-storage-failed": "Transcript storage unavailable",
-                        "paste-archive-failed": "Pasted · archive update failed",
+                        "paste-archive-failed": "Pasted, archive update failed",
                     }.get(issue, "Transcript unavailable"))
                     if retired is not None:
-                        message = message.partition(" · ")[0]
+                        message = message.partition(DETAIL)[0]
                     self._show("failed", text=message)
             self._finish(identifier, clock, issue)
 
@@ -759,7 +759,7 @@ class Controller:
                     self._clear_credential_notice()
                     with self.lock:
                         if not self.active and self.visible_take == take.id:
-                            self._show("delivered", text="Transcript ready · review before pasting")
+                            self._show("delivered", text="Transcript ready, review before pasting")
                     return
                 if self.sources and not live:
                     try:
@@ -852,21 +852,21 @@ class Controller:
         except Exception:
             return None
         if not self.routes:
-            return "Audio attached · no local model"
+            return "Audio attached, no local model"
         try:
             route, _ = self.routes.fast()
         except (IntakeError, OSError):
-            return "Audio attached · no local model"
+            return "Audio attached, no local model"
         if route.network_eligible:
-            return "Audio attached · no local model"
+            return "Audio attached, no local model"
         try:
             text = self.engine.transcribe(take.audio, lambda: None, routing=route)
             if not text or not text.strip():
-                return "Audio attached · no words heard"
+                return "Audio attached, no words heard"
             take.save_text(text)
             self.paste(text, target)
         except Exception:
-            return "Audio attached · transcript unavailable"
+            return "Audio attached, transcript unavailable"
         if self.sources:
             try:
                 self.sources.delivered(take.id, target, text, time.monotonic_ns(), retained=take.keep)

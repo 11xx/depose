@@ -42,7 +42,7 @@ def _status(row):
 def _route_name(route):
     if not route:
         return "Original setup unknown"
-    model = route.pinned_route or ("Cloud · automatic" if route.network_eligible else "Local · automatic")
+    model = route.pinned_route or ("Cloud, automatic" if route.network_eligible else "Local, automatic")
     return f"{route.setup}   /   {model}"
 
 
@@ -253,8 +253,8 @@ class RecoveryEditor:
         self.body.append([label("current", "Current    " + (_route_name(self.current) if self.current else "None"), "quiet")])
         if self.choice:
             self.body.append([label("picked", "Selected    " + _route_name(self.choice), "accent")])
-            impact = "Cloud · audio leaves this device and charges may apply." if self.choice.network_eligible else (
-                "Local · audio stays on this device.")
+            impact = "Cloud: audio leaves this device and charges may apply." if self.choice.network_eligible else (
+                "Local: audio stays on this device.")
             self.body.append([label("impact", impact, "quiet")])
             self.footer.append(button("apply", "Use for this retry" if retry else "Use for new recordings", "primary"))
         self.showing = self.named if self.group == "named" else [
@@ -439,11 +439,11 @@ class RecoveryEditor:
                     return
             with self.controller.lock:
                 if not self.controller.active and not self.controller.jobs:
-                    self.controller._show("failed", text="Destination changed · audio saved")
+                    self.controller._show("failed", text="Destination changed, audio saved")
             return
         with contextlib.suppress(IntakeError, ValueError, OSError, KeyError, TypeError):
             self.controller.paste_review(self.selected, self.text, self.target)
             return
         with self.controller.lock:
             if not self.controller.active and not self.controller.jobs:
-                self.controller._show("failed", text="Destination changed · text saved")
+                self.controller._show("failed", text="Destination changed, text saved")

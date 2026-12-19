@@ -261,7 +261,7 @@ class Editor:
         term = d.term.strip()
         original = self.entries.get(term)
         if original and not d.existing:
-            body.append([label("merge", "Appending to saved term · " + _short(term), "accent")])
+            body.append([label("merge", "Appending to saved term: " + _short(term), "accent")])
             if original["a"]:
                 body.append([label("existing-phrases",
                                    "Already replacing: " + _short(", ".join(original["a"]), 54), "quiet")])

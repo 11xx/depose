@@ -165,7 +165,7 @@ def test_local_transcript_follows_the_audio_on_a_local_route_only(tmp_path):
     remote.key("stop", 160)
     drain(remote)
     assert remote.engine.calls == [] and [event[0] for event in remote.events] == ["export", "file"]
-    assert remote.indicator.texts[-1] == "Audio attached · no local model"
+    assert remote.indicator.texts[-1] == "Audio attached, no local model"
 
 
 def test_local_transcript_is_skipped_where_the_destination_refuses_it(tmp_path):

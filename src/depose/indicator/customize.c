@@ -143,9 +143,9 @@ static const char *const color_ids[] = {"surface", "caption_surface", "text", "g
                                         "rim_processing", "rim_delivered", "rim_failed"};
 static const char *const alpha_ids[] = {"surface_alpha", "caption_alpha"};
 static const char *const desktop_labels[] = {
-    "Editing palette · system default",
-    "Editing palette · system dark",
-    "Editing palette · system light",
+    "Editing palette: system default",
+    "Editing palette: system dark",
+    "Editing palette: system light",
 };
 
 static struct json_object *member(struct json_object *object, const char *name) {

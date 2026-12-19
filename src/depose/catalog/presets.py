@@ -51,11 +51,11 @@ def _wer_value(aa_wer: str) -> float:
 
 
 def _model_preset_roles() -> dict[str, list[str]]:
-    """model id -> ["best·1", "balanced·2", ...] across every preset it is in."""
+    """model id -> ["best #1", "balanced #2", ...] across every preset it is in."""
     roles: dict[str, list[str]] = {}
     for preset in PRESETS.values():
         for rank, candidate in enumerate(preset.candidates, start=1):
-            roles.setdefault(candidate.model, []).append(f"{preset.name}·{rank}")
+            roles.setdefault(candidate.model, []).append(f"{preset.name} #{rank}")
     return roles
 
 

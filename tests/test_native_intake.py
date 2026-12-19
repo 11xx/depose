@@ -278,7 +278,7 @@ def test_saved_take_reports_delivery_cause_and_pastes_without_inference(tmp_path
     drain(service)
     take = service.history.read(identifier)
     assert (take.state, take.issue, take.text()) == ("ready", "paste-focus-changed", "dictated words")
-    assert messages[-1] == "Focus changed · transcript saved"
+    assert messages[-1] == "Focus changed, transcript saved"
     service.paste = lambda *_: None
     service.submit(identifier, paste_only=True, accept_charge=False)
     drain(service)
@@ -377,7 +377,7 @@ def test_prior_capture_failure_cannot_cover_another_take_in_processing(tmp_path)
         service.close()
     assert service.history.read(a).issue == "capture-encoder-failed"
     assert service.history.read(b).state == "dispatched"
-    assert ("failed", "Encoder failed · inspect audio") not in states
+    assert ("failed", "Encoder failed, inspect audio") not in states
 
 
 def test_inference_worker_requires_exposure_ack_and_drains_metadata_after_delivery(tmp_path, monkeypatch):
@@ -553,7 +553,7 @@ def test_credential_store_locked_notifies_and_unlock_retry_delivers_to_original_
 
         take = service.history.read(identifier)
         assert (take.state, take.issue, take.exposed) == ("failed", "credential-store-locked", False)
-        assert messages[-1] == ("failed", "GPG key locked · audio saved")
+        assert messages[-1] == ("failed", "GPG key locked, audio saved")
         bus = holder["bus"]
         assert len(bus.sent) == 1
         nid, notice = bus.sent[0]
@@ -658,7 +658,7 @@ def test_unlock_retry_notifies_when_focus_changed_and_handles_rejected_or_cancel
         service.stop()
         drain(service)
         notifier.process()
-        assert messages[-1] == ("failed", "Keyring locked · audio saved")
+        assert messages[-1] == ("failed", "Keyring locked, audio saved")
 
         bus = holder["bus"]
         first_id = bus.sent[-1][0]

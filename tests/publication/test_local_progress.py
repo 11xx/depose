@@ -100,7 +100,7 @@ def test_terminal_shows_each_local_chunk_while_the_worker_runs(context, tmp_path
     frames = _plain_frames(stream.getvalue())
     progress_frames = [line for line in frames if _is_progress_frame(line)]
     transcribe_frame = next(line for line in progress_frames if "transcribe " in line and "chunks" not in line)
-    route = transcribe_frame.split(" · ")[-1].split(" | ")[-1]
+    route = transcribe_frame.split(" | ")[-1]
     assert totals[0] > 1 and all(line is not None and route in line for line in shown)
     assert len(shown) == totals[0]
     start = progress_frames.index(transcribe_frame) + 1

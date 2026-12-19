@@ -55,15 +55,15 @@ def inventory():
 
 
 def format_inventory(rows):
-    lines = [f"OPENROUTER  {OBSERVED}  ·  USD by billing unit  ·  ZDR lists eligible endpoints",
+    lines = [f"OPENROUTER  {OBSERVED}  |  USD by billing unit  |  ZDR lists eligible endpoints",
              "  AA WER ranks within each group use direct supplier results. Routed accuracy and latency unknown.",
              "  File speed is median xRT. Live partial and final times start at speech end. A dash means unknown."]
     for transport in ("realtime", "file"):
         group = [row for row in rows if row["transport"] == transport]
         if not group:
             continue
-        lines.append("  LIVE  ·  audio to text, session time including silence" if transport == "realtime"
-                     else "  FILE  ·  audio to transcription")
+        lines.append("  LIVE  |  audio to text, session time including silence" if transport == "realtime"
+                     else "  FILE  |  audio to transcription")
         for row in group:
             price, direct = row["price"], row.get("independent")
             cost = (f"${price['usd']}/{price['unit']}" if "usd" in price else

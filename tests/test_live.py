@@ -1016,11 +1016,11 @@ def test_live_stops_during_capture_without_reporting_saved_audio_early(recorder,
     session.thread.join(3)
     assert session.error == "live-provider-duration" and r.controller.status()["state"] == "recording"
     r.controller._level(identifier, .4)
-    assert r.packets[-1]["text"] == ("Remote session limit reached · still recording locally" if preview else "")
+    assert r.packets[-1]["text"] == ("Remote session limit reached, still recording locally" if preview else "")
     r.controller.stop()
     take = finish(r, identifier)
     assert take.issue == "live-provider-duration" and not r.pasted
-    assert r.packets[-1]["text"] == "Remote session limit reached · audio saved"
+    assert r.packets[-1]["text"] == "Remote session limit reached, audio saved"
 
 
 def test_failure_vocabulary_is_displayable_and_content_free():
@@ -1068,6 +1068,8 @@ def test_switching_a_live_take_to_audio_ends_the_stream_and_keeps_recording(reco
     capture = r.controller.active[1]
     assert r.controller.key("audio", 10)["audio"] is True
     assert session.cancelled.is_set() and capture.on_pcm is None
+    session.thread.join(3)
+    assert r.packets[-1]["text"] == "Audio note"
     assert r.controller.status()["recording"] == identifier
     r.controller.stop()
     take = finish(r, identifier)
