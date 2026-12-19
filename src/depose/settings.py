@@ -230,6 +230,17 @@ def _dictation_retention(intake: dict, table) -> Retention:
 
 
 @dataclass(frozen=True)
+class DictationTrigger:
+    """How physical key edges map to recording: `hold`, `toggle`, or `auto` (a short tap latches)."""
+    mode: str = "auto"
+    tap_ms: int = 300
+    latched_silence_stop_seconds: float = 90
+
+
+TRIGGER_MODES = ("auto", "hold", "toggle")
+
+
+@dataclass(frozen=True)
 class Settings:
     """What the settings file holds: request fields at its top level, and named setups of request fields."""
     values: dict
@@ -245,6 +256,7 @@ class Settings:
     voice_setups: tuple[str, ...] = ()
     live_zdr_workspace: bool = False
     live_zdr_endpoint: str | None = None
+    dictation_trigger: DictationTrigger = field(default_factory=DictationTrigger)
 
 
 def read(path: Path | None = None) -> Settings:
@@ -281,13 +293,16 @@ def read(path: Path | None = None) -> Settings:
                               "for a key a store already holds")
     intake = document.pop("dictation", {})
     retention = intake.pop("retention", None) if isinstance(intake, dict) else None
-    fields = {"keep_history", "paste", "source", "voice_setups", "live_zdr_workspace", "live_zdr_endpoint"}
+    fields = {"keep_history", "paste", "source", "voice_setups", "live_zdr_workspace", "live_zdr_endpoint",
+              "trigger", "tap_ms", "latched_silence_stop_seconds"}
     if (not isinstance(intake, dict) or intake.keys() - fields
             or type(intake.get("live_zdr_workspace", False)) is not bool
             or type(intake.get("keep_history", False)) is not bool):
         raise refusal("dictation",
                       "Native dictation accepts keep_history, source, voice_setups, live_zdr_workspace, "
-                      "live_zdr_endpoint and an application paste table")
+                      "live_zdr_endpoint, trigger, tap_ms, latched_silence_stop_seconds "
+                      "and an application paste table")
+    trigger = _dictation_trigger(intake)
     if "live_zdr_endpoint" in intake:
         from .catalog.published import LIVE
         if intake["live_zdr_endpoint"] not in tuple(f"openrouter:{model}" for model in LIVE):
@@ -375,4 +390,20 @@ def read(path: Path | None = None) -> Settings:
                     dictation_retention=dictation_retention, dictation_paste=paste,
                     dictation_source=dictation_source, yt_dlp=yt_dlp_policy, voice_setups=tuple(voice),
                     live_zdr_workspace=intake.get("live_zdr_workspace", False),
-                    live_zdr_endpoint=intake.get("live_zdr_endpoint"))
+                    live_zdr_endpoint=intake.get("live_zdr_endpoint"), dictation_trigger=trigger)
+
+
+def _dictation_trigger(intake):
+    from .request import refusal
+
+    mode = intake.get("trigger", "auto")
+    if mode not in TRIGGER_MODES:
+        raise refusal("dictation.trigger", "Choose trigger = \"auto\", \"hold\" or \"toggle\"")
+    tap = intake.get("tap_ms", 300)
+    if type(tap) is not int or not 100 <= tap <= 1000:
+        raise refusal("dictation.tap_ms", "tap_ms must be an integer from 100 to 1000")
+    silence = intake.get("latched_silence_stop_seconds", 90)
+    if type(silence) is not int or not 0 <= silence <= 3600:
+        raise refusal("dictation.latched_silence_stop_seconds",
+                      "latched_silence_stop_seconds must be an integer from 0 to 3600 (0 disables)")
+    return DictationTrigger(mode, tap, silence)

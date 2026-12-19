@@ -103,6 +103,7 @@ _TRANSCRIPTION = {
     "partial": "Incomplete transcript",
     "exposure": "Upload accounting failed",
     "cancelled": "Cancelled",
+    "latched-silence": "Stopped on silence",
     "settings": "Check dictation settings",
     "dispatch-indeterminate": "Upload outcome unknown",
     "cost-ceiling-exceeded": "Dictation spend limit",

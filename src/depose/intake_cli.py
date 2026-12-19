@@ -52,7 +52,7 @@ def _handle(conn, controller):
             raise ValueError
         elif action in ("start", "stop", "cancel", "status") and len(command) == 1:
             result = getattr(controller, action)()
-        elif action in ("start", "start-fast", "stop") and set(command) == {"action", "edge_tick"}:
+        elif action in ("start", "start-fast", "stop", "cancel") and set(command) == {"action", "edge_tick"}:
             tick = command["edge_tick"]
             if type(tick) is not int or tick < 0:
                 raise ValueError
@@ -306,6 +306,7 @@ def _run_service():
             controller.enable_teaching()
         controller.audio_client = audio_client
         controller.source = lambda: settings.read(override).dictation_source
+        controller.trigger = lambda: settings.read(override).dictation_trigger
         controller.source_available = check_source
         controller.notifier = notifier
         if hasattr(controller, "retry_after_unlock"):
@@ -557,14 +558,15 @@ def main(argv):
         prog="depose dictation",
         description="Capture, transcribe and recover desktop dictation",
         epilog=(
-            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|stop|paste|recover|dictionary|collect` "
+            "For low-latency compositor key bindings, invoke `depose-dictation-edge start|start-fast|stop|cancel|paste|recover|dictionary|collect` "
             "(installed beside `depose` by `make install-dictation`). "
             + CONFIG_HELP
         ),
     )
     subs = parser.add_subparsers(dest="action", required=True)
-    for name, help_text in (("start", "Begin a microphone take"), ("stop", "Seal and transcribe the current take"),
-                            ("cancel", "Cancel live transcription and keep the audio"),
+    for name, help_text in (("start", "Key press: begin a take, or stop a latched one"),
+                            ("stop", "Key release: seal and transcribe the current take unless it latched"),
+                            ("cancel", "Stop the current take and keep the audio without transcribing or pasting"),
                             ("status", "Show recorder and queue state"), ("list", "List private takes and their paths"),
                             ("daemon", "Serve the systemd-activated control socket"), ("units", "Print the user unit directory")):
         sub = subs.add_parser(name, help=help_text, epilog=CONFIG_HELP if name == "daemon" else None)

@@ -1,6 +1,7 @@
 """Coordinate microphone custody, serial inference and delivery to the originating window."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,9 @@ from .intake_credentials import credential_backend, unlock_command
 from .intake_issues import (CAPTURE_FAILURES, CREDENTIAL_ISSUES, PASTE_FAILURES, TRANSCRIPTION_FAILURES,
                             failure_message, history_label)
 from .native_timing import admission, stages
+
+# A coalesced capture peak at or above this level counts as voice for the latched silence stop.
+_VOICE_LEVEL = 0.05
 
 
 def _credential_pill_text(issue, detail):
@@ -74,6 +78,14 @@ class Controller:
         self.sources = self.helper = self.recovery = None
         self.lock = threading.RLock()
         self.last_key = (-1, "")
+        self.trigger = None
+        self.tick_hz = os.sysconf("SC_CLK_TCK")
+        self.silence_poll = 1.0
+        self.pressed = None
+        self.latched = False
+        self.ignore_release = False
+        self.last_voice = 0.0
+        self.halted = {}
         self.processing = ThreadPoolExecutor(1, thread_name_prefix="dictation-delivery")
         self.finalizing = ThreadPoolExecutor(1, thread_name_prefix="dictation-seal")
         self.checkpoints = ThreadPoolExecutor(1, thread_name_prefix="dictation-checkpoint")
@@ -151,6 +163,8 @@ class Controller:
     def _level(self, identifier, level):
         with self.lock:
             if self.active and self.active[0].id == identifier:
+                if level >= _VOICE_LEVEL:
+                    self.last_voice = time.monotonic()
                 self._show("recording", level=level)
 
     def _revision(self, identifier, text):
@@ -163,12 +177,85 @@ class Controller:
                 self._show("recording", text=text)
 
     def key(self, action, tick):
+        """Interpret one physical edge: `start` is a key press, `stop` its release, `cancel` a discard."""
         with self.lock:
             previous, edge = self.last_key
             if tick < previous or (tick == previous and edge == "stop" and action != "stop"):
                 return self.status()
             self.last_key = (tick, action)
-            return self.stop() if action == "stop" else self.start(fast=action == "start-fast")
+            if action == "cancel":
+                return self.cancel()
+            if action == "stop":
+                return self._release(tick)
+            return self._press(tick, fast=action == "start-fast")
+
+    def _policy(self):
+        from .settings import DictationTrigger
+
+        if self.trigger is None:
+            return DictationTrigger("hold")
+        try:
+            return self.trigger()
+        except Exception as exc:
+            self._show("failed", text="Check dictation settings")
+            raise IntakeError("Check dictation settings before recording") from exc
+
+    def _press(self, tick, *, fast):
+        if self.active:
+            if self.latched:
+                self.ignore_release = True
+                return self.stop()
+            return self.start(fast=fast)
+        policy = self._policy()
+        self.ignore_release = False
+        result = self.start(fast=fast)
+        if self.active:
+            self.pressed = (tick, policy)
+            self.last_voice = time.monotonic()
+            if policy.mode == "toggle":
+                self._latch()
+        return result
+
+    def _release(self, tick):
+        if self.ignore_release:
+            self.ignore_release = False
+            return self.status()
+        if not self.active or self.pressed is None:
+            return self.stop()
+        if self.latched:
+            return self.status()
+        pressed, policy = self.pressed
+        if policy.mode == "auto" and (tick - pressed) * 1000 < policy.tap_ms * self.tick_hz:
+            self._latch()
+            return self.status()
+        return self.stop()
+
+    def _latch(self):
+        take = self.active[0]
+        self.latched = True
+        self._show("recording", text="Locked · press to stop")
+        seconds = self.pressed[1].latched_silence_stop_seconds
+        if seconds:
+            threading.Thread(target=self._watch_silence, args=(take.id, seconds), daemon=True,
+                             name="dictation-silence").start()
+
+    def _watch_silence(self, identifier, seconds):
+        while True:
+            time.sleep(self.silence_poll)
+            with self.lock:
+                if not (self.active and self.active[0].id == identifier and self.latched):
+                    return
+                if time.monotonic() - self.last_voice >= seconds:
+                    self._halt("latched-silence")
+                    return
+
+    def _halt(self, reason):
+        """Stop the active take, keep its audio, and skip transcription and paste."""
+        take = self.active[0]
+        if session := self.live.get(take.id):
+            session.cancel()
+        self.halted[take.id] = reason
+        return self.stop()
 
     def _lost_capture(self, identifier):
         with self.lock:
@@ -262,6 +349,9 @@ class Controller:
                 return {"state": "idle"}
             take, capture, target, stopped, checkpoint = self.active
             self.active = None
+            self.pressed = None
+            self.latched = False
+            halted = self.halted.pop(take.id, None)
             self.jobs.add(take.id)
             self.clocks[take.id]["release"] = time.monotonic_ns()
             if request_stop := getattr(capture, "request_stop", None):
@@ -293,18 +383,15 @@ class Controller:
             prepare = None
             if not live and take.routing and getattr(self.engine, "guards_upload", False):
                 prepare = getattr(capture, "wait_encoded", None)
-            self.processing.submit(self._work, take, target, sealing, checkpoint, prepare=prepare, live=live)
+            self.processing.submit(self._work, take, target, sealing, checkpoint, prepare=prepare, live=live,
+                                   halted=halted)
             return {"id": take.id, "state": "finishing"}
 
     def cancel(self):
         with self.lock:
             if not self.active:
                 return {"state": "idle"}
-            session = self.live.get(self.active[0].id)
-            if session is None:
-                raise IntakeError("Cancel applies to an active live recording")
-            session.cancel()
-            return self.stop()
+            return self._halt("cancelled")
 
     def submit(self, identifier, *, paste_only, accept_charge, setup=None, accept_network=False):
         with self.lock:
@@ -459,7 +546,7 @@ class Controller:
                 pass
 
     def _work(self, take, target, sealing, checkpoint=None, from_unlock=False, *, routing=None, prepare=None,
-              live=None, review=False):
+              live=None, review=False, halted=None):
         issue = "recording-incomplete"
         detail = None
         edits = None
@@ -492,6 +579,11 @@ class Controller:
             finally:
                 if live:
                     take = live.wait()
+            if halted:
+                if prepared:
+                    custody()
+                issue = halted
+                raise IntakeError(halted)
             text = take.text() if sealing is None else None
             if review and text:
                 raise IntakeError("Transcript already available")
@@ -709,7 +801,12 @@ class Controller:
         with self.lock:
             status = {"state": "recording" if self.active else "processing" if self.jobs else "idle",
                       "recording": self.active[0].id if self.active else None, "pending": sorted(self.jobs),
-                      "last_paste": self.last_paste}
+                      "last_paste": self.last_paste, "latched": self.latched}
+            if self.trigger is not None:
+                try:
+                    status["trigger"] = self.trigger().mode
+                except Exception:
+                    status["trigger"] = None
             if self.routes:
                 status["route"] = self.routes.show()
                 if self.active and (route := self.active[0].routing):

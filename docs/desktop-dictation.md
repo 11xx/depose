@@ -57,13 +57,33 @@ Bind push-to-talk keys to the native `depose-dictation-edge` helper installed be
 ```sh
 depose-dictation-edge start   # key press
 depose-dictation-edge stop    # key release
+depose-dictation-edge cancel  # stop the take and keep its audio, without transcribing or pasting
 depose-dictation-edge paste   # reinsert the latest transcript in the focused field
 depose-dictation-edge recover     # open recording history, retry and paste
 depose-dictation-edge dictionary  # open the dictation dictionary
 depose-dictation-edge collect     # collect edits from a fresh selection
 ```
 
-`depose dictation start`, `depose dictation stop`, and `depose dictation paste` speak the same socket protocol as portable CLI fallbacks when native helpers are not installed. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends file-based takes directly to the transcription engine; the HTTP service is for separate REST clients.
+### Hold, toggle or auto
+
+`start` and `stop` always report the physical key press and release. The `[dictation] trigger` setting decides what they do:
+
+```toml
+[dictation]
+trigger = "auto"                    # "auto" | "hold" | "toggle"
+tap_ms = 300                        # 100 to 1000
+latched_silence_stop_seconds = 90   # 0 disables
+```
+
+- `hold` records while the key is down and stops on release.
+- `toggle` starts on one press and stops on the next; releases are ignored.
+- `auto`, the default, behaves like `hold` for a held key. A release less than `tap_ms` after the press latches the take instead, and the indicator caption shows that it is locked. The next press stops the latched take, and its release is ignored.
+
+A latched take stops by itself after `latched_silence_stop_seconds` of continuous silence. That stop keeps the audio, does not transcribe or paste it, and shows "Stopped on silence"; retry or paste it from recording history. The setting is read at each press, so a change applies from the next take. Edges carry the helper process's start tick, so a release measured against its press is unaffected by delivery order.
+
+`cancel` applies to file and live routes alike: capture stops, the audio stays in history, and nothing is transcribed or pasted.
+
+`depose dictation start`, `depose dictation stop`, `depose dictation cancel` and `depose dictation paste` speak the same socket protocol as portable CLI fallbacks when native helpers are not installed. Use compositor bindings that suppress repeats and consume the key. A key press selects the setup for the take. Release queues the completed recording with that selection. The selected route, dictionary, ZDR policy, and any configured dictation daily or per-request caps apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends file-based takes directly to the transcription engine; the HTTP service is for separate REST clients.
 
 ## Live transcription
 
@@ -142,7 +162,7 @@ transcript enter storage and the normal focus-checked paste path. Provisional
 text stays out of history, receipts, status, teaching and clipboard delivery.
 
 Run `depose dictation cancel` while recording to stop the live session and
-keep the audio without pasting. Cancellation cannot recall audio already sent.
+keep the audio without pasting, as on any route. Cancellation cannot recall audio already sent.
 A disconnect, unexpected commit, queue overflow, timeout or failed seal keeps
 the recording for inspection. There is no automatic reconnect or second
 upload. To retry, select a cloud file setup explicitly, for example
